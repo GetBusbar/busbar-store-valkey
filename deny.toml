@@ -1,0 +1,255 @@
+# RENDERED by `busbar-release plugin heal`, in part: only the blocks between the BEGIN and END RENDERED
+# markers. [bans] deny: core's dynamic-library loader rows (LR-123). [sources] allow-git: the engine on the
+# forge (busbar-plugin-sdk's one source) and the fork of each [patch.crates-io] row heal renders into
+# Cargo.toml, as core's root deny.toml allows them at the `.busbar-ref` revision. Heal rewrites them on repin,
+# so a hand edit inside is overwritten. Everything else in this file is this repository's own; CI runs
+# `cargo deny check` on it.
+[graph]
+all-features = false
+# IF §15.0: dev-only crates are outside the judged graph; rule 11 proves separately that nothing
+# dev-only reaches the shipped artifact.
+exclude-dev = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+]
+
+[licenses]
+version = 2
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "MPL-2.0",
+    "CC0-1.0",
+    "OpenSSL",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "Unlicense",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+# busbar fleet/deps.toml [bans].deny (one stack per concern), then ONE VERSION OF EVERYTHING
+# BUSBAR USES (OWNER 2026-10-02): for each shared crate (a third-party row of busbar's
+# [workspace.dependencies]; a crate busbar's Cargo.lock reaches only transitively is not one), every
+# version outside the line(s) busbar's own Cargo.lock resolves it to, at the pin. A range a
+# [bans].deny row already bans is listed once, as that row.
+deny = [
+    # ONE Ed25519 = ed25519-dalek 2 (ARCHITECT ruling 2026-10-02; mirrors busbar deny.toml): no older
+    # dalek and no other Ed25519 implementation may enter a plugin's closure.
+    { crate = "ed25519-compact", reason = "ONE Ed25519: ed25519-dalek 2" },
+    { crate = "ed25519-zebra", reason = "ONE Ed25519: ed25519-dalek 2" },
+    { crate = "ed25519-consensus", reason = "ONE Ed25519: ed25519-dalek 2" },
+    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 407f4613352ef2960984e4876fde31ce5a633e15 deny.toml [bans] deny: the dynamic-library loader rows (LR-123), as core bans them; a hand edit inside is overwritten
+    { crate = "libloading", wrappers = ["busbar-ffi"], reason = "dynamic libraries load only through busbar-ffi's door to an image (feature loader), the one unsafe crate, driven by busbar-plugin-loader's stage" },
+    { crate = "dlopen", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
+    { crate = "dlopen2", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
+    { crate = "sharedlib", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
+    { crate = "shared_library", reason = "dynamic libraries load only through busbar-plugin-loader's stage" },
+    # END RENDERED by `busbar-release plugin heal`
+    # ZERO-SHADOW-CRYPTO (all plugins route crypto & TLS exclusively through busbar-plugin-sdk Host)
+    { crate = "rustls", reason = "ZERO-SHADOW-CRYPTO: TLS lives only in busbar-crypto / engine connector" },
+    { crate = "rustls-webpki", reason = "ZERO-SHADOW-CRYPTO: TLS/X.509 lives only in busbar-crypto" },
+    { crate = "tokio-rustls", reason = "ZERO-SHADOW-CRYPTO: TLS lives only in engine connector" },
+    { crate = "hyper-rustls", reason = "ZERO-SHADOW-CRYPTO: TLS lives only in engine connector" },
+    { crate = "ring", reason = "ZERO-SHADOW-CRYPTO: plugins use Host crypto; no ring" },
+    { crate = "aws-lc-rs", reason = "ZERO-SHADOW-CRYPTO: plugins use Host crypto; AWS-LC lives only in busbar-crypto-backend" },
+    { crate = "aws-lc-sys", reason = "ZERO-SHADOW-CRYPTO: AWS-LC lives only in busbar-crypto-backend" },
+    { crate = "aws-lc-fips-sys", reason = "ZERO-SHADOW-CRYPTO: AWS-LC FIPS lives only in busbar-crypto-fips" },
+    { crate = "openssl", reason = "ZERO-SHADOW-CRYPTO: no OpenSSL" },
+    { crate = "openssl-sys", reason = "ZERO-SHADOW-CRYPTO: no OpenSSL (C)" },
+    { crate = "native-tls", reason = "ZERO-SHADOW-CRYPTO: no platform TLS" },
+    { crate = "boring", reason = "ZERO-SHADOW-CRYPTO: no BoringSSL" },
+    { crate = "boring-sys", reason = "ZERO-SHADOW-CRYPTO: no BoringSSL" },
+    { crate = "libsodium-sys", reason = "ZERO-SHADOW-CRYPTO: no libsodium" },
+    { crate = "sodiumoxide", reason = "ZERO-SHADOW-CRYPTO: no libsodium" },
+    { crate = "sha1", reason = "ZERO-SHADOW-CRYPTO: use Host::digest" },
+    { crate = "sha2", reason = "ZERO-SHADOW-CRYPTO: use Host::digest" },
+    { crate = "sha3", reason = "ZERO-SHADOW-CRYPTO: use Host::digest" },
+    { crate = "md-5", reason = "ZERO-SHADOW-CRYPTO: use Host::digest" },
+    { crate = "md5", reason = "ZERO-SHADOW-CRYPTO: use Host::digest" },
+    { crate = "hmac", reason = "ZERO-SHADOW-CRYPTO: use Host::hmac" },
+    { crate = "aes", reason = "ZERO-SHADOW-CRYPTO: use Host cipher" },
+    { crate = "aes-gcm", reason = "ZERO-SHADOW-CRYPTO: use Host AEAD" },
+    { crate = "chacha20", reason = "ZERO-SHADOW-CRYPTO: use Host crypto" },
+    { crate = "chacha20poly1305", reason = "ZERO-SHADOW-CRYPTO: use Host AEAD" },
+    { crate = "cipher", reason = "ZERO-SHADOW-CRYPTO: use Host cipher" },
+    { crate = "digest", reason = "ZERO-SHADOW-CRYPTO: use Host::digest" },
+    { crate = "hkdf", reason = "ZERO-SHADOW-CRYPTO: use Host KDF" },
+    { crate = "pbkdf2", reason = "ZERO-SHADOW-CRYPTO: use Host KDF" },
+    { crate = "p256", reason = "ZERO-SHADOW-CRYPTO: use Host sign/verify" },
+    { crate = "p384", reason = "ZERO-SHADOW-CRYPTO: use Host sign/verify" },
+    { crate = "p521", reason = "ZERO-SHADOW-CRYPTO: use Host sign/verify" },
+    { crate = "rsa", reason = "ZERO-SHADOW-CRYPTO: use Host sign/verify" },
+    { crate = "ed25519", reason = "ZERO-SHADOW-CRYPTO: use Host sign/verify" },
+    { crate = "ed25519-dalek", reason = "ZERO-SHADOW-CRYPTO: use Host sign/verify" },
+    { crate = "curve25519-dalek", reason = "ZERO-SHADOW-CRYPTO: use Host crypto" },
+    { crate = "x25519-dalek", reason = "ZERO-SHADOW-CRYPTO: use Host crypto" },
+    { crate = "blake2", reason = "ZERO-SHADOW-CRYPTO: use Host::digest" },
+    { crate = "blake3", reason = "ZERO-SHADOW-CRYPTO: use Host::digest" },
+    { crate = "aead", reason = "ZERO-SHADOW-CRYPTO: use Host AEAD" },
+    { crate = "rcgen", reason = "ZERO-SHADOW-CRYPTO / RCGEN-OUT: no cert minting in plugins" },
+    { crate = "x509-parser", reason = "ZERO-SHADOW-CRYPTO: no X.509 parser in plugins" },
+    { crate = "str0m-aws-lc-rs", reason = "ZERO-SHADOW-CRYPTO: use Host crypto" },
+    { crate = "str0m-rust-crypto", reason = "ZERO-SHADOW-CRYPTO: use Host crypto" },
+    { crate = "str0m-openssl", reason = "ZERO-SHADOW-CRYPTO: use Host crypto" },
+    { crate = "str0m-apple-crypto", reason = "ZERO-SHADOW-CRYPTO: use Host crypto" },
+    { crate = "str0m-wincrypto", reason = "ZERO-SHADOW-CRYPTO: use Host crypto" },
+    { crate = "hyper:<1", reason = "HTTP is hyper 1; no hyper 0.14 stack" },
+    { crate = "serde_yaml", reason = "unmaintained; YAML is busbar's busbar-yaml (through busbar-contract)" },
+    { crate = "unsafe-libyaml", reason = "unmaintained C translation (RUSTSEC-2024-0449); busbar-yaml is a safe port of libyaml" },
+    { crate = "paste", reason = "unmaintained (RUSTSEC-2024-0436)" },
+    { crate = "arc-swap:<1.0.0", reason = "busbar resolves arc-swap to 1.9.2; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "arc-swap:>=2.0.0", reason = "busbar resolves arc-swap to 1.9.2; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "async-trait:<0.1.0", reason = "busbar resolves async-trait to 0.1.92; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "async-trait:>=0.2.0", reason = "busbar resolves async-trait to 0.1.92; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "axum:<0.8.0", reason = "busbar resolves axum to 0.8.9; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "axum:>=0.9.0", reason = "busbar resolves axum to 0.8.9; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "base64:<0.22.0", reason = "busbar resolves base64 to 0.22.1, 0.23.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "base64:>=0.24.0", reason = "busbar resolves base64 to 0.22.1, 0.23.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "bumpalo:<3.0.0", reason = "busbar resolves bumpalo to 3.20.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "bumpalo:>=4.0.0", reason = "busbar resolves bumpalo to 3.20.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "bytes:<1.0.0", reason = "busbar resolves bytes to 1.12.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "bytes:>=2.0.0", reason = "busbar resolves bytes to 1.12.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "core_affinity:<0.8.0", reason = "busbar resolves core_affinity to 0.8.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "core_affinity:>=0.9.0", reason = "busbar resolves core_affinity to 0.8.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "crc32fast:<1.0.0", reason = "busbar resolves crc32fast to 1.5.2; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "crc32fast:>=2.0.0", reason = "busbar resolves crc32fast to 1.5.2; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "criterion:<0.7.0", reason = "busbar resolves criterion to 0.7.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "criterion:>=0.8.0", reason = "busbar resolves criterion to 0.7.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "dimpl:<0.9.0", reason = "busbar resolves dimpl to 0.9.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "dimpl:>=0.10.0", reason = "busbar resolves dimpl to 0.9.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "flate2:<1.0.0", reason = "busbar resolves flate2 to 1.1.10; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "flate2:>=2.0.0", reason = "busbar resolves flate2 to 1.1.10; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "futures:<0.3.0", reason = "busbar resolves futures to 0.3.34; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "futures:>=0.4.0", reason = "busbar resolves futures to 0.3.34; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "getrandom:<0.2.0", reason = "busbar resolves getrandom to 0.2.17, 0.3.4, 0.4.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "getrandom:>=0.5.0", reason = "busbar resolves getrandom to 0.2.17, 0.3.4, 0.4.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "hex:<0.4.0", reason = "busbar resolves hex to 0.4.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "hex:>=0.5.0", reason = "busbar resolves hex to 0.4.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "http:<1.0.0", reason = "busbar resolves http to 1.4.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "http:>=2.0.0", reason = "busbar resolves http to 1.4.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "http-body:<1.0.0", reason = "busbar resolves http-body to 1.1.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "http-body:>=2.0.0", reason = "busbar resolves http-body to 1.1.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "http-body-util:<0.1.0", reason = "busbar resolves http-body-util to 0.1.5; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "http-body-util:>=0.2.0", reason = "busbar resolves http-body-util to 0.1.5; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "httpdate:<1.0.0", reason = "busbar resolves httpdate to 1.0.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "httpdate:>=2.0.0", reason = "busbar resolves httpdate to 1.0.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "hyper:>=2.0.0", reason = "busbar resolves hyper to 1.11.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "hyper-util:<0.1.0", reason = "busbar resolves hyper-util to 0.1.20; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "hyper-util:>=0.2.0", reason = "busbar resolves hyper-util to 0.1.20; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "idna:<1.0.0", reason = "busbar resolves idna to 1.1.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "idna:>=2.0.0", reason = "busbar resolves idna to 1.1.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "idna_adapter:<1.0.0", reason = "busbar resolves idna_adapter to 1.1.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "idna_adapter:>=2.0.0", reason = "busbar resolves idna_adapter to 1.1.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "indexmap:<2.0.0", reason = "busbar resolves indexmap to 2.14.2; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "indexmap:>=3.0.0", reason = "busbar resolves indexmap to 2.14.2; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "itoa:<1.0.0", reason = "busbar resolves itoa to 1.0.18; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "itoa:>=2.0.0", reason = "busbar resolves itoa to 1.0.18; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "jsonschema:<0.49.0", reason = "busbar resolves jsonschema to 0.49.9; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "jsonschema:>=0.50.0", reason = "busbar resolves jsonschema to 0.49.9; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "libc:<0.2.0", reason = "busbar resolves libc to 0.2.191; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "libc:>=0.3.0", reason = "busbar resolves libc to 0.2.191; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "libloading:<0.9.0", reason = "busbar resolves libloading to 0.9.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "libloading:>=0.10.0", reason = "busbar resolves libloading to 0.9.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "log:<0.4.0", reason = "busbar resolves log to 0.4.30; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "log:>=0.5.0", reason = "busbar resolves log to 0.4.30; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "loom:<0.7.0", reason = "busbar resolves loom to 0.7.2; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "loom:>=0.8.0", reason = "busbar resolves loom to 0.7.2; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "memchr:<2.0.0", reason = "busbar resolves memchr to 2.8.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "memchr:>=3.0.0", reason = "busbar resolves memchr to 2.8.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "metrics:<0.24.0", reason = "busbar resolves metrics to 0.24.6; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "metrics:>=0.25.0", reason = "busbar resolves metrics to 0.24.6; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "metrics-util:<0.20.0", reason = "busbar resolves metrics-util to 0.20.4; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "metrics-util:>=0.21.0", reason = "busbar resolves metrics-util to 0.20.4; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "num-bigint:<0.4.0", reason = "busbar resolves num-bigint to 0.4.6; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "num-bigint:>=0.5.0", reason = "busbar resolves num-bigint to 0.4.6; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "oauth-as:<1.0.0", reason = "busbar resolves oauth-as to 1.0.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "oauth-as:>=2.0.0", reason = "busbar resolves oauth-as to 1.0.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "proc-macro2:<1.0.0", reason = "busbar resolves proc-macro2 to 1.0.106; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "proc-macro2:>=2.0.0", reason = "busbar resolves proc-macro2 to 1.0.106; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "psl:<2.0.0", reason = "busbar resolves psl to 2.1.244; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "psl:>=3.0.0", reason = "busbar resolves psl to 2.1.244; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "quote:<1.0.0", reason = "busbar resolves quote to 1.0.45; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "quote:>=2.0.0", reason = "busbar resolves quote to 1.0.45; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "reqwest:<0.12.0", reason = "busbar resolves reqwest to 0.12.28; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "reqwest:>=0.13.0", reason = "busbar resolves reqwest to 0.12.28; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "rustls-pki-types:<1.0.0", reason = "busbar resolves rustls-pki-types to 1.15.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "rustls-pki-types:>=2.0.0", reason = "busbar resolves rustls-pki-types to 1.15.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "ryu:<1.0.0", reason = "busbar resolves ryu to 1.0.23; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "ryu:>=2.0.0", reason = "busbar resolves ryu to 1.0.23; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "schemars:<1.0.0", reason = "busbar resolves schemars to 1.2.2; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "schemars:>=2.0.0", reason = "busbar resolves schemars to 1.2.2; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "serde:<1.0.0", reason = "busbar resolves serde to 1.0.229; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "serde:>=2.0.0", reason = "busbar resolves serde to 1.0.229; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "serde_json:<1.0.0", reason = "busbar resolves serde_json to 1.0.151; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "serde_json:>=2.0.0", reason = "busbar resolves serde_json to 1.0.151; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "serde_urlencoded:<0.7.0", reason = "busbar resolves serde_urlencoded to 0.7.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "serde_urlencoded:>=0.8.0", reason = "busbar resolves serde_urlencoded to 0.7.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "smallvec:<1.0.0", reason = "busbar resolves smallvec to 1.16.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "smallvec:>=2.0.0", reason = "busbar resolves smallvec to 1.16.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "socket2:<0.6.0", reason = "busbar resolves socket2 to 0.6.4; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "socket2:>=0.7.0", reason = "busbar resolves socket2 to 0.6.4; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "sonic-rs:<0.5.0", reason = "busbar resolves sonic-rs to 0.5.10; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "sonic-rs:>=0.6.0", reason = "busbar resolves sonic-rs to 0.5.10; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "syn:<2.0.0", reason = "busbar resolves syn to 2.0.117, 3.0.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "syn:>=4.0.0", reason = "busbar resolves syn to 2.0.117, 3.0.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tar:<0.4.0", reason = "busbar resolves tar to 0.4.46; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tar:>=0.5.0", reason = "busbar resolves tar to 0.4.46; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tikv-jemalloc-sys:<0.6.0", reason = "busbar resolves tikv-jemalloc-sys to 0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tikv-jemalloc-sys:>=0.7.0", reason = "busbar resolves tikv-jemalloc-sys to 0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tikv-jemallocator:<0.6.0", reason = "busbar resolves tikv-jemallocator to 0.6.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tikv-jemallocator:>=0.7.0", reason = "busbar resolves tikv-jemallocator to 0.6.1; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tokio:<1.0.0", reason = "busbar resolves tokio to 1.53.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tokio:>=2.0.0", reason = "busbar resolves tokio to 1.53.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tokio-util:<0.7.0", reason = "busbar resolves tokio-util to 0.7.18; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tokio-util:>=0.8.0", reason = "busbar resolves tokio-util to 0.7.18; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tower:<0.5.0", reason = "busbar resolves tower to 0.5.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tower:>=0.6.0", reason = "busbar resolves tower to 0.5.3; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tracing:<0.1.0", reason = "busbar resolves tracing to 0.1.44; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tracing:>=0.2.0", reason = "busbar resolves tracing to 0.1.44; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tracing-core:<0.1.0", reason = "busbar resolves tracing-core to 0.1.36; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tracing-core:>=0.2.0", reason = "busbar resolves tracing-core to 0.1.36; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tracing-log:<0.2.0", reason = "busbar resolves tracing-log to 0.2.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tracing-log:>=0.3.0", reason = "busbar resolves tracing-log to 0.2.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tracing-subscriber:<0.3.0", reason = "busbar resolves tracing-subscriber to 0.3.23; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "tracing-subscriber:>=0.4.0", reason = "busbar resolves tracing-subscriber to 0.3.23; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "unicode-normalization:<0.1.0", reason = "busbar resolves unicode-normalization to 0.1.25; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "unicode-normalization:>=0.2.0", reason = "busbar resolves unicode-normalization to 0.1.25; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "url:<2.0.0", reason = "busbar resolves url to 2.5.8; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "url:>=3.0.0", reason = "busbar resolves url to 2.5.8; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "webpki-roots:<1.0.0", reason = "busbar resolves webpki-roots to 1.0.10; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "webpki-roots:>=2.0.0", reason = "busbar resolves webpki-roots to 1.0.10; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "zeroize:<1.0.0", reason = "busbar resolves zeroize to 1.9.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
+    { crate = "zeroize:>=2.0.0", reason = "busbar resolves zeroize to 1.9.0; a plugin may not pull a second version (OWNER 2026-10-02)" },
+]
+# Reviewed duplicate exceptions that occur in this plugin's Cargo.lock. Core duplicates and
+# explicit dependency-policy exceptions do not pre-authorize absent versions. Inherited core
+# duplicate semver lines emit only exact versions currently locked by this plugin.
+skip = [
+    { crate = "syn@2.0.117", reason = "busbar's own lock holds this duplicate" },
+    { crate = "syn@3.0.3", reason = "busbar's own lock holds this duplicate" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+    # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 407f4613352ef2960984e4876fde31ce5a633e15 deny.toml: the engine (busbar-plugin-sdk) and the fork of each [patch.crates-io] row heal renders into Cargo.toml; a hand edit inside is overwritten
+    "https://github.com/GetBusbar/busbar.git",
+    # END RENDERED by `busbar-release plugin heal`
+]

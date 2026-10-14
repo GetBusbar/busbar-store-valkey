@@ -1,28 +1,51 @@
 # SPDX-License-Identifier: Apache-2.0
 [package]
 name = "busbar-store-valkey"
-version = "1.0.0"
-publish = false            # internal workspace crate; never goes to crates.io
-edition = "2021"
-rust-version = "1.97"
-description = "The Valkey backend for busbar's durable governance store — the shared, multi-node db plugin over a KV data model. Implements busbar_api::Store on a mutex-guarded synchronous valkey connection."
-license = "Apache-2.0"
+version = "1.6.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The Valkey store for busbar's kind:store plugin family, on the MIN-3 SDK: neutral read, scan and commit primitives over a Valkey server the host dials (RESP2, one atomic script per op)."
 
+[lints]
+workspace = true
+
+[lib]
+# rlib only: the logic and `PLUGIN`. A build that LINKS this crate registers `&PLUGIN` as its row (no
+# symbol is exported from here); the dropped-in cdylib is `busbar-store-valkey-plugin` (same repo),
+# which exports the same header as `busbar_plugin` (`export!`).
+crate-type = ["rlib"]
+
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk and nothing else;
+# third-party crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
-# INTERIM: busbarAI isn't public yet, so this is a local path dependency into a sibling checkout of
-# the monorepo. Once busbarAI ships publicly this should become a git (pinned rev/tag) or crates.io
-# dependency instead — same pattern already applied to busbar-plugin-sdk in ../store-valkey-plugin.
-busbar-api = { path = "../../busbarAI/crates/api" }
-# The upstream RESP client, SYNCHRONOUS only (no async runtime), with rustls-backed TLS for
-# rediss:// URLs. NOTE: this is the ONE name in this repo that is deliberately NOT "valkey" — it is
-# an upstream crates.io package still published under its pre-fork name, so it is not ours to
-# rename; the server it talks to is Valkey, and the RESP dialect is the same one Valkey speaks.
-# Trimming default-features keeps the dependency tree small and license-clean (this crate + its deps
-# are MIT/Apache/BSD — all already in deny.toml's allow-list) and avoids pulling a second async stack
-# into the plugin; the rustls backend reuses the single TLS stack the workspace already pins.
-redis = { version = "1", default-features = false, features = ["tls-rustls"] }
-# The rediss:// TLS path builds its rustls config against the PROCESS default crypto provider; this
-# crate may live inside a plugin cdylib with its own rustls static state, so it installs the ring
-# provider explicitly at connect. ring only — the same single provider the workspace already pins.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-serde_json = "1"
+busbar-plugin-sdk = { workspace = true }
+# NO RESP CLIENT AND NO TLS STACK: the store speaks RESP2 itself (`src/resp.rs`) over the HOST'S
+# CONNECTOR: every op is one connection the host dials, secures and wakes; the plugin image holds no socket.
+serde_json = { workspace = true, features = ["raw_value"] }
+# The 1.5.5 rows the conversion reads are JSON documents.
+serde = { workspace = true }
+# The URL is split by hand over a wiping buffer (src/target.rs) and the settings bag is read by the store's
+# own JSON reader (src/settings.rs): a general parser keeps the password in plain buffers it drops unwiped
+# (busbar#463). percent-encoding decodes the userinfo in place.
+percent-encoding = { workspace = true }
+# Passwords, stored values and request bytes are wiped when they are dropped.
+zeroize = { workspace = true }
+# Lower-case hex of binary key components.
+hex = { workspace = true }
+
+[features]
+# Test-only (workspace.metadata.busbar test-only-features): the plugin crate's wire golden recorder drives
+# this image over the SDK's host side.
+golden = ["busbar-plugin-sdk/host"]
+
+[dev-dependencies]
+jsonschema = { workspace = true }
+# The URL parser the store replaced (the upstream driver's), kept to prove the hand split reads as it did.
+url = { workspace = true }
+# Drives the store's async wire over a plain socket on a current-thread runtime.
+tokio = { workspace = true, features = ["rt"] }
+# The live-script tests spawn a disposable valkey-server (`test-support/server.rs`) and read what landed in
+# it INDEPENDENTLY of the store, with the upstream RESP client (tests only; never in the shipped image).
+redis = { workspace = true }
