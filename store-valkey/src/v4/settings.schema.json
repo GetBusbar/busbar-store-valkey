@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "url"
+  ],
+  "if": {
+    "required": ["input_budget"]
+  },
+  "then": {
+    "properties": {
+      "durability": { "const": "local" }
+    }
+  },
+  "properties": {
+    "url": {
+      "type": "string",
+      "minLength": 1
+    },
+    "durability": {
+      "description": "local (the default and the only value a current bag accepts) requires verified healthy AOF, appendfsync always and no fsync suppression. The store is durable only: ephemeral is refused (use the memory store). A 1.5.5 bag has none, or one 1.5.5 ignored: `open` states `local` back."
+    },
+    "input_budget": {
+      "type": "integer",
+      "minimum": 16777216,
+      "description": "Per-instance request and reply budget in bytes (default 67108864); at least 16777216, this store's max_out (core sizes one commit up to it). Only a current bag carries it: a 1.5.5 bag has none and gains the default."
+    },
+    "connect_timeout_ms": {
+      "description": "A 1.5.x setting: `open` moves it to core's limits and drops it from the bag."
+    }
+  }
+}
