@@ -29,8 +29,6 @@ const COMMON: &str = include_str!("common.lua");
 #[cfg(test)]
 const CONNECT: &str = include_str!("connect.lua");
 #[cfg(test)]
-const READ: &str = include_str!("read.lua");
-#[cfg(test)]
 const SCAN: &str = include_str!("scan.lua");
 #[cfg(test)]
 const COMMIT: &str = include_str!("commit.lua");
