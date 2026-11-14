@@ -99,7 +99,7 @@ impl Prepared {
                 ordinal,
             });
         }
-        entries.sort_unstable_by_key(|entry| (tag(entry.family), entry.group, entry.ordinal));
+        entries.sort_by_key(|entry| (tag(entry.family), entry.group, entry.ordinal));
         Ok(Self {
             entries,
             layout,

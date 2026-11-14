@@ -964,7 +964,7 @@ impl OwnBackend {
             };
             names.push(name)
         }
-        names.sort_unstable();
+        names.sort();
         if names.windows(2).any(|v| v[0] == v[1]) {
             return Err(l::Error::Corrupt);
         };
