@@ -396,17 +396,19 @@ impl OwnBackend {
             source.predicates.len().to_string().into_bytes(),
         ]);
         for item in &source.predicates {
-            args.push(record(&base, item.address.namespace, &item.address.key).into_bytes());
-            args.push(match &item.expected {
-                ExpectedValue::Absent => vec![0],
-                ExpectedValue::Exact(v) => {
-                    let mut value = vec![1];
-                    value.extend_from_slice(v.expose_own(&self.0.owner));
-                    value
-                }
-            });
+            busbar_contract::secure::push(
+                &mut args,
+                record(&base, item.address.namespace, &item.address.key).into_bytes(),
+            );
+            busbar_contract::secure::push(
+                &mut args,
+                match &item.expected {
+                    ExpectedValue::Absent => vec![0],
+                    ExpectedValue::Exact(v) => [&[1_u8][..], v.expose_own(&self.0.owner)].concat(),
+                },
+            );
         }
-        args.push(source.mutations.len().to_string().into_bytes());
+        busbar_contract::secure::push(&mut args, source.mutations.len().to_string().into_bytes());
         for item in &source.mutations {
             let (kind, key, value, namespace) = match item {
                 Mutation::Put { address, value } => (
@@ -440,7 +442,9 @@ impl OwnBackend {
                     )
                 }
             };
-            args.extend([kind, key.into_bytes(), value, hex(&namespace).into_bytes()]);
+            for arg in [kind, key.into_bytes(), value, hex(&namespace).into_bytes()] {
+                busbar_contract::secure::push(&mut args, arg);
+            }
         }
         Ok(args)
     }
