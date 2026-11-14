@@ -1460,7 +1460,7 @@ impl OwnBackend {
     pub(super) async fn native_eval(
         &self,
         c: &mut Conn,
-        source: &str,
+        script: &Lua,
         args: &[Vec<u8>],
     ) -> Result<Zeroizing<Vec<Vec<u8>>>, crate::resp::RedisError> {
         let binding = {
@@ -1476,22 +1476,23 @@ impl OwnBackend {
                 .map(|control| (control.id, control.token))
         };
         let Some((id, token)) = binding else {
-            return super::eval(c, source, args).await;
+            return super::eval(c, &script.plain, args).await;
         };
         self.authorize_target(c, id, token)
             .await
             .map_err(|_| crate::resp::RedisError::refused("V4_SOURCE_CHANGED"))?;
-        const GUARD: &str = "local raw=redis.call('GET',KEYS[2]); if not raw then return redis.error_reply('V4_SOURCE_CHANGED') end local c=cjson.decode(raw); local token=ARGV[#ARGV]; table.remove(ARGV); if c.stage<4 or #c.token~=32 or string.char(unpack(c.token))~=token then return redis.error_reply('V4_SOURCE_CHANGED') end\n";
-        cmd("EVAL")
-            .arg(format!("{GUARD}{COMMON}\n{source}"))
-            .arg(2)
-            .arg(target_meta(id))
-            .arg(JOURNAL)
-            .arg(args)
-            .arg(token.as_slice())
-            .query(c)
+        let meta = target_meta(id);
+        script
+            .guarded
+            .run(c, |command| {
+                command
+                    .arg(2)
+                    .arg(&meta)
+                    .arg(JOURNAL)
+                    .arg(args)
+                    .arg(token.as_slice());
+            })
             .await
-            .map(Zeroizing::new)
     }
     async fn authorize_target(
         &self,

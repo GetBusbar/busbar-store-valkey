@@ -30,6 +30,99 @@ const READ: &str = include_str!("read.lua");
 const SCAN: &str = include_str!("scan.lua");
 const COMMIT: &str = include_str!("commit.lua");
 const GC: &str = include_str!("gc.lua");
+/// The upgrade guard a per-op script runs behind while a native upgrade holds its target: it
+/// checks the target's owner token, which travels as the last ARGV and is popped here.
+const GUARD: &str = "local raw=redis.call('GET',KEYS[2]); if not raw then return redis.error_reply('V4_SOURCE_CHANGED') end local c=cjson.decode(raw); local token=ARGV[#ARGV]; table.remove(ARGV); if c.stage<4 or #c.token~=32 or string.char(unpack(c.token))~=token then return redis.error_reply('V4_SOURCE_CHANGED') end\n";
+/// A script could not be loaded (or the server lost it twice in one op): nothing ran.
+const SCRIPT_UNAVAILABLE: &str = "V4_SCRIPT_UNAVAILABLE";
+
+/// A per-op script. Its body is sent once per process with `SCRIPT LOAD` (again only after the
+/// server answers `NOSCRIPT`), and every op sends `EVALSHA` of the SHA1 the server returned.
+struct Script {
+    guarded: bool,
+    source: &'static str,
+    sha: OnceLock<String>,
+}
+impl Script {
+    const fn new(source: &'static str, guarded: bool) -> Self {
+        Self {
+            guarded,
+            source,
+            sha: OnceLock::new(),
+        }
+    }
+    async fn load(&self, c: &mut Conn) -> Result<&str, crate::resp::RedisError> {
+        let body = if self.guarded {
+            format!("{GUARD}{COMMON}\n{}", self.source)
+        } else {
+            format!("{COMMON}\n{}", self.source)
+        };
+        let unavailable = || crate::resp::RedisError::refused(SCRIPT_UNAVAILABLE);
+        let sha: String = cmd("SCRIPT")
+            .arg("LOAD")
+            .arg(body.as_str())
+            .query(c)
+            .await
+            .map_err(|_| unavailable())?;
+        if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(unavailable());
+        }
+        let kept = self.sha.get_or_init(|| sha.clone());
+        if *kept != sha {
+            return Err(unavailable());
+        }
+        Ok(kept)
+    }
+    /// `EVALSHA <sha>` followed by what `tail` appends. A `NOSCRIPT` answer means nothing ran:
+    /// load once and retry once; a second `NOSCRIPT` is [`SCRIPT_UNAVAILABLE`].
+    async fn run(
+        &self,
+        c: &mut Conn,
+        tail: impl Fn(&mut crate::resp::Cmd),
+    ) -> Result<zeroize::Zeroizing<Vec<Vec<u8>>>, crate::resp::RedisError> {
+        let mut loaded = false;
+        let mut sha = match self.sha.get() {
+            Some(sha) => sha.as_str(),
+            None => {
+                loaded = true;
+                self.load(c).await?
+            }
+        };
+        loop {
+            let mut command = cmd("EVALSHA");
+            command.arg(sha);
+            tail(&mut command);
+            match command.query(c).await {
+                Err(e) if e.to_string().starts_with("NOSCRIPT") => {
+                    if loaded {
+                        return Err(crate::resp::RedisError::refused(SCRIPT_UNAVAILABLE));
+                    }
+                    loaded = true;
+                    sha = self.load(c).await?;
+                }
+                answer => return answer.map(zeroize::Zeroizing::new),
+            }
+        }
+    }
+}
+/// One per-op script in its two process-wide forms: plain, and behind the upgrade guard.
+struct Lua {
+    plain: Script,
+    guarded: Script,
+}
+impl Lua {
+    const fn new(source: &'static str) -> Self {
+        Self {
+            plain: Script::new(source, false),
+            guarded: Script::new(source, true),
+        }
+    }
+}
+static CONNECT_LUA: Script = Script::new(CONNECT, false);
+static READ_LUA: Lua = Lua::new(READ);
+static SCAN_LUA: Lua = Lua::new(SCAN);
+static COMMIT_LUA: Lua = Lua::new(COMMIT);
+static GC_LUA: Lua = Lua::new(GC);
 
 /// This type and its owner seal stay private to the primitive door.
 #[derive(Clone)]
@@ -144,17 +237,14 @@ fn guard(time: Option<TimeGuard>) -> [Vec<u8>; 2] {
 }
 async fn eval(
     c: &mut Conn,
-    source: &str,
+    script: &Script,
     args: &[Vec<u8>],
 ) -> Result<zeroize::Zeroizing<Vec<Vec<u8>>>, crate::resp::RedisError> {
-    cmd("EVAL")
-        .arg(format!("{COMMON}\n{source}"))
-        .arg(1)
-        .arg(META)
-        .arg(args)
-        .query(c)
+    script
+        .run(c, |command| {
+            command.arg(1).arg(META).arg(args);
+        })
         .await
-        .map(zeroize::Zeroizing::new)
 }
 fn fault(error: crate::resp::RedisError, commit: bool) -> Failure {
     // Only these deliberate script errors precede the publication instruction.
@@ -163,6 +253,9 @@ fn fault(error: crate::resp::RedisError, commit: bool) -> Failure {
         Failure::Corrupt
     } else if text.contains("V4_RESOURCE") {
         Failure::Refused
+    } else if text.contains(SCRIPT_UNAVAILABLE) || text.starts_with("NOSCRIPT") {
+        // The script never ran, so even a commit had no effect.
+        Failure::Unavailable
     } else if commit {
         Failure::Unknown
     } else {
@@ -277,7 +370,7 @@ impl OwnBackend {
             persistent(self.0.proposed),
             prefix(self.0.proposed).into_bytes(),
         ];
-        let answer = eval(c, CONNECT, &args)
+        let answer = eval(c, &CONNECT_LUA, &args)
             .await
             .map_err(|_| "v4 metadata initialization failed; reopen to inspect persistent state")?;
         let bytes = match answer.as_slice() {
@@ -309,7 +402,7 @@ impl OwnBackend {
         let observed = self
             .native_eval(
                 c,
-                READ,
+                &READ_LUA,
                 &[
                     persistent(info),
                     Vec::new(),
@@ -348,7 +441,7 @@ impl OwnBackend {
         let reply = self
             .native_eval(
                 c,
-                GC,
+                &GC_LUA,
                 &[
                     persistent(info),
                     address.into_bytes(),
@@ -538,7 +631,7 @@ impl Backend for OwnBackend {
         let count = request.addresses.len();
         operation!(self, op, me, c, {
             let rows = me
-                .native_eval(&mut c, READ, &args)
+                .native_eval(&mut c, &READ_LUA, &args)
                 .await
                 .map_err(|e| fault(e, false))?;
             match rows.as_slice() {
@@ -612,7 +705,7 @@ impl Backend for OwnBackend {
         ];
         operation!(self, op, me, c, {
             let response = me
-                .native_eval(&mut c, SCAN, &args)
+                .native_eval(&mut c, &SCAN_LUA, &args)
                 .await
                 .map_err(|e| fault(e, false))?;
             let _ = &me;
@@ -668,7 +761,7 @@ impl Backend for OwnBackend {
         }
         operation!(self, op, me, c, {
             let response = me
-                .native_eval(&mut c, COMMIT, &args)
+                .native_eval(&mut c, &COMMIT_LUA, &args)
                 .await
                 .map_err(|e| fault(e, true))?;
             // A maintenance failure cannot erase the definitive publication answer.
@@ -718,7 +811,7 @@ impl Backend for OwnBackend {
         let args = vec![persistent(info), Vec::new(), Vec::new()];
         operation!(self, op, me, c, {
             let response = me
-                .native_eval(&mut c, READ, &args)
+                .native_eval(&mut c, &READ_LUA, &args)
                 .await
                 .map_err(|e| fault(e, false))?;
             match response.as_slice() {
