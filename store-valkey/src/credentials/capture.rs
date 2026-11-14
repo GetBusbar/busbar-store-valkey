@@ -40,7 +40,7 @@ fn normalized(text: &str) -> Zeroizing<String> {
     let mut out = Zeroizing::new(String::with_capacity(text.len()));
     for c in text.trim_matches(|c: char| c <= '\u{20}').chars() {
         if !matches!(c, '\t' | '\n' | '\r') {
-            busbar_contract::secure::append_str(&mut out, (c).encode_utf8(&mut [0; 4]));
+            busbar_contract::secure::append_str(&mut out, c.encode_utf8(&mut [0; 4]));
         }
     }
     out
