@@ -661,6 +661,225 @@ fn v4_real_server_door_uses_host_connections_and_returns_persistent_metadata() {
     });
 }
 
+/// `calls=` of one `INFO commandstats` row (0 when the command has not run yet).
+fn command_calls(server: &mut Server, command: &str) -> u64 {
+    let info: String = redis::cmd("INFO")
+        .arg("commandstats")
+        .query(&mut server.conn)
+        .unwrap();
+    let row = format!("cmdstat_{command}:");
+    info.lines()
+        .find_map(|line| line.strip_prefix(row.as_str()))
+        .and_then(|fields| fields.split(',').next())
+        .and_then(|calls| calls.strip_prefix("calls="))
+        .map_or(0, |n| n.parse().unwrap())
+}
+
+/// WASTE-STORES W17 (test 8): every op sends `EVALSHA` of a script loaded once per process, never
+/// the 3.5-9.3 KB script body with `EVAL`. After `SCRIPT FLUSH` one `SCRIPT LOAD` restores it.
+#[test]
+#[ignore = "launches an isolated real Valkey; set BUSBAR_V4_TEST_TMP and BUSBAR_VALKEY_SERVER"]
+fn v4_real_server_ops_send_script_hashes_not_script_bodies() {
+    use busbar_plugin_loader::dispatch::kinds::store_v4::StoreV4;
+    use busbar_plugin_loader::dispatch::{
+        load_linked, Bind, ConnTable, DispatchConfig, Dispatcher, LinkedRow, NoSink,
+    };
+    use busbar_plugin_loader::store_v4::{Limits, LoadedPersistence};
+    let mut server = Server::start();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dispatcher = Arc::new(Dispatcher::new(
+            DispatchConfig::default(),
+            busbar_contract::services::test_caller_binding(),
+        ));
+        let conns = valkey_io::host(
+            dispatcher.conn_waker(),
+            busbar_contract::transport::EgressTrust::default(),
+        );
+        let row = LinkedRow::of_kind::<StoreV4>(
+            super::door as busbar_contract::abi::mechanism::door::DoorFn,
+        )
+        .unwrap();
+        let loaded = load_linked::<StoreV4>(
+            &row,
+            Bind {
+                instance: Arc::from("valkey-v4-script-hashes"),
+                max_inflight_cap: 64,
+                sink: Arc::new(NoSink),
+                dispatcher: dispatcher.adopter(),
+                conns: ConnTable::Host(
+                    busbar_contract::conn::admissions::AdmissionAuthority::issue(
+                        &busbar_contract::caps::KernelSeal::acquire_for_kernel(),
+                        conns.clone(),
+                        busbar_contract::secret_ref::Sugars::default(),
+                    ),
+                ),
+            },
+        )
+        .unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "url": format!("redis://127.0.0.1:{}", server.port),
+            "input_budget": 67108864,
+            "durability": "ephemeral"
+        }))
+        .unwrap();
+        let limits = Limits {
+            descriptor_bytes: 1 << 20,
+            output_items: 1 << 20,
+            output_bytes: 1 << 24,
+            decode_bytes: 1 << 25,
+        };
+        let store = LoadedPersistence::open(loaded, dispatcher.clone(), &bytes, limits)
+            .await
+            .unwrap();
+        let info = store.info();
+        let addresses = [
+            Address {
+                namespace: control::NAMESPACE.0,
+                key: control::DATASET_KEY.to_vec(),
+            },
+            Address {
+                namespace: control::NAMESPACE.0,
+                key: control::writer_key([2; 16]).to_vec(),
+            },
+        ];
+        let values = [
+            control::Dataset {
+                id: info.dataset,
+                writer_epoch: 1,
+            }
+            .encode()
+            .unwrap()
+            .to_vec(),
+            control::Writer {
+                retired_through: 0,
+                admitted_through: 1,
+            }
+            .encode()
+            .unwrap()
+            .to_vec(),
+        ];
+        let id = AttemptId {
+            dataset: info.dataset,
+            writer: [2; 16],
+            operation: [1; 16],
+            writer_epoch: 1,
+            execution_epoch: 1,
+        };
+        let initial = p::Candidate {
+            id,
+            codec: p::CANDIDATE_VERSION,
+            predicates: addresses
+                .iter()
+                .map(|a| Predicate {
+                    address: a.clone(),
+                    expected: ExpectedValue::Absent,
+                })
+                .collect(),
+            mutations: addresses
+                .into_iter()
+                .zip(values)
+                .map(|(address, value)| Mutation::Put {
+                    address,
+                    value: Secret::new(value),
+                })
+                .collect(),
+            time: None,
+            result: Secret::new(Vec::new()),
+        };
+        assert!(matches!(
+            store
+                .commit(PreparedCandidate::new(initial).unwrap())
+                .await
+                .unwrap(),
+            Decision::Applied(_)
+        ));
+        let commit = |op: u8| {
+            PreparedCandidate::new(p::Candidate {
+                id: AttemptId {
+                    operation: [op; 16],
+                    ..id
+                },
+                codec: p::CANDIDATE_VERSION,
+                predicates: Vec::new(),
+                mutations: vec![Mutation::Put {
+                    address: at(&[op]),
+                    value: Secret::new(b"v".to_vec()),
+                }],
+                time: None,
+                result: Secret::new(Vec::new()),
+            })
+            .unwrap()
+        };
+        let read = || {
+            Arc::new(p::Read {
+                dataset: info.dataset,
+                addresses: vec![at(&[3])],
+                time: None,
+            })
+        };
+        let scan = || {
+            Arc::new(p::Scan {
+                dataset: info.dataset,
+                namespace: NamespaceId([7; 16]),
+                prefix: Vec::new(),
+                after: None,
+                generation: None,
+                allow_change: false,
+                max_items: 10,
+                max_bytes: 1024,
+            })
+        };
+        // Warm every op's script once.
+        assert!(matches!(
+            store.commit(commit(2)).await.unwrap(),
+            Decision::Applied(_)
+        ));
+        store.read(read()).await.unwrap();
+        store.scan(scan()).await.unwrap();
+        let (eval, evalsha) = (
+            command_calls(&mut server, "eval"),
+            command_calls(&mut server, "evalsha"),
+        );
+        for op in 3..13 {
+            assert!(matches!(
+                store.commit(commit(op)).await.unwrap(),
+                Decision::Applied(_)
+            ));
+            store.read(read()).await.unwrap();
+            store.scan(scan()).await.unwrap();
+        }
+        assert_eq!(
+            command_calls(&mut server, "eval") - eval,
+            0,
+            "no op may send a script body"
+        );
+        assert_eq!(
+            command_calls(&mut server, "evalsha") - evalsha,
+            30,
+            "each of 10 commits, reads and scans is exactly one EVALSHA"
+        );
+        let _: () = redis::cmd("SCRIPT")
+            .arg("FLUSH")
+            .query(&mut server.conn)
+            .unwrap();
+        let load = command_calls(&mut server, "script|load");
+        assert!(matches!(
+            store.commit(commit(13)).await.unwrap(),
+            Decision::Applied(_)
+        ));
+        assert_eq!(
+            command_calls(&mut server, "script|load") - load,
+            1,
+            "a flushed script is loaded again once"
+        );
+        assert_eq!(command_calls(&mut server, "eval") - eval, 0);
+    });
+}
+
 #[test]
 #[ignore = "large admitted-range witness; isolated Valkey and explicit task tmp required"]
 fn v4_real_server_legacy_ceiling_range_uses_one_native_mset() {
