@@ -1492,12 +1492,13 @@ fn any_native_client(bytes: &[u8], matches: impl Fn(u64) -> bool) -> Result<bool
 impl OwnBackend {
     /// Target requests retain the native owner token and use their inactive
     /// metadata address. The existing primitive publication remains one MSET.
-    pub(super) async fn native_eval(
+    pub(super) async fn native_eval<R>(
         &self,
         c: &mut Conn,
         script: Script,
         args: &Args,
-    ) -> Result<Bulks, crate::resp::RedisError> {
+        read: impl FnOnce(&[&[u8]]) -> R,
+    ) -> Result<R, crate::resp::RedisError> {
         let binding = {
             let state = self
                 .0
@@ -1511,7 +1512,7 @@ impl OwnBackend {
                 .map(|control| (control.id, control.token))
         };
         let Some((id, token)) = binding else {
-            return super::eval(c, script, args).await;
+            return super::eval_in_place(c, script, args, read).await;
         };
         self.authorize_target(c, id, token)
             .await
@@ -1524,7 +1525,7 @@ impl OwnBackend {
             .arg(JOURNAL)
             .arg(args)
             .arg(token.as_slice());
-        command.query(c).await
+        c.query_in_place(&command, read).await
     }
     async fn authorize_target(
         &self,

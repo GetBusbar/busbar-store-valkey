@@ -111,6 +111,12 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// The store's one monotonic clock. Request-path code reads it once per op and passes the
+/// reading down; the fleet check counts every read.
+pub(crate) fn now() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
 /// [`hex`] as it displays: the same lower-case digits, written where they are used.
 #[derive(Clone, Copy)]
 pub(crate) struct Hex<'a>(pub(crate) &'a [u8]);

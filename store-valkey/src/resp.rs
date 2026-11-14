@@ -511,7 +511,12 @@ fn walk(buf: &[u8], at: usize, depth: usize) -> RedisResult<Option<(Value, usize
             if &buf[end..after] != b"\r\n" {
                 return Err(bad("a bulk string is not terminated"));
             }
-            Ok(Some((Value::Data(buf[next..end].to_vec()), after)))
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: replies are built only for connect-time, lifecycle and migration queries; a per-op script reply is read in place (Conn::query_in_place)"
+            )]
+            let data = buf[next..end].to_vec();
+            Ok(Some((Value::Data(data), after)))
         }
         b'*' => {
             let Some(n) = length(text)? else {
@@ -789,7 +794,7 @@ pub trait FromValue: Sized {
     fn from_values(items: Vec<Value>) -> RedisResult<Vec<Self>> {
         #[expect(
             clippy::disallowed_methods,
-            reason = "config: arrays convert only for the connect-time and lifecycle queries; a per-op script reply is read in place (Bulks)"
+            reason = "config: arrays convert only for the connect-time and lifecycle queries; a per-op script reply is read in place (Conn::query_in_place)"
         )]
         let converted: RedisResult<Vec<Self>> = items.into_iter().map(Self::from_value).collect();
         converted
@@ -900,21 +905,6 @@ impl<T: FromValue> FromValue for Vec<T> {
     }
 }
 
-/// A script's reply: its array of bulk strings, kept as the parser built it (no conversion pass)
-/// and wiped when dropped.
-pub(crate) struct Bulks(ParsedItems);
-
-impl FromValue for Bulks {
-    fn from_value(v: Value) -> RedisResult<Self> {
-        let items = match v {
-            Value::Nil => Vec::new(),
-            Value::Array(items) => items,
-            other => vec![other],
-        };
-        Ok(Self(ParsedItems(items)))
-    }
-}
-
 /// The most bulk strings a script answers (a scan page has five).
 const MAX_ANSWER: usize = 5;
 
@@ -932,43 +922,91 @@ impl<'a> Answer<'a> {
     }
 }
 
-impl Bulks {
-    /// The reply's elements as bytes, as a `Vec<Vec<u8>>` conversion read them: a nil element is
-    /// empty, any other non-bulk element does not convert.
-    ///
-    /// # Errors
-    /// An element that is not a bulk string or nil.
-    pub(crate) fn answer(&self) -> RedisResult<Answer<'_>> {
-        answer_of(&self.0 .0)
+/// A reply element's kind by its type byte, for error text (as [`Value::shape`] names it).
+fn tag_shape(tag: Option<&u8>) -> &'static str {
+    match tag {
+        Some(b'$') => "bulk string",
+        Some(b'+') => "status",
+        Some(b':') => "integer",
+        Some(b'*') => "array",
+        Some(b'-') => "error",
+        _ => "nil",
     }
 }
 
-/// One reply's elements read in place, as [`Bulks::answer`] reads them.
-fn answer_of(items: &[Value]) -> RedisResult<Answer<'_>> {
+/// The bulk string at `at` in a measured reply and the offset after it: `None` for any other
+/// element; `Some((None, _))` for nil.
+fn bulk_at(buf: &[u8], at: usize) -> RedisResult<Option<(Option<&[u8]>, usize)>> {
+    if buf.get(at) != Some(&b'$') {
+        return Ok(None);
+    }
+    let (text, next) = line(buf, at + 1).ok_or_else(|| bad("a reply ended early"))?;
+    let Some(n) = length(text)? else {
+        return Ok(Some((None, next)));
+    };
+    let n = usize::try_from(n).map_err(|_| bad("a bulk length overflows"))?;
+    let end = next
+        .checked_add(n)
+        .ok_or_else(|| bad("a bulk length overflows"))?;
+    let bytes = buf
+        .get(next..end)
+        .ok_or_else(|| bad("a reply ended early"))?;
+    Ok(Some((Some(bytes), end + 2)))
+}
+
+/// A measured reply's bulk strings, borrowed where they arrived, read as a `Vec<Vec<u8>>` conversion read
+/// them: a nil element is empty, any other non-bulk element does not convert, and an
+/// error reply is the server's refusal.
+fn answer_in_place(buf: &[u8]) -> RedisResult<Answer<'_>> {
     let mut answer = Answer {
         items: [&[]; MAX_ANSWER],
         len: 0,
     };
-    for item in items {
-        let bytes: &[u8] = match item {
-            Value::Data(bytes) => bytes,
-            Value::Nil => &[],
-            other => {
-                return Err(RedisError::type_error(Detail::Shape(
-                    "expected a bulk string, got ",
-                    other.shape(),
-                )))
-            }
-        };
-        if let Some(slot) = answer.items.get_mut(answer.len) {
-            *slot = bytes;
+    let not_bulk = |tag: Option<&u8>| {
+        RedisError::type_error(Detail::Shape(
+            "expected a bulk string, got ",
+            tag_shape(tag),
+        ))
+    };
+    match buf.first() {
+        Some(b'-') => {
+            let (text, _) = line(buf, 1).ok_or_else(|| bad("a reply ended early"))?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: an error line is the failure the caller reads, owned once"
+            )]
+            let error = String::from_utf8_lossy(text).into_owned();
+            Err(RedisError::server(error))
         }
-        answer.len += 1;
+        Some(b'*') => {
+            let (text, mut at) = line(buf, 1).ok_or_else(|| bad("a reply ended early"))?;
+            let Some(n) = length(text)? else {
+                return Ok(answer);
+            };
+            for _ in 0..n {
+                let Some((bytes, next)) = bulk_at(buf, at)? else {
+                    return Err(not_bulk(buf.get(at)));
+                };
+                if let Some(slot) = answer.items.get_mut(answer.len) {
+                    *slot = bytes.unwrap_or(&[]);
+                }
+                answer.len += 1;
+                at = next;
+            }
+            if answer.len > MAX_ANSWER {
+                answer.len = 0;
+            }
+            Ok(answer)
+        }
+        Some(b'$') => {
+            if let Some((Some(bytes), _)) = bulk_at(buf, 0)? {
+                answer.items[0] = bytes;
+                answer.len = 1;
+            }
+            Ok(answer)
+        }
+        tag => Err(not_bulk(tag)),
     }
-    if answer.len > MAX_ANSWER {
-        answer.len = 0;
-    }
-    Ok(answer)
 }
 
 fn is_array(v: &Value) -> bool {
@@ -1090,6 +1128,63 @@ impl Conn {
             };
             if let Some(v) = got {
                 return Ok(v);
+            }
+            let n = self.wire.fill().await.map_err(|e| {
+                self.wire.discard();
+                RedisError::io(&e)
+            })?;
+            if n == 0 {
+                self.wire.discard();
+                return Err(RedisError {
+                    repr: Repr::Io("the server closed the connection".into()),
+                });
+            }
+        }
+    }
+
+    /// Run `command` and read its reply in place: `read` sees the reply's bulk strings while they
+    /// are still in the connection's buffer, so a script's answer is never copied out whole.
+    pub(crate) async fn query_in_place<R>(
+        &mut self,
+        command: &Cmd,
+        read: impl FnOnce(&[&[u8]]) -> R,
+    ) -> RedisResult<R> {
+        self.send(command.args.encoded()).await?;
+        self.frame = Frame {
+            max_bytes: self.reply_budget,
+            ..Frame::default()
+        };
+        let mut read = Some(read);
+        loop {
+            let frame = &mut self.frame;
+            let got = self.wire.input(|i| -> RedisResult<Option<RedisResult<R>>> {
+                let Some(n) = frame.measure(i)? else {
+                    return Ok(None);
+                };
+                let answered = match answer_in_place(&i[..n]) {
+                    Ok(answer) => read
+                        .take()
+                        .map(|read| read(answer.as_slice()))
+                        .ok_or_else(|| bad("a reply was read twice")),
+                    Err(e) => Err(e),
+                };
+                i.drain(..n);
+                Ok(Some(answered))
+            });
+            let got = match got {
+                Ok(got) => got,
+                Err(e) => {
+                    self.wire.discard();
+                    return Err(e);
+                }
+            };
+            if let Some(answered) = got {
+                match command.watch {
+                    Watch::Set => self.watching = true,
+                    Watch::Clear => self.watching = false,
+                    Watch::Keep => {}
+                }
+                return answered;
             }
             let n = self.wire.fill().await.map_err(|e| {
                 self.wire.discard();
