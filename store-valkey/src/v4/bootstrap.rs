@@ -976,20 +976,19 @@ impl OwnBackend {
         if users.len() > 1024 {
             return Err(l::Error::Bounds);
         };
-        // busbar:expect(bp::fresh_buffer, reason = "boot: the ACL inventory sorts its user names once per inspection")
-        let mut names = Vec::new();
-        names
-            .try_reserve_exact(users.len())
-            .map_err(|_| l::Error::Bounds)?;
+        // Kept in order as it is filled (the request-path rules forbid a sort here): a name seen
+        // twice is still Corrupt, after every name has passed its bound.
+        // busbar:expect(bp::fresh_buffer, reason = "boot: the ACL inventory orders its user names once per inspection")
+        let mut names = std::collections::BTreeSet::new();
+        let mut repeated = false;
         for user in users {
             let name = value_bytes(user)?;
             if name.len() > 256 {
                 return Err(l::Error::Bounds);
             };
-            names.push(name)
+            repeated |= !names.insert(name);
         }
-        names.sort();
-        if names.windows(2).any(|v| v[0] == v[1]) {
+        if repeated {
             return Err(l::Error::Corrupt);
         };
         let mut hash = archive::Hasher::new();
@@ -1463,33 +1462,11 @@ impl OwnBackend {
     }
 }
 
-impl EvalArgs {
-    /// The same ARGV behind the native guard: `EVALSHA <sha of guard+script> 2 <target meta>
-    /// <journal> <ARGV...> <token>`, its SHA slot at [`sha_at`]`(argc + 6)`, filled when sent.
-    pub(super) fn guarded(&self, id: [u8; 16], token: &[u8]) -> Zeroizing<Vec<u8>> {
-        let meta = target_meta(id);
-        let Ok((guarded, _)) = crate::resp::command(|e| -> Result<(), std::convert::Infallible> {
-            e.arg(b"EVALSHA");
-            e.arg(&SHA_SLOT);
-            e.arg(b"2");
-            e.arg(meta.as_bytes());
-            e.arg(JOURNAL.as_bytes());
-            e.splice(self.argv(), self.argc);
-            e.arg(token);
-            Ok(())
-        });
-        guarded
-    }
-}
-
-fn target_meta(id: [u8; 16]) -> String {
-    format!("busbar:v4:bootstrap:target:{}", hex(&id))
-}
-struct NativeClient {
-    id: u64,
-}
-fn native_clients(bytes: &[u8]) -> Result<Vec<NativeClient>, l::Error> {
-    let mut clients = Vec::new();
+const TARGET_META: &str = "busbar:v4:bootstrap:target:";
+/// Whether any client in a `CLIENT LIST` reply satisfies `matches`. Every line is read, and each
+/// must name exactly one id.
+fn any_native_client(bytes: &[u8], matches: impl Fn(u64) -> bool) -> Result<bool, l::Error> {
+    let mut found = false;
     for line in bytes.split(|v| *v == b'\n').filter(|v| !v.is_empty()) {
         let mut id = None;
         for field in line.split(|v| *v == b' ') {
@@ -1519,8 +1496,8 @@ impl OwnBackend {
         &self,
         c: &mut Conn,
         script: &Script,
-        args: &mut EvalArgs,
-        answer: impl FnOnce(&[&[u8]]) -> R,
+        args: &Args,
+        read: impl FnOnce(&[&[u8]]) -> R,
     ) -> Result<R, crate::resp::RedisError> {
         let binding = {
             let state = self
@@ -1535,14 +1512,26 @@ impl OwnBackend {
                 .map(|control| (control.id, control.token))
         };
         let Some((id, token)) = binding else {
-            return args.run(c, answer).await;
+            return super::eval_in_place(c, script, args, read).await;
         };
         self.authorize_target(c, id, token)
             .await
             .map_err(|_| crate::resp::RedisError::refused("V4_SOURCE_CHANGED"))?;
-        let mut guarded = args.guarded(id, &token);
-        let at = sha_at(args.argc + 6);
-        run_script(c, script, true, &mut guarded, at, answer).await
+        super::run_script(
+            c,
+            script,
+            true,
+            |command| {
+                command
+                    .arg(2)
+                    .arg_fmt(format_args!("{TARGET_META}{}", Hex(&id)))
+                    .arg(JOURNAL)
+                    .arg(args)
+                    .arg(token.as_slice());
+            },
+            read,
+        )
+        .await
     }
     async fn authorize_target(
         &self,
@@ -1678,7 +1667,8 @@ impl OwnBackend {
     /// The precondition and the write of an empty Finish slot, as one atomic step: the
     /// stored checkpoint and marker bytes must hash to the supplied digests (Lua has no
     /// SHA-256, so they are hashed here), and FINISH republishes only if those exact
-    /// bytes and the control record are still current.
+    /// bytes and the control record are still current. Both keys are written straight into
+    /// each command that names them.
     async fn publish_finish(
         &self,
         c: &mut Conn,
@@ -1686,30 +1676,36 @@ impl OwnBackend {
         info: BackendInfo,
         decision: &l::FinishDecision,
     ) -> Result<Control, l::Error> {
-        let base = prefix(info);
-        let checkpoint_key = record(
-            &base,
-            decision.checkpoint_address.namespace,
-            &decision.checkpoint_address.key,
-        );
+        let base = Prefix(info.dataset.0);
+        let checkpoint = &decision.checkpoint_address;
         let marker_address = l::completion_marker_address(control.id);
-        let marker_key = record(&base, marker_address.namespace, &marker_address.key);
         // Transport and transient server errors stay retriable.
         let observed: Vec<Option<Bytes>> = cmd("MGET")
-            .arg(&checkpoint_key)
-            .arg(&marker_key)
+            .arg_fmt(format_args!(
+                "{base}r:{}:{}",
+                Hex(&checkpoint.namespace),
+                Hex(&checkpoint.key)
+            ))
+            .arg_fmt(format_args!(
+                "{base}r:{}:{}",
+                Hex(&marker_address.namespace),
+                Hex(&marker_address.key)
+            ))
             .query(c)
             .await
             .map_err(|error| fail(error, line!()))?;
-        let [checkpoint, marker] = observed.as_slice() else {
+        let [checkpoint_value, marker] = observed.as_slice() else {
             return Err(l::Error::Corrupt);
         };
-        let checkpoint = checkpoint.as_ref().ok_or(l::Error::Refused)?.as_bytes();
+        let checkpoint_value = checkpoint_value
+            .as_ref()
+            .ok_or(l::Error::Refused)?
+            .as_bytes();
         let marker = marker.as_ref().ok_or(l::Error::Refused)?.as_bytes();
         // Records are live-tagged (0x01 ‖ value); a tombstone is no value.
-        if checkpoint.first() != Some(&1)
+        if checkpoint_value.first() != Some(&1)
             || marker.first() != Some(&1)
-            || archive::digest(&checkpoint[1..]) != decision.checkpoint_value_digest
+            || archive::digest(&checkpoint_value[1..]) != decision.checkpoint_value_digest
             || archive::digest(&marker[1..]) != decision.marker_value_digest
         {
             return Err(l::Error::Refused);
@@ -1732,12 +1728,20 @@ impl OwnBackend {
             .arg(FINISH)
             .arg(4)
             .arg(JOURNAL)
-            .arg(checkpoint_key)
-            .arg(marker_key)
+            .arg_fmt(format_args!(
+                "{base}r:{}:{}",
+                Hex(&checkpoint.namespace),
+                Hex(&checkpoint.key)
+            ))
+            .arg_fmt(format_args!(
+                "{base}r:{}:{}",
+                Hex(&marker_address.namespace),
+                Hex(&marker_address.key)
+            ))
             .arg(META)
             .arg(&*old)
             .arg(&*new)
-            .arg(checkpoint)
+            .arg(checkpoint_value)
             .arg(marker)
             .arg(&control.target)
             .query(c)

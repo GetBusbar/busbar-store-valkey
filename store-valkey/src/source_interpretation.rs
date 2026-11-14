@@ -123,30 +123,6 @@ impl Decimal {
         &self.digits[..self.len]
     }
 }
-mod hex {
-    pub(super) fn encode(bytes: impl AsRef<[u8]>) -> String {
-        crate::hex(bytes.as_ref())
-    }
-    pub(super) fn decode(bytes: impl AsRef<[u8]>) -> Result<Vec<u8>, ()> {
-        let bytes = bytes.as_ref();
-        if bytes.len() % 2 != 0 {
-            return Err(());
-        }
-        let nibble = |value: u8| match value {
-            b'0'..=b'9' => Ok(value - b'0'),
-            b'a'..=b'f' => Ok(value - b'a' + 10),
-            b'A'..=b'F' => Ok(value - b'A' + 10),
-            _ => Err(()),
-        };
-        // busbar:expect(bp::fresh_buffer, reason = "boot: a legacy hex field decodes once, as the migration reads it")
-        let mut out = Vec::new();
-        out.try_reserve_exact(bytes.len() / 2).map_err(|_| ())?;
-        for pair in bytes.as_chunks::<2>().0 {
-            out.push(nibble(pair[0])? * 16 + nibble(pair[1])?);
-        }
-        Ok(out)
-    }
-}
 
 #[cfg(test)]
 mod tests;

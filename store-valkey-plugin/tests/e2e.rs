@@ -552,24 +552,3 @@ fn admin_api_installs_the_valkey_plugin_and_writes_land_in_real_valkey() {
     );
     let _ = std::fs::remove_dir_all(&work);
 }
-
-/// Core's `PersistenceBackend::commit` takes a `CommitKey` (LINT-RULES R9): a test that drives
-/// the loaded backend directly commits with the dev-only test key.
-trait CommitForTest {
-    fn commit_for_test(
-        &self,
-        candidate: busbar_contract::persistence::PreparedCandidate,
-    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision>;
-}
-
-impl<T: busbar_contract::persistence::PersistenceBackend + ?Sized> CommitForTest for T {
-    fn commit_for_test(
-        &self,
-        candidate: busbar_contract::persistence::PreparedCandidate,
-    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision> {
-        self.commit(
-            candidate,
-            busbar_contract::persistence::CommitKey::for_tests(),
-        )
-    }
-}

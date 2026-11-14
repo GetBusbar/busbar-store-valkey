@@ -174,7 +174,7 @@ fn unix_socket_urls_parse_as_the_upstream_driver_read_them() {
 #[test]
 fn debug_output_redacts_the_url_password() {
     let password = test_secret("debug");
-    let url = format!("redis://user:{password}@host:6379/0");
+    let url = format!("rediss://user:{password}@host:6379/0");
     let store =
         crate::ValkeyStore::from_settings(format!(r#"{{"url":"{url}"}}"#).as_bytes()).unwrap();
     let t = parse_url(&url).unwrap();
@@ -191,8 +191,11 @@ fn debug_output_redacts_the_url_password() {
 fn plaintext_reaches_only_loopback_and_never_carries_a_password_elsewhere() {
     let e = settings_err(r#"{"url":"redis://10.255.255.1:6379/0"}"#);
     assert!(e.contains("BUSBAR-3141"), "{e}");
-    let e = settings_err(r#"{"url":"redis://:s3cr3t@cache.internal:6379/0"}"#);
-    assert!(e.contains("BUSBAR-3146") && !e.contains("s3cr3t"), "{e}");
+    let password = test_secret("plaintext");
+    let e = settings_err(&format!(
+        r#"{{"url":"redis://:{password}@cache.internal:6379/0"}}"#
+    ));
+    assert!(e.contains("BUSBAR-3146") && !e.contains(&password), "{e}");
     for ok in [
         "redis://127.0.0.1:6379/0",
         "redis://localhost:6379/0",

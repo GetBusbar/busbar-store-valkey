@@ -1,7 +1,8 @@
 -- Fixed header: metadata, prefix, dataset id, writer slot hash, fingerprint,
 -- execution epoch, writer epoch, root address, writer address, lower, upper,
 -- bootstrap-shape flag, slot field, control record prefix, generation record prefix,
--- sequence. Then predicate count + (physical address, expected live-tagged bytes),
+-- sequence, import record prefix (records Initialize's emptiness proof does not count).
+-- Then predicate count + (physical address, expected live-tagged bytes),
 -- mutation count + (kind,physical address/prefix,value or exact physical key length,namespace).
 -- Slot validation precedes any read: a self-fenced send (slot 4294967295) carries
 -- sequence 0 and touches no slot row; a queue slot is canonical decimal below 65536
@@ -46,7 +47,7 @@ local root=live(ARGV[8]); local registered=live(ARGV[9])
 if registered and not writer(registered) then return {'corrupt'} end
 local bootstrap=false
 if not root then
-    if ARGV[12]=='1' and empty(ARGV[2]..'r:*') and empty(ARGV[2]..'s:*') then bootstrap=true
+    if ARGV[12]=='1' and empty(ARGV[2]..'r:*',ARGV[17]) and empty(ARGV[2]..'s:*') then bootstrap=true
     else return {'fenced',now()} end
 else
     if not dataset(root,ARGV[3]) then return {'corrupt'} end
@@ -56,7 +57,7 @@ else
 end
 local n=now()
 if not permits(n,ARGV[10],ARGV[11]) then record(3,n); return {'time',n} end
-local i=17; local predicates={}; local np=tonumber(ARGV[i]); i=i+1
+local i=18; local predicates={}; local np=tonumber(ARGV[i]); i=i+1
 for p=1,np do
     local k,e=ARGV[i],ARGV[i+1]; i=i+2
     predicates[k]=e

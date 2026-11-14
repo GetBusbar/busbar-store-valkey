@@ -98,32 +98,30 @@ pub(crate) type TransportResult<T> = Result<T, TransportError>;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const KEPT_CONNECTIONS: usize = 8;
 
-/// Lower-case hex of `bytes`: the collision-free spelling of a caller-supplied component inside a
-/// key or field name (hex contains no separator character).
+/// Lower-case hex of `bytes` (the tests' spelling of a key; the store writes [`Hex`] in place).
+#[cfg(test)]
 pub(crate) use hex::encode as hex;
 
-/// The store's one monotonic clock. Request-path code reads it once per op and passes the
-/// reading down; the fleet check counts every read.
-pub(crate) fn now() -> std::time::Instant {
-    std::time::Instant::now()
-}
-
-/// [`hex`] as it displays: the same lower-case digits, written where they are used.
+/// Lower-case hex of `bytes` as it displays: the collision-free spelling of a caller-supplied
+/// component inside a key or field name (hex contains no separator character), written where it
+/// is used through the `hex` crate (ladder S22), never formatted into a String first.
 #[derive(Clone, Copy)]
 pub(crate) struct Hex<'a>(pub(crate) &'a [u8]);
 
 impl std::fmt::Display for Hex<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        use std::fmt::Write as _;
-        for b in self.0 {
-            f.write_char(char::from(HEX_DIGITS[usize::from(b >> 4)]))?;
-            f.write_char(char::from(HEX_DIGITS[usize::from(b & 15)]))?;
+        let mut digits = [0_u8; 64];
+        for chunk in self.0.chunks(32) {
+            let out = &mut digits[..chunk.len() * 2];
+            hex::encode_to_slice(chunk, out).map_err(|_| std::fmt::Error)?;
+            f.write_str(std::str::from_utf8(out).map_err(|_| std::fmt::Error)?)?;
         }
         Ok(())
     }
 }
 
-/// Percent-decode public URL components (the upstream driver's username reading).
+/// Percent-decode public URL components (the upstream driver's username reading): a `%` not
+/// followed by two hex digits stays literal; bytes that are not UTF-8 refuse.
 fn percent_decode_utf8(s: &str) -> Option<String> {
     percent_encoding::percent_decode_str(s)
         .decode_utf8()
