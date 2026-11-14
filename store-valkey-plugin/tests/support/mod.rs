@@ -42,15 +42,11 @@ pub fn cdylib() -> PathBuf {
         path.display()
     );
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let latest = [
-        "store-valkey/src",
-        "store-valkey-plugin/src",
-        "vendor/rdb-parser/src",
-    ]
-    .into_iter()
-    .map(|dir| latest_source(&root.join(dir)))
-    .max()
-    .unwrap();
+    let latest = ["store-valkey/src", "store-valkey-plugin/src"]
+        .into_iter()
+        .map(|dir| latest_source(&root.join(dir)))
+        .max()
+        .unwrap();
     assert!(
         std::fs::metadata(&path).unwrap().modified().unwrap() >= latest,
         "stale actual cdylib: {}",

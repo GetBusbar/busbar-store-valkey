@@ -17,7 +17,6 @@
 # plugin retains its own Cargo.lock and CI checks its pinned core revision and dependency policy.
 [workspace]
 resolver = "2"
-exclude = ["vendor/rdb-parser"]
 members = [
     "store-valkey",
     "store-valkey-plugin",

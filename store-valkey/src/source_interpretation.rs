@@ -27,19 +27,8 @@ pub(crate) fn descriptor(physical: u32) -> Result<SourceReader, LifecycleError> 
             include_bytes!("historical/snapshot/row_spool.rs").as_slice(),
             include_bytes!("historical.rs").as_slice(),
             include_bytes!("v4/bootstrap.rs").as_slice(),
+            // The lock pins the rdb-parser fork revision, so it stands for the parser's bytes.
             include_bytes!("../../Cargo.lock").as_slice(),
-            include_bytes!("../../vendor/rdb-parser/src/compact.rs").as_slice(),
-            include_bytes!("../../vendor/rdb-parser/src/stream.rs").as_slice(),
-            include_bytes!("../../vendor/rdb-parser/src/types.rs").as_slice(),
-            include_bytes!("../../vendor/rdb-parser/src/opcodes.rs").as_slice(),
-            include_bytes!("../../vendor/rdb-parser/src/intset.rs").as_slice(),
-            include_bytes!("../../vendor/rdb-parser/src/lib.rs").as_slice(),
-            include_bytes!("../../vendor/rdb-parser/src/limits.rs").as_slice(),
-            include_bytes!("../../vendor/rdb-parser/src/lzf.rs").as_slice(),
-            include_bytes!("../../vendor/rdb-parser/src/listpack.rs").as_slice(),
-            include_bytes!("../../vendor/rdb-parser/src/crc64.rs").as_slice(),
-            include_bytes!("../../vendor/rdb-parser/src/ziplist.rs").as_slice(),
-            include_bytes!("../../vendor/rdb-parser/src/reader.rs").as_slice(),
         ] {
             hash.update(bytes);
         }
