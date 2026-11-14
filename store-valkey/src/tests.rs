@@ -83,17 +83,22 @@ fn tls_url_scheme_is_accepted() {
     assert_auth(&t, None, "pw");
 }
 
-/// The `valkeys://` spelling reads as `rediss://`: TLS, and `#insecure` its one fragment.
+/// The `valkeys://` spelling reads as `rediss://`: TLS, always verified; `#insecure` is refused
+/// with its code (BUSBAR-3143), whichever spelling carries it.
 #[test]
-fn valkeys_scheme_selects_tls_and_takes_insecure() {
+fn valkeys_scheme_selects_tls_and_insecure_is_refused() {
     let t = parse_url("valkeys://host").expect("a valkeys URL parses");
-    assert!(t.tls && !t.insecure, "valkeys:// is TLS, verified");
+    assert!(t.tls, "valkeys:// is TLS, verified");
     assert_eq!(t.addr, "host:6379");
-    let t = parse_url("valkeys://host#insecure").expect("valkeys + #insecure parses");
-    assert!(
-        t.tls && t.insecure,
-        "valkeys://…#insecure is TLS, unverified"
-    );
+    for url in ["valkeys://host#insecure", "rediss://h:6380/#insecure"] {
+        let e = parse_url(url)
+            .expect_err("#insecure is refused")
+            .to_string();
+        assert!(
+            e.starts_with("BUSBAR-3143: #insecure is refused"),
+            "{url}: {e}"
+        );
+    }
     assert!(!parse_url("valkey://host").unwrap().tls);
 }
 
@@ -132,12 +137,10 @@ fn urls_parse_as_the_upstream_driver_read_them() {
     );
     assert!(parse_url("redis://h/?protocol=resp3").is_ok());
 
-    let t = parse_url("rediss://h:6380/#insecure").unwrap();
-    assert!(t.tls && t.insecure);
-    assert!(!parse_url("rediss://h:6380/").unwrap().insecure);
+    assert!(parse_url("rediss://h:6380/").unwrap().tls);
     assert_eq!(
         parse_url("rediss://h/#other").unwrap_err().to_string(),
-        "only #insecure is supported as URL fragment - InvalidClientConfig"
+        "a URL fragment is not supported - InvalidClientConfig"
     );
 }
 
@@ -170,8 +173,7 @@ fn unix_socket_urls_parse_as_the_upstream_driver_read_them() {
 }
 #[test]
 fn debug_output_redacts_the_url_password() {
-    let password = test_secret("debug");
-    let url = format!("redis://user:{password}@host:6379/0");
+    let url = "rediss://user:s3cr3t@host:6379/0";
     let store =
         crate::ValkeyStore::from_settings(format!(r#"{{"url":"{url}"}}"#).as_bytes()).unwrap();
     let t = parse_url(&url).unwrap();
@@ -179,6 +181,32 @@ fn debug_output_redacts_the_url_password() {
         assert!(!out.contains(&password), "password leaked: {out}");
         assert!(out.contains("<redacted>"), "no redaction marker: {out}");
     }
+}
+
+/// One plaintext rule (BUSBAR-3141): `redis://` reaches only loopback; a password never crosses
+/// in clear to another host (BUSBAR-3146). The owner-signed oracle cell
+/// `store.boot|valkey|private-validate` (`redis://10.255.255.1:6379/0`) is this refusal.
+#[test]
+fn plaintext_reaches_only_loopback_and_never_carries_a_password_elsewhere() {
+    let e = settings_err(r#"{"url":"redis://10.255.255.1:6379/0"}"#);
+    assert!(e.contains("BUSBAR-3141"), "{e}");
+    let e = settings_err(r#"{"url":"redis://:s3cr3t@cache.internal:6379/0"}"#);
+    assert!(e.contains("BUSBAR-3146") && !e.contains("s3cr3t"), "{e}");
+    for ok in [
+        "redis://127.0.0.1:6379/0",
+        "redis://localhost:6379/0",
+        "redis://[::1]:6379/0",
+        "rediss://cache.internal:6380/0",
+    ] {
+        crate::ValkeyStore::from_settings(format!(r#"{{"url":"{ok}"}}"#).as_bytes())
+            .unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+}
+
+#[test]
+fn settings_refuse_insecure_with_its_code() {
+    let e = settings_err(r#"{"url":"rediss://cache.internal:6380/0#insecure"}"#);
+    assert!(e.contains("BUSBAR-3143"), "{e}");
 }
 
 fn settings_err(json: &str) -> String {

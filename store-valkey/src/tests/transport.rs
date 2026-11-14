@@ -418,7 +418,7 @@ fn a_rediss_url_is_secured_through_the_hosts_connector() {
 }
 
 #[test]
-fn rediss_insecure_skips_certificate_verification() {
+fn rediss_never_skips_certificate_verification() {
     if live_store().is_none() {
         return;
     }
@@ -429,18 +429,12 @@ fn rediss_insecure_skips_certificate_verification() {
     let (refused, _) = open_on(&settings_for(&verified), trusting_nothing);
     let err = refused.expect_err("a self-signed certificate is not trusted");
     assert!(!err.is_empty());
-    let (store, _) = open_on(
+    let (insecure, _) = open_on(
         &settings_for(&format!("{verified}#insecure")),
         trusting_nothing,
     );
-    let store = store.expect("#insecure accepts the self-signed certificate");
-    clock(&store);
-    clock(&store);
-    assert_eq!(
-        proxy.accepted(),
-        2,
-        "the refused dial, then one kept connection"
-    );
+    let err = insecure.expect_err("#insecure is refused, never honoured");
+    assert!(err.contains("BUSBAR-3143"), "{err}");
 }
 
 #[test]

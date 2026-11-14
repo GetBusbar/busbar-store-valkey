@@ -175,12 +175,12 @@ The engine passes `store.settings` through as this plugin's `open`
 config, mirroring how the Postgres store plugin receives its libpq URL:
 
 ```json
-{ "url": "redis://:password@host:6379/0", "connect_timeout_ms": 10000 }
+{ "url": "rediss://:password@valkey.internal:6380/0", "connect_timeout_ms": 10000 }
 ```
 
 | Setting | Required | Default | Notes |
 |---|---|---|---|
-| `url` | yes | none | A `redis://` or `rediss://` (TLS) connection string (`valkey://` / `valkeys://` read the same): `[user[:password]@]host[:port][/db]`, or a unix-socket URL (`unix://`, `redis+unix://`, `valkey+unix://` `/path?db=N&user=U&pass=P`). TLS is busbar's connector's (its trust anchors); `rediss://…#insecure` skips certificate verification, as 1.5.5 did (busbar logs a WARN naming the store instance). |
+| `url` | yes | none | A `redis://` or `rediss://` (TLS) connection string (`valkey://` / `valkeys://` read the same): `[user[:password]@]host[:port][/db]`, or a unix-socket URL (`unix://`, `redis+unix://`, `valkey+unix://` `/path?db=N&user=U&pass=P`). TLS is busbar's connector's, always verified against busbar's trust store (`advanced.tls`; list a private CA under `advanced.tls.destinations`). `redis://` (no TLS) is accepted only to a loopback host (BUSBAR-3141), and a password never crosses in clear to any other host (BUSBAR-3146). 1.5.5's `#insecure` is refused (BUSBAR-3143); `busbar --migrate-config` removes it from a literal URL. |
 | `connect_timeout_ms` | no | `10000` | Bounds every new connection's dial and handshake (TLS, `AUTH`, `SELECT`) in all, as 1.5.5's driver did. A `null` reads as absent. |
 
 The SDK captures URL passwords while parsing settings, including host-lent secret markers. The
@@ -245,7 +245,7 @@ set:
 ```yaml
 store:
   module: valkey
-  settings: { url: "redis://:password@host:6379/0" }
+  settings: { url: "rediss://:password@valkey.internal:6380/0" }
 ```
 
 — see [`docs/configuration.md`](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md)

@@ -75,12 +75,9 @@ struct Target {
     addr: String,
     /// The host name (for connection security's name check).
     host: String,
-    /// `rediss://` / `valkeys://`: secure the connection before its first byte.
+    /// `rediss://` / `valkeys://`: secure the connection before its first byte (always verified
+    /// against busbar's trust store, `advanced.tls`; 1.5.5's `#insecure` is refused).
     tls: bool,
-    /// `#insecure` on a TLS URL: secure it WITHOUT verifying the server's certificate (the host
-    /// honours it for this store's operator-infrastructure need only, and logs a WARN naming the
-    /// instance).
-    insecure: bool,
     /// `AUTH` (`user`, `password`), when the URL carries a password.
     auth: Option<(Option<String>, Cred)>,
     /// `SELECT`, when the URL names a database other than 0.
@@ -94,7 +91,6 @@ impl std::fmt::Debug for Target {
             .field("addr", &self.addr)
             .field("host", &self.host)
             .field("tls", &self.tls)
-            .field("insecure", &self.insecure)
             .field(
                 "auth",
                 &self.auth.as_ref().map(|(user, _)| (user, "<redacted>")),
@@ -105,6 +101,34 @@ impl std::fmt::Debug for Target {
 }
 
 /// The upstream driver's refusal of a URL, word for word.
+/// The refusal of 1.5.5's `#insecure` fragment (BUSBAR-3143).
+const INSECURE_REFUSED: &str = "BUSBAR-3143: #insecure is refused: busbar never skips certificate \
+     verification. Remove it and list the server's CA under advanced.tls.destinations (match: the \
+     valkey host); busbar --migrate-config removes it from a literal URL";
+
+/// The refusal of `redis://` to a host that is not loopback (BUSBAR-3141), or of a password sent
+/// that way (BUSBAR-3146).
+fn plaintext_refused(credentialed: bool) -> String {
+    if credentialed {
+        "BUSBAR-3146: url: redis:// would send the password in clear to a host that is not \
+         loopback; busbar never sends credentials in clear to such a host. Use rediss:// (verified \
+         against busbar's trust store, advanced.tls)"
+            .into()
+    } else {
+        "BUSBAR-3141: url: redis:// reaches a host that is not loopback without TLS; busbar requires \
+         encryption to it. Use rediss:// (verified against busbar's trust store, advanced.tls)"
+            .into()
+    }
+}
+
+/// Whether `host` (a name or an unbracketed literal) is loopback by its spelling.
+fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn url_refused(why: &'static str) -> RedisError {
     RedisError::from((ErrorKind::InvalidClientConfig, why))
 }
@@ -155,7 +179,7 @@ fn check_protocol(url: &url::Url) -> RedisResult<()> {
 
 /// Parse a Valkey URL exactly as the upstream driver reads it (`redis` 1.7.1's
 /// `IntoConnectionInfo for &str`): `redis://[user[:password]@]host[:port][/db]`, `rediss://` for TLS
-/// (`#insecure` the one fragment it took), the `valkey://` / `valkeys://` spellings, and the
+/// (its `#insecure` fragment is refused: BUSBAR-3143), the `valkey://` / `valkeys://` spellings, and the
 /// unix-socket URLs `unix://`, `redis+unix://`, `valkey+unix://` (`?db=`, `?user=`, `?pass=`).
 fn parse_target(input: &ValkeyUrl) -> RedisResult<Target> {
     if let Some(why) = input
@@ -189,17 +213,11 @@ fn parse_target(input: &ValkeyUrl) -> RedisResult<Target> {
     }
     let port = url.port().unwrap_or(6379);
     let tls = matches!(url.scheme(), "rediss" | "valkeys");
-    let insecure = if tls {
-        match url.fragment() {
-            None => false,
-            Some("insecure") => true,
-            Some(_) => {
-                return Err(url_refused("only #insecure is supported as URL fragment"));
-            }
-        }
-    } else {
-        false
-    };
+    match url.fragment() {
+        None => {}
+        Some("insecure") => return Err(url_refused(INSECURE_REFUSED)),
+        Some(_) => return Err(url_refused("a URL fragment is not supported")),
+    }
     check_protocol(&url)?;
     check_query(
         &url,
@@ -235,7 +253,6 @@ fn parse_target(input: &ValkeyUrl) -> RedisResult<Target> {
         addr,
         host,
         tls,
-        insecure,
         auth: input.password().cloned().map(|p| (user, p)),
         db,
     })
@@ -265,7 +282,6 @@ fn parse_unix(url: &url::Url, input: &ValkeyUrl) -> RedisResult<Target> {
         addr: format!("unix:{}", path.display()),
         host: String::new(),
         tls: false,
-        insecure: false,
         auth: input.password().cloned().map(|p| (user, p)),
         db,
     })
@@ -363,12 +379,10 @@ impl ValkeyStore {
     async fn handshake(&self, c: &mut Conn) -> RedisResult<()> {
         let t = &self.inner.target;
         if t.tls {
-            let secured = if t.insecure {
-                c.wire().upgrade_secure_unverified(Some(&t.host)).await
-            } else {
-                c.wire().upgrade_secure(Some(&t.host)).await
-            };
-            secured.map_err(|e| RedisError::io(&e))?;
+            c.wire()
+                .upgrade_secure(Some(&t.host))
+                .await
+                .map_err(|e| RedisError::io(&e))?;
         }
         if let Some((user, pass)) = &t.auth {
             c.authenticate(pass, user.as_deref()).await?;
@@ -556,6 +570,12 @@ impl ValkeyStore {
         };
         let target =
             parse_target(&url).map_err(|e| url.redact_echo(&format!("{BAD}: url: {e}")))?;
+        if !target.tls && !target.addr.starts_with("unix:") && !is_loopback(&target.host) {
+            return Err(format!(
+                "{BAD}: {}",
+                plaintext_refused(target.auth.is_some())
+            ));
+        }
         Ok(Self {
             inner: Arc::new(Inner {
                 target,
