@@ -1622,3 +1622,16 @@ fn assert_native_unrelated_writes(conn: &mut redis::Connection) {
         assert_eq!(retained, value);
     }
 }
+
+/// Ladder S22 pin: the v4 key spelling is lower-case hex of each binary component.
+#[test]
+fn v4_key_spelling_is_lower_case_hex() {
+    assert_eq!(
+        record("p:", [0xab; 16], b"\0\xffZ"),
+        format!("p:r:{}:00ff5a", "ab".repeat(16))
+    );
+    assert_eq!(
+        record_prefix("p:", [0x0f; 16]),
+        format!("p:r:{}:", "0f".repeat(16))
+    );
+}

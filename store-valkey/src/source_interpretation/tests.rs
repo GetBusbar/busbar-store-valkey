@@ -282,3 +282,16 @@ fn retained_origin_digest_and_index_limits_are_mandatory() {
     tiny.index_bytes = 128;
     assert!(Prepared::build(&mut source, [1; 32], digest, tiny).is_err());
 }
+
+/// Ladder S22 pin: the hex spelling of historical key components. Encode is lower case; decode
+/// takes either case and refuses an odd length or a non-digit.
+#[test]
+fn historical_hex_spelling_table() {
+    assert_eq!(hex::encode([0x00_u8, 0x0a, 0xff]), "000aff");
+    assert_eq!(hex::encode(b""), "");
+    assert_eq!(hex::decode("000aFF").ok(), Some(vec![0x00, 0x0a, 0xff]));
+    assert_eq!(hex::decode("").ok(), Some(Vec::new()));
+    for bad in ["0", "abc", "zz", "0g", " 0", "+1"] {
+        assert!(hex::decode(bad).is_err(), "{bad}");
+    }
+}
