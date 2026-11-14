@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-#![allow(dead_code)]
 use busbar_contract::{persistence as p, Secret};
 use busbar_plugin_loader::dispatch::{
     kinds::store_v4::StoreV4, load_dropped, load_linked, rendering_of_library, Bind, ConnTable,
