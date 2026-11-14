@@ -35,8 +35,8 @@ rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 rcgen = { workspace = true }
 serde_json = { workspace = true }
-# Drives neutral persistence calls to completion on a current-thread runtime.
-tokio = { workspace = true, features = ["rt"] }
+# Drives neutral persistence calls to completion; the kernel store kit runs on a multi-thread runtime.
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 # The real-admin-API e2e test drives an actual `busbar` process over HTTP (install a signed plugin
 # tarball via POST /api/v1/admin/plugins, mint a key+credential via POST /admin/keys) — a blocking
 # client keeps this test synchronous like the rest of the file. rustls-tls only.
@@ -50,3 +50,6 @@ base64 = { workspace = true }
 busbar-core-connector = { workspace = true }
 busbar-transport-tcp = { workspace = true }
 busbar-contract = { workspace = true, features = ["test-seal"] }
+# The kernel's store kit (`store_kit`, `test-support`): Startup conformance at the pinned core.
+busbar-kernel = { workspace = true, features = ["test-support"] }
+async-trait = { workspace = true }
