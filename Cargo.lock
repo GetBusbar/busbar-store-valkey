@@ -1653,7 +1653,7 @@ dependencies = [
 [[package]]
 name = "rdb-parser"
 version = "0.1.0"
-source = "git+https://github.com/GetBusbar/valkey-rdb-tools?rev=1e6e453b4cc1e4977d688a93b0fb1226c6b58c24#1e6e453b4cc1e4977d688a93b0fb1226c6b58c24"
+source = "git+https://github.com/MattJackson/valkey-rdb-tools?rev=1e6e453b4cc1e4977d688a93b0fb1226c6b58c24#1e6e453b4cc1e4977d688a93b0fb1226c6b58c24"
 dependencies = [
  "zeroize",
 ]
