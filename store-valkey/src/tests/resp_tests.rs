@@ -259,3 +259,100 @@ fn resp_auth_is_one_whole_command() {
         b"*3\r\n$4\r\nAUTH\r\n$1\r\nu\r\n$2\r\npw\r\n"
     );
 }
+
+#[test]
+fn a_flat_reply_read_in_place_is_the_general_conversion() {
+    let flat: &[&[u8]] = &[
+        b"*0\r\n",
+        b"*1\r\n$0\r\n\r\n",
+        b"*1\r\n$6\r\nvalues\r\n",
+        b"*3\r\n$6\r\nvalues\r\n$8\r\n\x01\0\0\0\0\0\0\0\r\n$4\r\na\r\nb\r\n",
+        b"*5\r\n$4\r\npage\r\n$0\r\n\r\n$1\r\n\xff\r\n$0\r\n\r\n$1\r\n0\r\n",
+        b"*8\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\nd\r\n$1\r\ne\r\n$1\r\nf\r\n$1\r\ng\r\n$1\r\nh\r\n",
+        b"*+1\r\n$01\r\nx\r\n",
+    ];
+    for reply in flat {
+        let (items, count) = flat_bulks(reply).expect("flat");
+        let (value, n) = parse(reply).unwrap().unwrap();
+        assert_eq!(n, reply.len());
+        let general: Vec<Vec<u8>> = FromValue::from_value(value).unwrap();
+        assert_eq!(items[..count].to_vec(), general);
+    }
+    // Every other shape is left to the general conversion.
+    let other: &[&[u8]] = &[
+        b"-ERR no\r\n",
+        b"+OK\r\n",
+        b":1\r\n",
+        b"$3\r\nabc\r\n",
+        b"$-1\r\n",
+        b"*-1\r\n",
+        b"*1\r\n$-1\r\n",
+        b"*1\r\n:1\r\n",
+        b"*1\r\n+OK\r\n",
+        b"*1\r\n*0\r\n",
+        b"*2\r\n$1\r\na\r\n-ERR\r\n",
+        b"*9\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\nd\r\n$1\r\ne\r\n$1\r\nf\r\n$1\r\ng\r\n$1\r\nh\r\n$1\r\ni\r\n",
+        b"*1\r\n$1\r\na\r\n:1\r\n",
+        b"*2\r\n$1\r\na\r\n",
+    ];
+    for reply in other {
+        assert!(
+            flat_bulks(reply).is_none(),
+            "{:?}",
+            String::from_utf8_lossy(reply)
+        );
+    }
+}
+
+#[test]
+fn an_encoded_command_is_the_old_encoding_in_one_exact_allocation() {
+    for args in [
+        vec![b"EVAL".to_vec()],
+        vec![
+            Vec::new(),
+            vec![0; 9],
+            vec![7; 10],
+            vec![1; 100],
+            vec![2; 12345],
+        ],
+    ] {
+        let mut old = Vec::new();
+        encode(&args, &mut old);
+        let (new, count) = command(|e| -> Result<(), ()> {
+            for a in &args {
+                e.arg(a);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(*new, old);
+        assert_eq!(count, args.len());
+        assert_eq!(new.capacity(), new.len());
+    }
+    let (parts, _) = command(|e| -> Result<(), ()> {
+        e.bulk(&[
+            Part::Raw(b"p:"),
+            Part::Hex(b"\0\x0f\xf0\xff"),
+            Part::Dec(0),
+            Part::Dec(u64::MAX),
+        ]);
+        e.splice(b"$1\r\nx\r\n", 1);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        *parts,
+        format!(
+            "*2\r\n${}\r\np:000ff0ff0{}\r\n$1\r\nx\r\n",
+            2 + 8 + 1 + 20,
+            u64::MAX
+        )
+        .as_bytes()
+    );
+    for n in [0_u64, 9, 10, 99, 100, 1 << 32, u64::MAX] {
+        let mut out = Vec::new();
+        push_decimal(&mut out, n);
+        assert_eq!(out, n.to_string().as_bytes());
+        assert_eq!(decimal_len(n), out.len());
+    }
+}
