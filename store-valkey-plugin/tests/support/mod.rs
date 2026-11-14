@@ -109,17 +109,6 @@ pub fn plugin(dropped: bool, bind: Bind) -> Plugin<StoreV4> {
     }
     .unwrap()
 }
-pub fn linked() -> (Plugin<StoreV4>, Arc<Dispatcher>) {
-    let dispatcher = dispatcher();
-    (plugin(false, bind(&dispatcher)), dispatcher)
-}
-pub fn dropped(lib: &Path, stated: &[u8]) -> (Plugin<StoreV4>, Arc<Dispatcher>) {
-    let dispatcher = dispatcher();
-    (
-        load_dropped::<StoreV4>(lib, stated, bind(&dispatcher)).unwrap(),
-        dispatcher,
-    )
-}
 pub fn settings(url: &str) -> Vec<u8> {
     serde_json::to_vec(
         &serde_json::json!({"url":url,"input_budget":67108864,"durability":"ephemeral"}),
