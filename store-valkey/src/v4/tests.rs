@@ -1850,43 +1850,6 @@ mod encoded_oracle {
 
     const OLD_GUARD: &str = "local raw=redis.call('GET',KEYS[2]); if not raw then return redis.error_reply('V4_SOURCE_CHANGED') end local c=cjson.decode(raw); local token=ARGV[#ARGV]; table.remove(ARGV); if c.stage<4 or #c.token~=32 or string.char(unpack(c.token))~=token then return redis.error_reply('V4_SOURCE_CHANGED') end\n";
 
-    /// What each `EVALSHA` is the SHA of: the very body the old `EVAL` sent, plain and guarded.
-    #[test]
-    fn script_bodies_are_the_old_eval_sources() {
-        for (script, source) in [
-            (&CONNECT_SCRIPT, CONNECT),
-            (&READ_SCRIPT, READ),
-            (&SCAN_SCRIPT, SCAN),
-            (&COMMIT_SCRIPT, COMMIT),
-            (&GC_SCRIPT, GC),
-        ] {
-            assert_eq!(script.plain, format!("{COMMON}\n{source}"));
-            assert_eq!(script.guarded, format!("{OLD_GUARD}{COMMON}\n{source}"));
-        }
-    }
-
-    /// The SHA slot sits where [`sha_at`] says, plain and guarded, so the loaded SHA lands on it.
-    #[test]
-    fn sha_slot_is_where_it_is_filled() {
-        let b = backend();
-        let args = eval_args(&READ_SCRIPT, |e| {
-            e.arg(&b.derived().persistent);
-            e.arg(b"");
-            e.arg(b"");
-        });
-        let at = sha_at(args.argc + 4);
-        assert_eq!(
-            &args.bytes[at - 5..at + SHA_LEN + 2],
-            b"$40\r\n0000000000000000000000000000000000000000\r\n"
-        );
-        let guarded = args.guarded([1; 16], b"t");
-        let at = sha_at(args.argc + 6);
-        assert_eq!(
-            &guarded[at - 5..at + SHA_LEN + 2],
-            b"$40\r\n0000000000000000000000000000000000000000\r\n"
-        );
-    }
-
     fn guard(time: Option<TimeGuard>) -> [Vec<u8>; 2] {
         [
             time.and_then(|v| v.not_before)
@@ -1897,12 +1860,11 @@ mod encoded_oracle {
                 .unwrap_or_default(),
         ]
     }
-    /// `cmd("EVALSHA").arg(SHA_SLOT).arg(1).arg(META).arg(args)`, encoded (the SHA is filled when
-    /// sent; [`script_bodies_are_the_old_eval_sources`] pins what it is the SHA of).
-    fn evalsha(args: &[Vec<u8>]) -> Vec<u8> {
+    /// `cmd("EVAL").arg(format!("{COMMON}\n{source}")).arg(1).arg(META).arg(args)`, encoded.
+    fn eval(source: &str, args: &[Vec<u8>]) -> Vec<u8> {
         let mut all = vec![
-            b"EVALSHA".to_vec(),
-            SHA_SLOT.to_vec(),
+            b"EVAL".to_vec(),
+            format!("{COMMON}\n{source}").into_bytes(),
             b"1".to_vec(),
             META.as_bytes().to_vec(),
         ];
@@ -1911,10 +1873,10 @@ mod encoded_oracle {
         encode(&all, &mut out);
         out
     }
-    fn guarded(id: [u8; 16], args: &[Vec<u8>], token: &[u8]) -> Vec<u8> {
+    fn guarded(source: &str, id: [u8; 16], args: &[Vec<u8>], token: &[u8]) -> Vec<u8> {
         let mut all = vec![
-            b"EVALSHA".to_vec(),
-            SHA_SLOT.to_vec(),
+            b"EVAL".to_vec(),
+            format!("{OLD_GUARD}{COMMON}\n{source}").into_bytes(),
             b"2".to_vec(),
             format!("busbar:v4:bootstrap:target:{}", hex(&id)).into_bytes(),
             b"busbar:v4:bootstrap".to_vec(),
@@ -2137,7 +2099,7 @@ mod encoded_oracle {
                 let new = b.commit_eval(&prepared, info);
                 match (old, new) {
                     (Ok(old), Ok(new)) => {
-                        assert_eq!(*new.bytes, evalsha(&old));
+                        assert_eq!(*new.bytes, eval(COMMIT, &old));
                         assert_eq!(new.bytes.capacity(), new.bytes.len());
                         // Everything before the ARGV is the public command head.
                         assert!(new.bytes[..new.argv_at]
@@ -2153,8 +2115,8 @@ mod encoded_oracle {
                         assert_eq!(new.argv_strings(), old);
                         let token = [0xa5; 32];
                         assert_eq!(
-                            *new.guarded([4; 16], &token),
-                            guarded([4; 16], &old, &token)
+                            *new.guarded(&COMMIT_SCRIPT, [4; 16], &token),
+                            guarded(COMMIT, [4; 16], &old, &token)
                         );
                         checked += 1;
                     }
@@ -2190,9 +2152,12 @@ mod encoded_oracle {
                 };
                 let new = b.read_eval(&request);
                 let old = read_args(info, &request);
-                assert_eq!(*new.bytes, evalsha(&old));
+                assert_eq!(*new.bytes, eval(READ, &old));
                 assert_eq!(new.argv_strings(), old);
-                assert_eq!(*new.guarded([1; 16], b"t"), guarded([1; 16], &old, b"t"));
+                assert_eq!(
+                    *new.guarded(&READ_SCRIPT, [1; 16], b"t"),
+                    guarded(READ, [1; 16], &old, b"t")
+                );
             }
         }
         for after in [None, Some(Vec::new()), Some(b"a\0\xff".to_vec())] {
@@ -2210,7 +2175,7 @@ mod encoded_oracle {
                     };
                     let new = b.scan_eval(&request);
                     let old = scan_args(info, &request);
-                    assert_eq!(*new.bytes, evalsha(&old));
+                    assert_eq!(*new.bytes, eval(SCAN, &old));
                     assert_eq!(new.argv_strings(), old);
                 }
             }
@@ -2222,7 +2187,7 @@ mod encoded_oracle {
         });
         assert_eq!(
             *clock.bytes,
-            evalsha(&[persistent(info), Vec::new(), Vec::new()])
+            eval(READ, &[persistent(info), Vec::new(), Vec::new()])
         );
         let base = prefix(info);
         let connect = eval_args(&CONNECT_SCRIPT, |e| {
@@ -2231,28 +2196,34 @@ mod encoded_oracle {
         });
         assert_eq!(
             *connect.bytes,
-            evalsha(&[persistent(info), base.as_bytes().to_vec()])
+            eval(CONNECT, &[persistent(info), base.as_bytes().to_vec()])
         );
         let writer = [2; 16];
         let address = record(&base, control::NAMESPACE.0, &control::writer_key(writer));
         let gc = b.gc_eval(writer, 5);
         assert_eq!(
             *b.writer_read_eval(writer).bytes,
-            evalsha(&[
-                persistent(info),
-                Vec::new(),
-                Vec::new(),
-                address.as_bytes().to_vec()
-            ])
+            eval(
+                READ,
+                &[
+                    persistent(info),
+                    Vec::new(),
+                    Vec::new(),
+                    address.as_bytes().to_vec()
+                ]
+            )
         );
         assert_eq!(
             *gc.bytes,
-            evalsha(&[
-                persistent(info),
-                address.into_bytes(),
-                5_u64.to_le_bytes().to_vec(),
-                format!("{base}o:{}:", hex(&writer)).into_bytes(),
-            ])
+            eval(
+                GC,
+                &[
+                    persistent(info),
+                    address.into_bytes(),
+                    5_u64.to_le_bytes().to_vec(),
+                    format!("{base}o:{}:", hex(&writer)).into_bytes(),
+                ]
+            )
         );
     }
 }

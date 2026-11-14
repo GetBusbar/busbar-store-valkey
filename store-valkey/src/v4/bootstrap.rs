@@ -1422,13 +1422,18 @@ impl OwnBackend {
 }
 
 impl EvalArgs {
-    /// The same ARGV behind the native guard: `EVALSHA <sha of guard+script> 2 <target meta>
-    /// <journal> <ARGV...> <token>`, its SHA slot at [`sha_at`]`(argc + 6)`, filled when sent.
-    pub(super) fn guarded(&self, id: [u8; 16], token: &[u8]) -> Zeroizing<Vec<u8>> {
+    /// The same ARGV behind the native guard: `EVAL <guard><script> 2 <target meta> <journal>
+    /// <ARGV...> <token>`.
+    pub(super) fn guarded(
+        &self,
+        script: &Script,
+        id: [u8; 16],
+        token: &[u8],
+    ) -> Zeroizing<Vec<u8>> {
         let meta = target_meta(id);
         let Ok((guarded, _)) = crate::resp::command(|e| -> Result<(), std::convert::Infallible> {
-            e.arg(b"EVALSHA");
-            e.arg(&SHA_SLOT);
+            e.arg(b"EVAL");
+            e.arg(script.guarded.as_bytes());
             e.arg(b"2");
             e.arg(meta.as_bytes());
             e.arg(JOURNAL.as_bytes());
@@ -1480,7 +1485,7 @@ impl OwnBackend {
         &self,
         c: &mut Conn,
         script: &Script,
-        args: &mut EvalArgs,
+        args: &EvalArgs,
         answer: impl FnOnce(&[&[u8]]) -> R,
     ) -> Result<R, crate::resp::RedisError> {
         let binding = {
@@ -1496,14 +1501,13 @@ impl OwnBackend {
                 .map(|control| (control.id, control.token))
         };
         let Some((id, token)) = binding else {
-            return args.run(c, answer).await;
+            return c.query_encoded(&args.bytes, answer).await;
         };
         self.authorize_target(c, id, token)
             .await
             .map_err(|_| crate::resp::RedisError::refused("V4_SOURCE_CHANGED"))?;
-        let mut guarded = args.guarded(id, &token);
-        let at = sha_at(args.argc + 6);
-        run_script(c, script, true, &mut guarded, at, answer).await
+        let guarded = args.guarded(script, id, &token);
+        c.query_encoded(&guarded, answer).await
     }
     async fn authorize_target(
         &self,
