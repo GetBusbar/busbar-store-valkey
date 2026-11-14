@@ -435,9 +435,11 @@ dependencies = [
 name = "busbar-store-valkey-plugin"
 version = "1.6.0"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "busbar-contract",
  "busbar-core-connector",
+ "busbar-kernel",
  "busbar-plugin-loader",
  "busbar-store-valkey",
  "busbar-transport-tcp",

@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! A disposable Valkey server of a test's own, shared by the logic and plugin test binaries.
+//! `BUSBAR_V4_TEST_TMP` names the disposable task directory each server lives under;
+//! `BUSBAR_VALKEY_SERVER` names the server binary (`valkey-server` on `PATH` otherwise).
+//! The server persists nothing, so its dataset is gone with it.
+
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+pub struct Server {
+    pub child: Child,
+    pub path: PathBuf,
+    pub socket: PathBuf,
+    _socket_directory: std::fs::File,
+    pub conn: redis::Connection,
+    pub port: u16,
+}
+
+pub fn server_socket_path(directory: &std::path::Path) -> (PathBuf, std::fs::File) {
+    // Keep the socket in the assigned fixture directory while avoiding Linux's
+    // 108-byte sockaddr_un limit under long CI roots. The parent retains this
+    // close-on-exec directory fd across server restarts; children do not inherit it.
+    let handle = std::fs::File::open(directory).unwrap();
+    #[cfg(target_os = "linux")]
+    let socket = {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!(
+            "/proc/{}/fd/{}/v.sock",
+            std::process::id(),
+            handle.as_raw_fd()
+        ))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let socket = directory.join("v.sock");
+    (socket, handle)
+}
+
+/// A directory name no other server of this or any concurrent test process uses.
+fn unique() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+impl Server {
+    pub fn start() -> Self {
+        let root = std::env::var_os("BUSBAR_V4_TEST_TMP")
+            .expect("set BUSBAR_V4_TEST_TMP to a disposable task directory");
+        let path = PathBuf::from(root).join(format!("server-{}", unique()));
+        std::fs::create_dir_all(&path).unwrap();
+        let configuration = path.join("valkey.conf");
+        std::fs::write(&configuration, b"enable-debug-command yes\n").unwrap();
+        let (socket, socket_directory) = server_socket_path(&path);
+        let binary =
+            std::env::var_os("BUSBAR_VALKEY_SERVER").unwrap_or_else(|| "valkey-server".into());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut child = Command::new(binary)
+            .arg(&configuration)
+            .args([
+                "--port",
+                &port.to_string(),
+                "--save",
+                "",
+                "--appendonly",
+                "no",
+                "--unixsocket",
+            ])
+            .arg(&socket)
+            .arg("--dir")
+            .arg(&path)
+            .stdout(Stdio::from(
+                std::fs::File::create(path.join("server.log")).unwrap(),
+            ))
+            .stderr(Stdio::from(
+                std::fs::File::options()
+                    .append(true)
+                    .open(path.join("server.log"))
+                    .unwrap(),
+            ))
+            .spawn()
+            .expect("disposable Valkey server");
+        let client = redis::Client::open(format!("redis+unix://{}", socket.display())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let conn = loop {
+            match client.get_connection() {
+                Ok(c) => break c,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_dir_all(&path);
+                    panic!("disposable server: {e}");
+                }
+            }
+        };
+        Self {
+            child,
+            path,
+            socket,
+            _socket_directory: socket_directory,
+            conn,
+            port,
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if std::thread::panicking() {
+            eprintln!(
+                "failed native server evidence retained: {}",
+                self.path.display()
+            );
+        } else {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
