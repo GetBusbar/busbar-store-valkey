@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! A disposable Valkey server of a test's own, shared by the logic and plugin test binaries.
-//! `BUSBAR_V4_TEST_TMP` names the disposable task directory each server lives under;
+//! `BUSBAR_V4_TEST_TMP` names the disposable task directory each server lives under (`std::env::temp_dir()` when unset);
 //! `BUSBAR_VALKEY_SERVER` names the server binary (`valkey-server` on `PATH` otherwise).
 //! The server persists nothing, so its dataset is gone with it.
 
@@ -56,7 +56,7 @@ fn unique() -> String {
 impl Server {
     pub fn start() -> Self {
         let root = std::env::var_os("BUSBAR_V4_TEST_TMP")
-            .expect("set BUSBAR_V4_TEST_TMP to a disposable task directory");
+            .unwrap_or_else(|| std::env::temp_dir().into_os_string());
         let path = PathBuf::from(root).join(format!("server-{}", unique()));
         std::fs::create_dir_all(&path).unwrap();
         let configuration = path.join("valkey.conf");
