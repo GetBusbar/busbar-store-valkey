@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 use super::*;
-use busbar_contract::abi::sdk::store::v4::backend::CommitSlot;
-use busbar_contract::abi::sdk::store::v4::conformance as cases;
-use busbar_contract::abi::sdk::store::v4::slot::{SlotRow, Verdict};
+use crate::hex;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Instant;
@@ -309,33 +307,10 @@ fn slot_for(backend: &OwnBackend, c: &PreparedCandidate<Own>) -> CommitSlot {
     .unwrap()
 }
 fn apply(server: &mut Server, backend: &OwnBackend, c: &PreparedCandidate<Own>) -> Vec<Vec<u8>> {
-    apply_at(server, backend, c, slot_for(backend, c))
-}
-fn apply_at(
-    server: &mut Server,
-    backend: &OwnBackend,
-    c: &PreparedCandidate<Own>,
-    slot: CommitSlot,
-) -> Vec<Vec<u8>> {
     server.eval(
         COMMIT,
-        &backend.commit_args(c, backend.info(), slot).unwrap(),
+        &backend.commit_args(c, backend.info()).unwrap().bulks(),
     )
-}
-/// The writer's slot-row hash (STORE-TRANSACTIONS §2.6 valkey).
-fn slot_hash(base: &str, writer: [u8; 16]) -> String {
-    format!("{base}s:{}", hex(&writer))
-}
-/// The key a host-side caller sends: self-fenced when the candidate proves it,
-/// otherwise the op's own slot at seq 1 (the same rule as [`slot_for`]).
-fn host_key(c: &p::PreparedCandidate) -> p::CommitKey {
-    match p::SelfFenced::check(c) {
-        Ok(proof) => p::CommitKey::self_fenced(&proof),
-        Err(_) => {
-            let op = c.candidate().id.operation;
-            cases::slot(u32::from(u16::from_le_bytes([op[0], op[1]])), 1)
-        }
-    }
 }
 fn at(key: &[u8]) -> Address {
     Address {
@@ -607,19 +582,10 @@ fn v4_real_server_atomic_slot_rows_fences_ranges_scans_and_bootstrap() {
     );
     assert_eq!(row(&mut s, 10), None, "a FENCED send records nothing");
     s.del(&record(&base, control::NAMESPACE.0, control::DATASET_KEY));
-    // Slot rows alone keep the dataset non-empty: a re-initialization is FENCED.
-    assert_eq!(apply(&mut s, &b, &bootstrap(&b))[0], b"fenced");
-}
-/// The recorded answer of `c`'s latest send on slot 771 (its seq-2 row).
-fn answer_at(s: &mut Server, b: &OwnBackend, c: &PreparedCandidate<Own>) -> Vec<Vec<u8>> {
-    let raw: Vec<u8> = redis::cmd("HGET")
-        .arg(slot_hash(&prefix(b.info()), c.candidate().id.writer))
-        .arg("771")
-        .query(&mut s.conn)
-        .unwrap();
-    let row = SlotRow::decode_packed(&raw).unwrap();
-    assert_eq!(row.verdict, Verdict::Applied);
-    vec![b"applied".to_vec(), row.observed.to_le_bytes().to_vec()]
+    let reinit = bootstrap(&b);
+    let mut args = b.commit_args(&reinit, info).unwrap().bulks();
+    args[3] = format!("{base}o:new:root").into_bytes();
+    assert_eq!(s.eval(COMMIT, &args)[0], b"expired");
 }
 
 #[test]
@@ -1126,13 +1092,13 @@ fn v4_real_server_lost_reply_replays_slot_row_after_expiry_and_preparation_error
         before: Some(seconds + 2),
     });
     let c = prepare(c);
-    let args = b.commit_args(&c, info, slot_for(&b, &c)).unwrap();
+    let args = b.commit_args(&c, info).unwrap().bulks();
     let mut command = redis::cmd("EVAL");
     command
         .arg(format!("{COMMON}\n{COMMIT}"))
         .arg(1)
         .arg(META)
-        .arg(&*args);
+        .arg(&args);
     let client = redis::Client::open(format!("redis://127.0.0.1:{}", s.port)).unwrap();
     let mut dropped = client.get_connection().unwrap();
     dropped
@@ -1186,14 +1152,12 @@ fn v4_real_server_lost_reply_replays_slot_row_after_expiry_and_preparation_error
             put(b"wrong type", b"never"),
         ],
     ));
-    let args = b
-        .commit_args(&request, info, slot_for(&b, &request))
-        .unwrap();
+    let args = b.commit_args(&request, info).unwrap().bulks();
     let refused: redis::RedisResult<redis::Value> = redis::cmd("EVAL")
         .arg(format!("{COMMON}\n{COMMIT}"))
         .arg(1)
         .arg(META)
-        .arg(&*args)
+        .arg(&args)
         .query(&mut s.conn);
     assert!(refused.unwrap_err().to_string().contains("V4_CORRUPT"));
     assert_eq!(s.get(&record(&base, [7; 16], b"first prepared")), None);

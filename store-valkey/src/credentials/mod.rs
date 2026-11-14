@@ -35,6 +35,10 @@ impl CredUrl {
         self.parsing_error
     }
     pub(crate) fn redact_echo(&self, text: &str) -> String {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a refusal's text is redacted once, on the error path"
+        )]
         let credentials: Vec<_> = self.password.iter().chain(self.echoes.iter()).collect();
         redact_encoded_echoes(text, &credentials)
     }

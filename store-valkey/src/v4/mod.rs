@@ -4,8 +4,8 @@
 //! Normal primitive backend. Legacy decoding and migration are independent.
 //! Every candidate publishes exactly one native MSET after read-only preparation.
 
-use crate::resp::{cmd, Conn, Encoder, Part, Value};
-use crate::{hex, ValkeyStore};
+use crate::resp::{cmd, Args, Cmd, Conn, Value};
+use crate::{Hex, ValkeyStore};
 use busbar_contract::abi::sdk::conn::Host;
 use busbar_contract::abi::sdk::store::v4::{
     backend::{Backend, CommitSlot, Committed},
@@ -15,6 +15,7 @@ use busbar_contract::abi::sdk::store::wire::drive_kept;
 use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::{self as p, control, *};
 use busbar_contract::redacted::Secret;
+use foldhash::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod bootstrap;
@@ -26,34 +27,28 @@ const COMMON: &str = include_str!("common.lua");
 #[cfg(test)]
 const CONNECT: &str = include_str!("connect.lua");
 #[cfg(test)]
-const READ: &str = include_str!("read.lua");
-#[cfg(test)]
 const SCAN: &str = include_str!("scan.lua");
 #[cfg(test)]
 const COMMIT: &str = include_str!("commit.lua");
-// Slot rows replaced receipts (STORE-TRANSACTIONS §2.6); a receipt-era dataset is refused.
-use busbar_contract::abi::sdk::store::v4::slot::{
-    PHYSICAL_VERSION, RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION,
-};
+#[cfg(test)]
+const GC: &str = include_str!("gc.lua");
 
-/// One v4 script's whole `EVAL` source, spelled at compile time: `<common>\n<script>`, and the
-/// same behind the native bootstrap guard ([`OwnBackend::native_eval`]).
+/// One script as EVAL sends it, joined at compile time: the common functions, then the script;
+/// and the same behind the target guard.
+#[derive(Clone, Copy)]
 struct Script {
     plain: &'static str,
     guarded: &'static str,
 }
-/// The guard a target request runs behind while a native bootstrap owns the dataset.
-macro_rules! native_guard {
-    () => {
-        "local raw=redis.call('GET',KEYS[2]); if not raw then return redis.error_reply('V4_SOURCE_CHANGED') end local c=cjson.decode(raw); local token=ARGV[#ARGV]; table.remove(ARGV); if c.stage<4 or #c.token~=32 or string.char(unpack(c.token))~=token then return redis.error_reply('V4_SOURCE_CHANGED') end\n"
-    };
-}
+
 macro_rules! script {
     ($file:literal) => {
         Script {
             plain: concat!(include_str!("common.lua"), "\n", include_str!($file)),
+            // The guard a script runs behind while a native upgrade targets the dataset: the
+            // upgrade's control record must still name the caller's token.
             guarded: concat!(
-                native_guard!(),
+                "local raw=redis.call('GET',KEYS[2]); if not raw then return redis.error_reply('V4_SOURCE_CHANGED') end local c=cjson.decode(raw); local token=ARGV[#ARGV]; table.remove(ARGV); if c.stage<4 or #c.token~=32 or string.char(unpack(c.token))~=token then return redis.error_reply('V4_SOURCE_CHANGED') end\n",
                 include_str!("common.lua"),
                 "\n",
                 include_str!($file)
@@ -61,56 +56,12 @@ macro_rules! script {
         }
     };
 }
-static CONNECT_SCRIPT: Script = script!("connect.lua");
-static READ_SCRIPT: Script = script!("read.lua");
-static SCAN_SCRIPT: Script = script!("scan.lua");
-static COMMIT_SCRIPT: Script = script!("commit.lua");
-static GC_SCRIPT: Script = script!("gc.lua");
 
-/// One v4 `EVAL <script> 1 <META> <ARGV...>`, encoded once in one exactly-sized buffer; its
-/// ARGV stay addressable for the guarded form. Only the ARGV can carry values, so only they are
-/// wiped when it drops: the public script text before them is not (it is most of the command).
-/// The buffer never grows, so no unwiped copy of the ARGV is ever retired.
-struct EvalArgs {
-    bytes: Vec<u8>,
-    /// Where the first ARGV string starts in `bytes`.
-    argv_at: usize,
-    /// How many ARGV strings follow.
-    argc: usize,
-}
-impl EvalArgs {
-    fn new<E>(
-        script: &'static Script,
-        argv: impl Fn(&mut Encoder<'_>) -> Result<(), E>,
-    ) -> Result<Self, E> {
-        let (mut wiping, count) = crate::resp::command(|e| {
-            e.arg(b"EVAL");
-            e.arg(script.plain.as_bytes());
-            e.arg(b"1");
-            e.arg(META.as_bytes());
-            argv(e)
-        })?;
-        // Moved out whole (the wiping owner is left empty): this owner wipes the ARGV.
-        let bytes = std::mem::take(&mut *wiping);
-        let argv_at = crate::resp::offset_after(count, &[4, script.plain.len(), 1, META.len()]);
-        Ok(Self {
-            bytes,
-            argv_at,
-            argc: count - 4,
-        })
-    }
-    fn argv(&self) -> &[u8] {
-        &self.bytes[self.argv_at..]
-    }
-}
-impl Drop for EvalArgs {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        if let Some(argv) = self.bytes.get_mut(self.argv_at..) {
-            argv.zeroize();
-        }
-    }
-}
+const EVAL_CONNECT: Script = script!("connect.lua");
+const EVAL_READ: Script = script!("read.lua");
+const EVAL_SCAN: Script = script!("scan.lua");
+const EVAL_COMMIT: Script = script!("commit.lua");
+const EVAL_GC: Script = script!("gc.lua");
 
 /// This type and its owner seal stay private to the primitive door.
 #[derive(Clone)]
@@ -156,111 +107,126 @@ macro_rules! operation {
     }};
 }
 
-struct SettingsJson(serde_json::Value);
-impl Drop for SettingsJson {
-    fn drop(&mut self) {
-        fn wipe(v: &mut serde_json::Value) {
-            use zeroize::Zeroize;
-            match v {
-                serde_json::Value::String(s) => s.zeroize(),
-                serde_json::Value::Array(a) => a.iter_mut().for_each(wipe),
-                serde_json::Value::Object(o) => o.values_mut().for_each(wipe),
-                _ => {}
+fn settings(bytes: &[u8]) -> Result<(zeroize::Zeroizing<Vec<u8>>, usize, bool), String> {
+    use zeroize::Zeroize;
+    #[expect(
+        clippy::disallowed_types,
+        reason = "config: the v4 settings are split once, at open, through one JSON tree wiped below"
+    )]
+    let mut value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| "invalid valkey v4 settings")?;
+    let split = match value.as_object_mut() {
+        None => Err("valkey v4 settings must be an object"),
+        Some(object) => {
+            let budget = object
+                .remove("input_budget")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|v| *v > 0 && *v <= isize::MAX as usize);
+            let local = match budget {
+                None => None,
+                Some(_) => match object
+                    .remove("durability")
+                    .as_ref()
+                    .and_then(|v| v.as_str())
+                {
+                    Some("local") => Some(true),
+                    Some("ephemeral") => Some(false),
+                    _ => None,
+                },
+            };
+            match (budget, local) {
+                (None, _) => Err("input_budget must be a positive allocation budget"),
+                (Some(_), None) => Err("durability must be local or ephemeral"),
+                (Some(budget), Some(local)) => {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "config: the transport's settings are written once, at open"
+                    )]
+                    let transport = serde_json::to_vec(&*object);
+                    transport
+                        .map(|transport| (zeroize::Zeroizing::new(transport), budget, local))
+                        .map_err(|_| "invalid valkey v4 settings")
+                }
             }
         }
-        wipe(&mut self.0);
-    }
-}
-fn settings(bytes: &[u8]) -> Result<(zeroize::Zeroizing<Vec<u8>>, usize, bool), String> {
-    let mut value =
-        SettingsJson(serde_json::from_slice(bytes).map_err(|_| "invalid valkey v4 settings")?);
-    let object = value
-        .0
-        .as_object_mut()
-        .ok_or("valkey v4 settings must be an object")?;
-    let budget = object
-        .remove("input_budget")
-        .and_then(|v| v.as_u64())
-        .and_then(|v| usize::try_from(v).ok())
-        .filter(|v| *v > 0 && *v <= isize::MAX as usize)
-        .ok_or("input_budget must be a positive allocation budget")?;
-    let local = match object
-        .remove("durability")
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .as_deref()
-    {
-        Some("local") => true,
-        Some("ephemeral") => false,
-        _ => return Err("durability must be local or ephemeral".into()),
     };
-    let transport = serde_json::to_vec(&value.0).map_err(|_| "invalid valkey v4 settings")?;
-    Ok((zeroize::Zeroizing::new(transport), budget, local))
+    let mut open = vec![&mut value];
+    while let Some(node) = open.pop() {
+        match node {
+            serde_json::Value::String(text) => text.zeroize(),
+            serde_json::Value::Array(items) => open.extend(items.iter_mut()),
+            serde_json::Value::Object(fields) => open.extend(fields.values_mut()),
+            _ => {}
+        }
+    }
+    Ok(split?)
 }
 
-fn prefix(info: BackendInfo) -> String {
-    format!("busbar:v4:{{{}}}:", hex(&info.dataset.0))
+/// The dataset's key prefix, `busbar:v4:{<dataset hex>}:`, written where it is used.
+#[derive(Clone, Copy)]
+struct Prefix([u8; 16]);
+
+impl std::fmt::Display for Prefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "busbar:v4:{{{}}}:", Hex(&self.0))
+    }
 }
+
+/// The length of a record prefix, `<prefix>r:<namespace hex>:`.
+const RECORD_PREFIX_LEN: usize = "busbar:v4:{".len() + 32 + "}:".len() + "r:".len() + 32 + 1;
+
+#[cfg(test)]
+fn prefix(info: BackendInfo) -> String {
+    format!("{}", Prefix(info.dataset.0))
+}
+#[cfg(test)]
 fn record(prefix: &str, namespace: [u8; 16], key: &[u8]) -> String {
-    format!("{prefix}r:{}:{}", hex(&namespace), hex(key))
+    format!("{prefix}r:{}:{}", Hex(&namespace), Hex(key))
 }
 #[cfg(test)]
 fn record_prefix(prefix: &str, namespace: [u8; 16]) -> String {
-    format!("{prefix}r:{}:", hex(&namespace))
+    format!("{prefix}r:{}:", Hex(&namespace))
 }
+#[cfg(test)]
 fn persistent(info: BackendInfo) -> Vec<u8> {
+    persisted(info).to_vec()
+}
+/// The connected metadata as it persists (always written ephemeral).
+fn persisted(info: BackendInfo) -> [u8; metadata::ENCODED_SIZE] {
     metadata::encode(BackendInfo {
         durability: Durability::Ephemeral,
         ..info
     })
     .expect("valid connected metadata")
-    .to_vec()
 }
-/// The opened dataset's physical key prefix and persistent metadata, which every op's arguments
-/// repeat: spelled once, not per op.
-struct Derived {
-    prefix: Box<[u8]>,
-    persistent: Box<[u8]>,
+/// A time guard's two bounds, little-endian, empty where absent.
+fn guard(args: &mut Args, time: Option<TimeGuard>) {
+    let not_before = time.and_then(|v| v.not_before).map(|v| v.to_le_bytes());
+    let before = time.and_then(|v| v.before).map(|v| v.to_le_bytes());
+    args.bulk(not_before.as_ref().map_or(&[][..], |v| &v[..]));
+    args.bulk(before.as_ref().map_or(&[][..], |v| &v[..]));
 }
-impl Derived {
-    fn of(info: BackendInfo) -> Self {
-        Self {
-            prefix: prefix(info).into_bytes().into_boxed_slice(),
-            persistent: persistent(info).into_boxed_slice(),
-        }
-    }
+/// The script's EVAL command over `args`.
+fn eval_command(script: Script, args: &Args) -> Cmd {
+    let mut command = cmd("EVAL");
+    command.arg(script.plain).arg(1).arg(META).arg(args);
+    command
 }
-/// A time guard's bound as its argument: its little-endian bytes, or empty when unbounded.
-fn bound(value: Option<u64>) -> ([u8; 8], usize) {
-    match value {
-        Some(v) => (v.to_le_bytes(), 8),
-        None => ([0; 8], 0),
-    }
+/// EVAL, its reply read in place by `read`.
+async fn eval_in_place<R>(
+    c: &mut Conn,
+    script: Script,
+    args: &Args,
+    read: impl FnOnce(&[&[u8]]) -> R,
+) -> Result<R, crate::resp::RedisError> {
+    c.query_in_place(&eval_command(script, args), read).await
 }
-/// `record(prefix, namespace, key)`, written as one argument.
-fn record_arg(e: &mut Encoder<'_>, prefix: &[u8], namespace: &[u8; 16], key: &[u8]) {
-    e.bulk(&[
-        Part::Raw(prefix),
-        Part::Raw(b"r:"),
-        Part::Hex(namespace),
-        Part::Raw(b":"),
-        Part::Hex(key),
-    ]);
-}
-/// `record_prefix(prefix, namespace)`, written as one argument.
-fn record_prefix_arg(e: &mut Encoder<'_>, prefix: &[u8], namespace: &[u8; 16]) {
-    e.bulk(&[
-        Part::Raw(prefix),
-        Part::Raw(b"r:"),
-        Part::Hex(namespace),
-        Part::Raw(b":"),
-    ]);
-}
-fn fault(error: crate::resp::RedisError, commit: bool) -> Failure {
+fn fault(error: &crate::resp::RedisError, commit: bool) -> Failure {
     // Only these deliberate script errors precede the publication instruction.
-    let text = error.to_string();
-    if text.contains("V4_CORRUPT") {
+    if error.mentions("V4_CORRUPT") {
         Failure::Corrupt
-    } else if text.contains("V4_RESOURCE") {
+    } else if error.mentions("V4_RESOURCE") {
         Failure::Refused
     } else if text.contains(SCRIPT_UNAVAILABLE) {
         // The script never ran, so even a commit had no effect.
@@ -271,6 +237,7 @@ fn fault(error: crate::resp::RedisError, commit: bool) -> Failure {
         Failure::Unavailable
     }
 }
+
 fn owned(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
     let mut out = Vec::new();
     out.try_reserve_exact(bytes.len())
@@ -346,7 +313,7 @@ impl OwnBackend {
             .query(c)
             .await
             .map_err(|_| "cannot inspect authoritative role")?;
-        if !matches!(role,Value::Array(ref rows) if rows.first()==Some(&Value::Data(b"master".to_vec())))
+        if !matches!(&role, Value::Array(rows) if matches!(rows.first(), Some(Value::Data(name)) if name == b"master"))
         {
             return Err("v4 requires an authoritative writable primary".into());
         }
@@ -375,26 +342,26 @@ impl OwnBackend {
         if self.0.local && !durable {
             return Err("local durability requires healthy AOF with appendfsync always and no fsync suppression".into());
         }
-        let (persistent, prefix) = (persistent(self.0.proposed), prefix(self.0.proposed));
-        let args = eval_args(&CONNECT_SCRIPT, |e| {
-            e.arg(&persistent);
-            e.arg(prefix.as_bytes());
-        });
-        let decoded = c
-            .query_encoded(&args.bytes, |rows| match rows {
-                [tag, bytes] if *tag == b"metadata" => Some(metadata::decode(bytes)),
-                _ => None,
-            })
-            .await
-            .map_err(|_| "v4 metadata initialization failed; reopen to inspect persistent state")?;
-        let Some(decoded) = decoded else {
-            return Err("v4 refuses existing legacy or incomplete namespace".into());
-        };
-        let mut info = metadata::decode(bytes).map_err(|_| "malformed v4 metadata")?;
-        if info.physical_version == RECEIPT_ERA_VERSION {
-            return Err(RECEIPT_ERA_REFUSAL.into());
-        }
-        if info.physical_version != PHYSICAL_VERSION || info.durability != Durability::Ephemeral {
+        let mut args = Args::new();
+        args.bulk(&persisted(self.0.proposed));
+        args.bulk_fmt(format_args!("{}", Prefix(self.0.proposed.dataset.0)));
+        let decoded = eval_in_place(
+            c,
+            EVAL_CONNECT,
+            &args,
+            |answer| -> Result<BackendInfo, &'static str> {
+                match answer {
+                    [tag, bytes] if tag == b"metadata" => {
+                        metadata::decode(bytes).map_err(|_| "malformed v4 metadata")
+                    }
+                    _ => Err("v4 refuses existing legacy or incomplete namespace"),
+                }
+            },
+        )
+        .await
+        .map_err(|_| "v4 metadata initialization failed; reopen to inspect persistent state")?;
+        let mut info = decoded?;
+        if info.physical_version != 1 || info.durability != Durability::Ephemeral {
             return Err("unsupported persistent v4 physical metadata".into());
         }
         info.durability = if self.0.local {
@@ -407,103 +374,176 @@ impl OwnBackend {
         }
         Ok(())
     }
+    async fn maintain(&self, c: &mut Conn, writer: [u8; 16], now: Instant) -> Result<(), Failure> {
+        // An ephemeral acknowledgement does not establish a durable retirement.
+        if self.info().durability != Durability::Local {
+            return Ok(());
+        }
+        let info = self.info();
+        let base = Prefix(info.dataset.0);
+        let writer_key = control::writer_key(writer);
+        let mut read = Args::new();
+        read.bulk(&persisted(info));
+        read.bulk(b"");
+        read.bulk(b"");
+        read.bulk_fmt(format_args!(
+            "{base}r:{}:{}",
+            Hex(&control::NAMESPACE.0),
+            Hex(&writer_key)
+        ));
+        let observed = self
+            .native_eval(
+                c,
+                EVAL_READ,
+                &read,
+                |observed| -> Result<Option<control::Writer>, Failure> {
+                    let mut input = match observed {
+                        [tag, _, bytes] if tag == b"values" => *bytes,
+                        _ => return Err(Failure::Corrupt),
+                    };
+                    if take(&mut input, 1)? != [1] {
+                        return Ok(None);
+                    }
+                    let state =
+                        control::Writer::decode(framed(&mut input)?).ok_or(Failure::Corrupt)?;
+                    if !input.is_empty() {
+                        return Err(Failure::Corrupt);
+                    }
+                    Ok(Some(state))
+                },
+            )
+            .await
+            .map_err(|e| fault(&e, false))?;
+        let Some(state) = observed? else {
+            return Ok(());
+        };
+        let floor = {
+            let mut horizons = self.0.horizons.lock().map_err(|_| Failure::Corrupt)?;
+            if !horizons.contains_key(&writer) {
+                horizons.try_reserve(1).map_err(|_| Failure::Overloaded)?;
+            }
+            horizons
+                .entry(writer)
+                .or_insert_with(|| Horizon::new(state.retired_through, now))
+                .observe(state.retired_through, now)?
+        };
+        if floor == 0 {
+            return Ok(());
+        }
+        let mut collect = Args::new();
+        collect.bulk(&persisted(info));
+        collect.bulk_fmt(format_args!(
+            "{base}r:{}:{}",
+            Hex(&control::NAMESPACE.0),
+            Hex(&writer_key)
+        ));
+        collect.bulk(&floor.to_le_bytes());
+        collect.bulk_fmt(format_args!("{base}o:{}:", Hex(&writer)));
+        let collected = self
+            .native_eval(c, EVAL_GC, &collect, |reply| reply == [b"ok".as_slice()])
+            .await
+            .map_err(|e| fault(&e, false))?;
+        if !collected {
+            return Err(Failure::Corrupt);
+        }
+        Ok(())
+    }
     fn commit_args(
         &self,
         candidate: &PreparedCandidate<Own>,
         info: BackendInfo,
-        slot: CommitSlot,
-    ) -> Result<zeroize::Zeroizing<Vec<Vec<u8>>>, Failure> {
+    ) -> Result<Args, Failure> {
         let source = candidate.candidate();
         source.validate().map_err(|_| Failure::Refused)?;
-        let derived;
-        let d = if self.0.info.get() == Some(&info) {
-            self.derived()
-        } else {
-            derived = Derived::of(info);
-            &derived
-        };
-        let base = &*d.prefix;
+        let base = Prefix(info.dataset.0);
         let id = source.id;
-        let bounds = guard(source.time);
-        let mut args = zeroize::Zeroizing::new(vec![
-            persistent(info),
-            base.as_bytes().to_vec(),
-            info.dataset.0.to_vec(),
-            format!("{base}s:{}", hex(&id.writer)).into_bytes(),
-            candidate.fingerprint().to_vec(),
-            id.execution_epoch.to_le_bytes().to_vec(),
-            id.writer_epoch.to_le_bytes().to_vec(),
-            record(&base, control::NAMESPACE.0, control::DATASET_KEY).into_bytes(),
-            record(&base, control::NAMESPACE.0, &control::writer_key(id.writer)).into_bytes(),
-            bounds[0].clone(),
-            bounds[1].clone(),
-            if control::initialization(source, info.dataset) {
-                b"1".to_vec()
-            } else {
-                b"0".to_vec()
-            },
-            slot.slot()
-                .unwrap_or(p::SLOT_SELF_FENCED)
-                .to_string()
-                .into_bytes(),
-            record_prefix(&base, control::NAMESPACE.0).into_bytes(),
-            record_prefix(&base, control::GENERATION_NAMESPACE.0).into_bytes(),
-            slot.seq().to_le_bytes().to_vec(),
-            source.predicates.len().to_string().into_bytes(),
-        ]);
+        let mut args = Args::new();
+        args.bulk(&persisted(info));
+        args.bulk_fmt(format_args!("{base}"));
+        args.bulk(&info.dataset.0);
+        args.bulk_fmt(format_args!(
+            "{base}o:{}:{}",
+            Hex(&id.writer),
+            Hex(&id.operation)
+        ));
+        args.bulk(candidate.fingerprint().as_slice());
+        args.bulk(&id.execution_epoch.to_le_bytes());
+        args.bulk(&id.writer_epoch.to_le_bytes());
+        args.bulk_fmt(format_args!(
+            "{base}r:{}:{}",
+            Hex(&control::NAMESPACE.0),
+            Hex(control::DATASET_KEY)
+        ));
+        args.bulk_fmt(format_args!(
+            "{base}r:{}:{}",
+            Hex(&control::NAMESPACE.0),
+            Hex(&control::writer_key(id.writer))
+        ));
+        guard(&mut args, source.time);
+        args.bulk(if control::initialization(source, info.dataset) {
+            b"1"
+        } else {
+            b"0"
+        });
+        args.bulk(source.result.expose_own(&self.0.owner));
+        args.bulk_fmt(format_args!("{base}r:{}:", Hex(&control::NAMESPACE.0)));
+        args.bulk_fmt(format_args!(
+            "{base}r:{}:",
+            Hex(&control::GENERATION_NAMESPACE.0)
+        ));
+        args.arg(source.predicates.len());
         for item in &source.predicates {
-            args.push(record(&base, item.address.namespace, &item.address.key).into_bytes());
-            args.push(match &item.expected {
-                ExpectedValue::Absent => vec![0],
-                ExpectedValue::Exact(v) => {
-                    let mut value = vec![1];
-                    value.extend_from_slice(v.expose_own(&self.0.owner));
-                    value
+            args.bulk_fmt(format_args!(
+                "{base}r:{}:{}",
+                Hex(&item.address.namespace),
+                Hex(&item.address.key)
+            ));
+            match &item.expected {
+                ExpectedValue::Absent => args.bulk(&[0]),
+                ExpectedValue::Exact(v) => args.bulk_parts(&[&[1], v.expose_own(&self.0.owner)]),
+            }
+        }
+        args.arg(source.mutations.len());
+        for item in &source.mutations {
+            match item {
+                Mutation::Put { address, value } => {
+                    args.bulk(b"put");
+                    args.bulk_fmt(format_args!(
+                        "{base}r:{}:{}",
+                        Hex(&address.namespace),
+                        Hex(&address.key)
+                    ));
+                    args.bulk(value.expose_own(&self.0.owner));
+                    args.bulk_fmt(format_args!("{}", Hex(&address.namespace)));
+                }
+                Mutation::Delete(address) => {
+                    args.bulk(b"delete");
+                    args.bulk_fmt(format_args!(
+                        "{base}r:{}:{}",
+                        Hex(&address.namespace),
+                        Hex(&address.key)
+                    ));
+                    args.bulk(b"");
+                    args.bulk_fmt(format_args!("{}", Hex(&address.namespace)));
+                }
+                Mutation::DeleteRange {
+                    namespace,
+                    prefix: raw,
+                    exact_key_length,
+                } => {
+                    let bytes = usize::try_from(*exact_key_length)
+                        .ok()
+                        .and_then(|n| n.checked_mul(2))
+                        .and_then(|n| n.checked_add(RECORD_PREFIX_LEN))
+                        .ok_or(Failure::Refused)?;
+                    args.bulk(b"range");
+                    args.bulk_fmt(format_args!("{base}r:{}:{}", Hex(&namespace.0), Hex(raw)));
+                    args.arg(bytes);
+                    args.bulk_fmt(format_args!("{}", Hex(&namespace.0)));
                 }
             }
-            e.bulk(&[Part::Dec(source.mutations.len() as u64)]);
-            for item in &source.mutations {
-                let namespace = match item {
-                    Mutation::Put { address, value } => {
-                        e.arg(b"put");
-                        record_arg(e, base, &address.namespace, &address.key);
-                        e.arg(value.expose_own(owner));
-                        &address.namespace
-                    }
-                    Mutation::Delete(address) => {
-                        e.arg(b"delete");
-                        record_arg(e, base, &address.namespace, &address.key);
-                        e.arg(b"");
-                        &address.namespace
-                    }
-                    Mutation::DeleteRange {
-                        namespace,
-                        prefix: raw,
-                        exact_key_length,
-                    } => {
-                        // `record_prefix(base, namespace)`: the base, `r:`, 32 hex digits, `:`.
-                        let before = base.len() + 2 + 32 + 1;
-                        let bytes = usize::try_from(*exact_key_length)
-                            .ok()
-                            .and_then(|n| n.checked_mul(2))
-                            .and_then(|n| n.checked_add(before))
-                            .ok_or(Failure::Refused)?;
-                        e.arg(b"range");
-                        e.bulk(&[
-                            Part::Raw(base),
-                            Part::Raw(b"r:"),
-                            Part::Hex(&namespace.0),
-                            Part::Raw(b":"),
-                            Part::Hex(raw),
-                        ]);
-                        e.bulk(&[Part::Dec(bytes as u64)]);
-                        &namespace.0
-                    }
-                };
-                e.bulk(&[Part::Hex(namespace)]);
-            }
-            Ok(())
-        })
+        }
+        Ok(args)
     }
     fn read_eval(&self, request: &p::Read) -> EvalArgs {
         let d = self.derived();
@@ -588,7 +628,12 @@ impl Backend for OwnBackend {
         let transport = ValkeyStore::from_settings_lent(&bytes, secrets)?;
         fn id() -> Result<[u8; 16], String> {
             let mut value = [0; 16];
-            getrandom::fill(&mut value).map_err(|_| "OS identity allocation failed")?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: a backend draws its three identities once, as it opens"
+            )]
+            let drawn = getrandom::fill(&mut value);
+            drawn.map_err(|_| "OS identity allocation failed")?;
             if value == [0; 16] {
                 return Err("OS identity allocation returned zero".into());
             }
@@ -609,6 +654,7 @@ impl Backend for OwnBackend {
             proposed,
             budget,
             local,
+            horizons: Mutex::new(HashMap::default()),
             bootstrap: Mutex::new(bootstrap::Session::default()),
             bootstrap_channels: busbar_contract::abi::sdk::store::wire::Channels::new(2),
         })))
@@ -629,43 +675,61 @@ impl Backend for OwnBackend {
         *self.0.info.get().expect("metadata requested after connect")
     }
     fn read(&self, op: &mut Op<'_>, request: &p::Read) -> Step<Result<ReadResult<Own>, Failure>> {
-        if let Err(e) = self.checked_info(request.dataset) {
-            return Step::Ready(Err(e));
+        let info = match self.checked_info(request.dataset) {
+            Ok(v) => v,
+            Err(e) => return Step::Ready(Err(e)),
+        };
+        let base = Prefix(info.dataset.0);
+        let mut args = Args::new();
+        args.bulk(&persisted(info));
+        guard(&mut args, request.time);
+        for a in &request.addresses {
+            args.bulk_fmt(format_args!(
+                "{base}r:{}:{}",
+                Hex(&a.namespace),
+                Hex(&a.key)
+            ));
         }
-        let args = self.read_eval(request);
         let count = request.addresses.len();
         operation!(self, op, me, c, {
-            me.native_eval(&mut c, &READ_SCRIPT, &args, |rows| match rows {
-                [tag, time] if *tag == b"time" => Ok(ReadResult::TimeGuardFailed {
-                    observed_at: me.observation(time)?,
-                }),
-                [tag, time, bytes] if *tag == b"values" => {
-                    let mut input = *bytes;
-                    let mut values = Vec::new();
-                    values
-                        .try_reserve_exact(count)
-                        .map_err(|_| Failure::Overloaded)?;
-                    for _ in 0..count {
-                        let tag = take(&mut input, 1)?[0];
-                        values.push(match tag {
-                            0 => None,
-                            1 => Some(Secret::held(owned(framed(&mut input)?)?)),
-                            _ => return Err(Failure::Corrupt),
-                        });
+            me.native_eval(
+                &mut c,
+                EVAL_READ,
+                &args,
+                |rows| -> Result<ReadResult<Own>, Failure> {
+                    match rows {
+                        [tag, time] if tag == b"time" => Ok(ReadResult::TimeGuardFailed {
+                            observed_at: me.observation(time)?,
+                        }),
+                        [tag, time, bytes] if tag == b"values" => {
+                            let mut input: &[u8] = bytes;
+                            let mut values = Vec::new();
+                            values
+                                .try_reserve_exact(count)
+                                .map_err(|_| Failure::Overloaded)?;
+                            for _ in 0..count {
+                                let tag = take(&mut input, 1)?[0];
+                                values.push(match tag {
+                                    0 => None,
+                                    1 => Some(Secret::held(owned(framed(&mut input)?)?)),
+                                    _ => return Err(Failure::Corrupt),
+                                });
+                            }
+                            if !input.is_empty() {
+                                return Err(Failure::Corrupt);
+                            }
+                            Ok(ReadResult::Values {
+                                observed_at: me.observation(time)?,
+                                values,
+                            })
+                        }
+                        [tag] if tag == b"corrupt" => Err(Failure::Corrupt),
+                        _ => Err(Failure::Corrupt),
                     }
-                    if !input.is_empty() {
-                        return Err(Failure::Corrupt);
-                    }
-                    Ok(ReadResult::Values {
-                        observed_at: me.observation(time)?,
-                        values,
-                    })
-                }
-                [tag] if *tag == b"corrupt" => Err(Failure::Corrupt),
-                _ => Err(Failure::Corrupt),
-            })
+                },
+            )
             .await
-            .map_err(|e| fault(e, false))?
+            .map_err(|e| fault(&e, false))?
         })
     }
     fn scan(&self, op: &mut Op<'_>, request: &p::Scan) -> Step<Result<Page<Own>, Failure>> {
@@ -675,36 +739,64 @@ impl Backend for OwnBackend {
         if request.max_items == 0 || request.max_bytes == 0 {
             return Step::Ready(Err(Failure::Refused));
         }
+        let base = Prefix(info.dataset.0);
         let ns = request.namespace.0;
-        let args = self.scan_eval(request);
+        let mut args = Args::new();
+        args.bulk(&persisted(info));
+        args.bulk_fmt(format_args!("{base}"));
+        args.bulk_fmt(format_args!(
+            "{base}r:{}:{}",
+            Hex(&control::GENERATION_NAMESPACE.0),
+            Hex(&ns)
+        ));
+        let generation = request.generation.map(u64::to_le_bytes);
+        args.bulk(generation.as_ref().map_or(&[][..], |v| &v[..]));
+        args.bulk(if request.allow_change { b"1" } else { b"0" });
+        match &request.after {
+            Some(after) => args.bulk_fmt(format_args!("{}", Hex(after))),
+            None => args.bulk(b""),
+        }
+        args.arg(request.max_items);
+        args.arg(request.max_bytes);
+        args.bulk_fmt(format_args!("{base}r:{}:", Hex(&ns)));
+        args.bulk_fmt(format_args!("{}", Hex(&request.prefix)));
+        args.bulk(if request.after.is_some() { b"1" } else { b"0" });
         operation!(self, op, me, c, {
-            me.native_eval(&mut c, &SCAN_SCRIPT, &args, |rows| match rows {
-                [tag, generation, bytes, next, more] if *tag == b"page" => {
-                    let mut input = *bytes;
-                    let mut rows = Vec::new();
-                    while !input.is_empty() {
-                        let key = owned(framed(&mut input)?)?;
-                        let value = Secret::held(owned(framed(&mut input)?)?);
-                        rows.try_reserve(1).map_err(|_| Failure::Overloaded)?;
-                        rows.push((Address { namespace: ns, key }, value));
+            let _ = &me;
+            me.native_eval(
+                &mut c,
+                EVAL_SCAN,
+                &args,
+                |response| -> Result<Page<Own>, Failure> {
+                    match response {
+                        [tag, generation, bytes, next, more] if tag == b"page" => {
+                            let mut input: &[u8] = bytes;
+                            let mut rows = Vec::new();
+                            while !input.is_empty() {
+                                let key = owned(framed(&mut input)?)?;
+                                let value = Secret::held(owned(framed(&mut input)?)?);
+                                rows.try_reserve(1).map_err(|_| Failure::Overloaded)?;
+                                rows.push((Address { namespace: ns, key }, value));
+                            }
+                            let next = match *more {
+                                b"0" if next.is_empty() => None,
+                                b"1" => Some(owned(next)?),
+                                _ => return Err(Failure::Corrupt),
+                            };
+                            Ok(Page {
+                                generation: u64bytes(generation)?,
+                                rows,
+                                next,
+                            })
+                        }
+                        [tag] if tag == b"stale" => Err(Failure::StaleScan),
+                        [tag] if tag == b"refused" => Err(Failure::Refused),
+                        _ => Err(Failure::Corrupt),
                     }
-                    let next = match *more {
-                        b"0" if next.is_empty() => None,
-                        b"1" => Some(owned(next)?),
-                        _ => return Err(Failure::Corrupt),
-                    };
-                    Ok(Page {
-                        generation: u64bytes(generation)?,
-                        rows,
-                        next,
-                    })
-                }
-                [tag] if *tag == b"stale" => Err(Failure::StaleScan),
-                [tag] if *tag == b"refused" => Err(Failure::Refused),
-                _ => Err(Failure::Corrupt),
-            })
+                },
+            )
             .await
-            .map_err(|e| fault(e, false))?
+            .map_err(|e| fault(&e, false))?
         })
     }
     fn commit(
@@ -722,63 +814,54 @@ impl Backend for OwnBackend {
             Err(e) => return Step::Ready(Err(e)),
         };
         operation!(self, op, me, c, {
-            let response = me
-                .native_eval(&mut c, &COMMIT_SCRIPT, &args, |rows| match rows {
-                    [tag] if *tag == b"refused" => Err(Failure::Refused),
-                    [tag] if *tag == b"corrupt" => Err(Failure::Corrupt),
-                    [tag, time, result] if *tag == b"applied" => Ok(Committed {
-                        // The server confirmed the commit landed. A garbled timestamp
-                        // must not surface as Corrupt (which implies data damage).
-                        observed_at: me.observation(time).map_err(|_| Failure::Unknown)?,
-                        decision: Decision::Applied(Secret::held(
-                            owned(result).map_err(|_| Failure::Unknown)?,
-                        )),
-                    }),
-                    [tag, time] => {
-                        let observed_at = me.observation(time)?;
-                        let decision = match *tag {
-                            b"opconflict" => Decision::OpIdConflict,
-                            b"expired" => Decision::ExpiredUnknown,
-                            b"time" => Decision::TimeGuardFailed { observed_at },
-                            b"condition" => Decision::ConditionConflict,
-                            _ => return Err(Failure::Unknown),
-                        };
-                        Ok(Committed {
-                            observed_at,
-                            decision,
-                        })
-                    }
-                    _ => Err(Failure::Unknown),
-                })
+            let decided = me
+                .native_eval(
+                    &mut c,
+                    EVAL_COMMIT,
+                    &args,
+                    |response| -> Result<Committed<Own>, Failure> {
+                        match response {
+                            [tag] if tag == b"refused" => Err(Failure::Refused),
+                            [tag] if tag == b"corrupt" => Err(Failure::Corrupt),
+                            [tag, time, result] if tag == b"applied" => Ok(Committed {
+                                // The server confirmed the commit landed. A garbled timestamp
+                                // must not surface as Corrupt (which implies data damage).
+                                observed_at: me.observation(time).map_err(|_| Failure::Unknown)?,
+                                decision: Decision::Applied(Secret::held(
+                                    owned(result).map_err(|_| Failure::Unknown)?,
+                                )),
+                            }),
+                            [tag, time] => {
+                                let observed_at = me.observation(time)?;
+                                let decision = match *tag {
+                                    b"opconflict" => Decision::OpIdConflict,
+                                    b"expired" => Decision::ExpiredUnknown,
+                                    b"time" => Decision::TimeGuardFailed { observed_at },
+                                    b"condition" => Decision::ConditionConflict,
+                                    _ => return Err(Failure::Unknown),
+                                };
+                                Ok(Committed {
+                                    observed_at,
+                                    decision,
+                                })
+                            }
+                            _ => Err(Failure::Unknown),
+                        }
+                    },
+                )
                 .await
-                .map_err(|e| fault(e, true))?;
-            match response.as_slice() {
-                [tag] if tag == b"refused" => Err(Failure::Refused),
-                [tag] if tag == b"corrupt" => Err(Failure::Corrupt),
-                [tag, time] if tag == b"applied" => Ok(Committed {
-                    // The server confirmed the commit landed. A garbled timestamp
-                    // must not surface as Corrupt (which implies data damage).
-                    observed_at: me.observation(time).map_err(|_| Failure::Unknown)?,
-                    // Results are never echoed; core holds its own candidate.
-                    decision: Decision::Applied(Secret::held(Vec::new())),
-                }),
-                [tag, time] => {
-                    let observed_at = me.observation(time)?;
-                    let decision = match tag.as_slice() {
-                        b"opconflict" => Decision::OpIdConflict,
-                        b"fenced" => Decision::Fenced,
-                        b"stale" if slot.slot().is_some() => Decision::Stale,
-                        b"time" => Decision::TimeGuardFailed { observed_at },
-                        b"condition" => Decision::ConditionConflict,
-                        _ => return Err(Failure::Unknown),
-                    };
-                    Ok(Committed {
-                        observed_at,
-                        decision,
-                    })
+                .map_err(|e| fault(&e, true))?;
+            // A maintenance failure cannot erase the definitive publication answer.
+            if me.info().durability == Durability::Local {
+                // One clock reading serves every writer this commit maintains.
+                let now = crate::now();
+                for writer in maintain {
+                    if me.maintain(&mut c, writer, now).await.is_err() {
+                        break;
+                    }
                 }
-                _ => Err(Failure::Unknown),
             }
+            decided
         })
     }
     fn clock(
@@ -786,22 +869,30 @@ impl Backend for OwnBackend {
         op: &mut Op<'_>,
         dataset: DatasetId,
     ) -> Step<Result<ClockObservation, Failure>> {
-        if let Err(e) = self.checked_info(dataset) {
-            return Step::Ready(Err(e));
-        }
-        let d = self.derived();
-        let args = eval_args(&READ_SCRIPT, |e| {
-            e.arg(&d.persistent);
-            e.arg(b"");
-            e.arg(b"");
-        });
+        let info = match self.checked_info(dataset) {
+            Ok(v) => v,
+            Err(e) => return Step::Ready(Err(e)),
+        };
+        let mut args = Args::new();
+        args.bulk(&persisted(info));
+        args.bulk(b"");
+        args.bulk(b"");
         operation!(self, op, me, c, {
-            me.native_eval(&mut c, &READ_SCRIPT, &args, |rows| match rows {
-                [tag, time, bytes] if *tag == b"values" && bytes.is_empty() => me.observation(time),
-                _ => Err(Failure::Corrupt),
-            })
+            me.native_eval(
+                &mut c,
+                EVAL_READ,
+                &args,
+                |response| -> Result<ClockObservation, Failure> {
+                    match response {
+                        [tag, time, bytes] if tag == b"values" && bytes.is_empty() => {
+                            me.observation(time)
+                        }
+                        _ => Err(Failure::Corrupt),
+                    }
+                },
+            )
             .await
-            .map_err(|e| fault(e, false))?
+            .map_err(|e| fault(&e, false))?
         })
     }
 }

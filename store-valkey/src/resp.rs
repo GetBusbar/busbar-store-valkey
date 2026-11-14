@@ -14,23 +14,56 @@ use busbar_contract::abi::sdk::conn::ConnFailure;
 use busbar_contract::abi::sdk::cred::Cred;
 use busbar_contract::abi::sdk::store::wire::Wire;
 
+/// `n` in decimal, on the stack: 40 bytes hold any `i128`, the widest integer this module writes.
+struct Decimal {
+    bytes: [u8; 40],
+    len: usize,
+}
+
+impl Decimal {
+    fn new(n: impl fmt::Display) -> Self {
+        use std::io::Write as _;
+        let mut bytes = [0; 40];
+        let mut rest: &mut [u8] = &mut bytes;
+        // Every integer this module frames fits the 40 bytes, so the write never runs short.
+        let _ = write!(rest, "{n}");
+        let len = 40 - rest.len();
+        Self { bytes, len }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
 /// Frame AUTH without reading any captured credential bytes.
 fn auth_message(password: &Cred, user: Option<&str>) -> busbar_contract::abi::sdk::cred::Seal {
     use busbar_contract::abi::sdk::chip::{CredentialPart as Part, SealedValue};
-    let mut prefix =
-        format!("*{}\r\n$4\r\nAUTH\r\n", if user.is_some() { 3 } else { 2 }).into_bytes();
-    if let Some(user) = user {
-        prefix.extend_from_slice(format!("${}\r\n", user.len()).as_bytes());
-        prefix.extend_from_slice(user.as_bytes());
-        prefix.extend_from_slice(b"\r\n");
-    }
-    prefix.extend_from_slice(format!("${}\r\n", password.len()).as_bytes());
-    SealedValue::compose(&[
-        Part::Public(&prefix),
-        Part::Credential(password),
-        Part::Public(b"\r\n"),
-    ])
-    .field()
+    let password_len = Decimal::new(password.len());
+    let sealed = match user {
+        Some(user) => {
+            let user_len = Decimal::new(user.len());
+            SealedValue::compose(&[
+                Part::Public(b"*3\r\n$4\r\nAUTH\r\n$"),
+                Part::Public(user_len.as_bytes()),
+                Part::Public(b"\r\n"),
+                Part::Public(user.as_bytes()),
+                Part::Public(b"\r\n$"),
+                Part::Public(password_len.as_bytes()),
+                Part::Public(b"\r\n"),
+                Part::Credential(password),
+                Part::Public(b"\r\n"),
+            ])
+        }
+        None => SealedValue::compose(&[
+            Part::Public(b"*2\r\n$4\r\nAUTH\r\n$"),
+            Part::Public(password_len.as_bytes()),
+            Part::Public(b"\r\n"),
+            Part::Credential(password),
+            Part::Public(b"\r\n"),
+        ]),
+    };
+    sealed.field()
 }
 
 /// What kind of failure a [`RedisError`] is.
@@ -44,9 +77,31 @@ pub enum ErrorKind {
     InvalidClientConfig,
 }
 
+/// A failure's detail: the caller's own text, a fixed sentence, or a fixed lead naming the shape
+/// of the reply that did not convert (never its content).
+#[derive(Debug, Clone)]
+enum Detail {
+    Owned(String),
+    Fixed(&'static str),
+    Shape(&'static str, &'static str),
+}
+
+impl fmt::Display for Detail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Detail::Owned(text) => f.write_str(text),
+            Detail::Fixed(text) => f.write_str(text),
+            Detail::Shape(lead, shape) => {
+                f.write_str(lead)?;
+                f.write_str(shape)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Repr {
-    General(ErrorKind, &'static str, Option<String>),
+    General(ErrorKind, &'static str, Option<Detail>),
     Server(String),
     Io(String),
     /// The store's own refusal, its text verbatim (no `- Kind` suffix).
@@ -64,8 +119,13 @@ impl RedisError {
     /// A connector failure.
     #[must_use]
     pub fn io(e: &ConnFailure) -> Self {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "error: a connector failure owns its text, rendered once on the failure path"
+        )]
+        let text = e.to_string();
         Self {
-            repr: Repr::Io(e.to_string()),
+            repr: Repr::Io(text),
         }
     }
 
@@ -100,6 +160,24 @@ impl RedisError {
             || text.starts_with("ERR wrong number of arguments")
     }
 
+    /// Whether the failure's text holds `needle`, read in place (a script's deliberate error code).
+    pub(crate) fn mentions(&self, needle: &str) -> bool {
+        match &self.repr {
+            Repr::General(_, desc, detail) => {
+                desc.contains(needle)
+                    || match detail {
+                        None => false,
+                        Some(Detail::Owned(text)) => text.contains(needle),
+                        Some(Detail::Fixed(text)) => text.contains(needle),
+                        Some(Detail::Shape(lead, shape)) => {
+                            lead.contains(needle) || shape.contains(needle)
+                        }
+                    }
+            }
+            Repr::Server(text) | Repr::Io(text) | Repr::Refused(text) => text.contains(needle),
+        }
+    }
+
     /// Whether this is a type conversion error (the server replied successfully but the value
     /// could not be converted to the requested Rust type).
     #[must_use]
@@ -108,27 +186,33 @@ impl RedisError {
     }
 
     fn server(text: String) -> Self {
+        if !text.chars().any(char::is_control) {
+            return Self {
+                repr: Repr::Server(text),
+            };
+        }
+        // busbar:expect(bp::fresh_buffer, reason = "error: a server error carrying control characters is escaped once, on the error path")
+        let mut escaped = String::with_capacity(text.len().saturating_add(16));
+        for c in text.chars() {
+            if c.is_control() {
+                escaped.extend(c.escape_default());
+            } else {
+                escaped.push(c);
+            }
+        }
         Self {
-            repr: Repr::Server(
-                text.chars()
-                    .flat_map(|c| {
-                        if c.is_control() {
-                            c.escape_default().collect::<Vec<_>>()
-                        } else {
-                            vec![c]
-                        }
-                    })
-                    .collect(),
-            ),
+            repr: Repr::Server(escaped),
         }
     }
 
-    fn type_error(what: String) -> Self {
-        Self::from((
-            ErrorKind::TypeError,
-            "Response was of incompatible type",
-            what,
-        ))
+    fn type_error(what: Detail) -> Self {
+        Self {
+            repr: Repr::General(
+                ErrorKind::TypeError,
+                "Response was of incompatible type",
+                Some(what),
+            ),
+        }
     }
 }
 
@@ -143,7 +227,7 @@ impl From<(ErrorKind, &'static str)> for RedisError {
 impl From<(ErrorKind, &'static str, String)> for RedisError {
     fn from((kind, desc, detail): (ErrorKind, &'static str, String)) -> Self {
         Self {
-            repr: Repr::General(kind, desc, Some(detail)),
+            repr: Repr::General(kind, desc, Some(Detail::Owned(detail))),
         }
     }
 }
@@ -218,8 +302,14 @@ fn line(buf: &[u8], from: usize) -> Option<(&[u8], usize)> {
     Some((&rest[..at], from + at + 2))
 }
 
-fn bad(what: &str) -> RedisError {
-    RedisError::from((ErrorKind::Parse, "invalid RESP reply", what.to_string()))
+fn bad(what: &'static str) -> RedisError {
+    RedisError {
+        repr: Repr::General(
+            ErrorKind::Parse,
+            "invalid RESP reply",
+            Some(Detail::Fixed(what)),
+        ),
+    }
 }
 
 fn int(t: &[u8]) -> RedisResult<i64> {
@@ -413,10 +503,23 @@ fn walk(buf: &[u8], at: usize, depth: usize) -> RedisResult<Option<(Value, usize
     let Some((text, next)) = line(buf, at + 1) else {
         return Ok(None);
     };
-    let text_of = |text: &[u8]| String::from_utf8_lossy(text).into_owned();
     match tag {
-        b'+' => Ok(Some((Value::Status(text_of(text)), next))),
-        b'-' => Ok(Some((Value::Error(text_of(text)), next))),
+        b'+' => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "config: status lines answer the connect-time commands; a per-op script answers bulk strings"
+            )]
+            let status = String::from_utf8_lossy(text).into_owned();
+            Ok(Some((Value::Status(status), next)))
+        }
+        b'-' => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: an error line is the failure the caller reads, owned once"
+            )]
+            let error = String::from_utf8_lossy(text).into_owned();
+            Ok(Some((Value::Error(error), next)))
+        }
         b':' => Ok(Some((Value::Int(int(text)?), next))),
         b'$' => {
             let Some(n) = length(text)? else {
@@ -435,7 +538,12 @@ fn walk(buf: &[u8], at: usize, depth: usize) -> RedisResult<Option<(Value, usize
             if &buf[end..after] != b"\r\n" {
                 return Err(bad("a bulk string is not terminated"));
             }
-            Ok(Some((Value::Data(buf[next..end].to_vec()), after)))
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: replies are built only for connect-time, lifecycle and migration queries; a per-op script reply is read in place (Conn::query_in_place)"
+            )]
+            let data = buf[next..end].to_vec();
+            Ok(Some((Value::Data(data), after)))
         }
         b'*' => {
             let Some(n) = length(text)? else {
@@ -463,57 +571,158 @@ fn walk(buf: &[u8], at: usize, depth: usize) -> RedisResult<Option<(Value, usize
     }
 }
 
-/// The number of decimal digits in `n`.
-fn decimal_len(mut n: u64) -> usize {
-    let mut len = 1;
-    while n >= 10 {
-        n /= 10;
-        len += 1;
-    }
-    len
+/// Room ahead of a command's arguments for its array header: `*`, any `usize` and CRLF.
+const HEADER: usize = 1 + 20 + 2;
+
+/// A command's arguments, encoded as RESP2 bulk strings as they are written, behind room for the
+/// array header: from its first argument to the wire, a command is this one buffer. It wipes its
+/// bytes when dropped and whenever it outgrows an allocation, as arguments may carry secrets.
+pub struct Args {
+    /// `HEADER` bytes of room (the header right-aligned in it), then the encoded arguments.
+    buf: Vec<u8>,
+    /// Where the array header starts.
+    start: usize,
+    /// Bulk strings written.
+    count: usize,
 }
 
-/// Append `n` in decimal, as `n.to_string()` spells it, without a heap string.
-fn push_decimal(out: &mut Vec<u8>, mut n: u64) {
-    let mut digits = [0_u8; 20];
-    let mut at = digits.len();
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
+impl Args {
+    pub(crate) fn new() -> Self {
+        let mut args = Self {
+            buf: Vec::new(),
+            start: HEADER,
+            count: 0,
+        };
+        args.reserve(HEADER + 64);
+        args.buf.resize(HEADER, 0);
+        args.seal();
+        args
+    }
+
+    /// Room for `more` bytes, moving to a larger allocation (and wiping the old one) when needed.
+    fn reserve(&mut self, more: usize) {
+        if self.buf.capacity() - self.buf.len() >= more {
+            return;
         }
+        let want = self
+            .buf
+            .len()
+            .saturating_add(more)
+            .max(self.buf.capacity().saturating_mul(2));
+        // Growing in place would retire the old allocation without wiping the arguments in it.
+        let mut old = std::mem::replace(&mut self.buf, Vec::with_capacity(want));
+        self.buf.extend_from_slice(&old);
+        zeroize::Zeroize::zeroize(&mut old);
     }
-    out.extend_from_slice(&digits[at..]);
+
+    /// Write the array header for the arguments so far, right-aligned in the room.
+    fn seal(&mut self) {
+        let count = Decimal::new(self.count);
+        let digits = count.as_bytes();
+        self.start = HEADER - (1 + digits.len() + 2);
+        self.buf[self.start] = b'*';
+        self.buf[self.start + 1..HEADER - 2].copy_from_slice(digits);
+        self.buf[HEADER - 2..HEADER].copy_from_slice(b"\r\n");
+    }
+
+    /// One bulk string: `bytes`.
+    pub fn bulk(&mut self, bytes: &[u8]) {
+        let len = Decimal::new(bytes.len());
+        self.reserve(1 + len.as_bytes().len() + 2 + bytes.len() + 2);
+        self.buf.push(b'$');
+        self.buf.extend_from_slice(len.as_bytes());
+        self.buf.extend_from_slice(b"\r\n");
+        self.buf.extend_from_slice(bytes);
+        self.buf.extend_from_slice(b"\r\n");
+        self.count += 1;
+        self.seal();
+    }
+
+    /// One bulk string: `text` as it displays, written in place (measured first, so the length
+    /// prefix is exact and nothing is formatted into a String).
+    pub fn bulk_fmt(&mut self, text: fmt::Arguments<'_>) {
+        struct Measure(usize);
+        impl fmt::Write for Measure {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                self.0 += s.len();
+                Ok(())
+            }
+        }
+        struct Append<'a>(&'a mut Vec<u8>);
+        impl fmt::Write for Append<'_> {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                self.0.extend_from_slice(s.as_bytes());
+                Ok(())
+            }
+        }
+        let mut measure = Measure(0);
+        // Neither writer fails; a Display impl that errs leaves its bulk short and the server refuses it.
+        let _ = fmt::write(&mut measure, text);
+        let len = Decimal::new(measure.0);
+        self.reserve(1 + len.as_bytes().len() + 2 + measure.0 + 2);
+        self.buf.push(b'$');
+        self.buf.extend_from_slice(len.as_bytes());
+        self.buf.extend_from_slice(b"\r\n");
+        let _ = fmt::write(&mut Append(&mut self.buf), text);
+        self.buf.extend_from_slice(b"\r\n");
+        self.count += 1;
+        self.seal();
+    }
+
+    /// One bulk string: `parts`, one after another.
+    pub fn bulk_parts(&mut self, parts: &[&[u8]]) {
+        let total = parts.iter().map(|part| part.len()).sum::<usize>();
+        let len = Decimal::new(total);
+        self.reserve(1 + len.as_bytes().len() + 2 + total + 2);
+        self.buf.push(b'$');
+        self.buf.extend_from_slice(len.as_bytes());
+        self.buf.extend_from_slice(b"\r\n");
+        for part in parts {
+            self.buf.extend_from_slice(part);
+        }
+        self.buf.extend_from_slice(b"\r\n");
+        self.count += 1;
+        self.seal();
+    }
+
+    /// Append an argument.
+    pub fn arg<T: ToArgs>(&mut self, a: T) -> &mut Self {
+        a.write_args(self);
+        self
+    }
+
+    /// The bulk strings written, each as its own bytes: for tests that drive a script directly.
+    #[cfg(test)]
+    pub(crate) fn bulks(&self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut at = HEADER;
+        while at < self.buf.len() {
+            let (len, next) = line(&self.buf, at + 1).expect("an encoded bulk header");
+            let len: usize = std::str::from_utf8(len).unwrap().parse().unwrap();
+            out.push(self.buf[next..next + len].to_vec());
+            at = next + len + 2;
+        }
+        out
+    }
+
+    /// Append arguments already encoded in `other`, as they are.
+    fn append(&mut self, other: &Args) {
+        let body = &other.buf[HEADER..];
+        self.reserve(body.len());
+        self.buf.extend_from_slice(body);
+        self.count += other.count;
+        self.seal();
+    }
+
+    /// The whole command: its array header, then its bulk strings.
+    fn encoded(&self) -> &[u8] {
+        &self.buf[self.start..]
+    }
 }
 
-/// The encoded size of one bulk string of `len` payload bytes: `$L\r\n{data}\r\n`.
-fn bulk_len(len: usize) -> usize {
-    1 + decimal_len(len as u64) + 2 + len + 2
-}
-
-/// The encoded size of an array header of `count` items: `*N\r\n`.
-fn header_len(count: usize) -> usize {
-    1 + decimal_len(count as u64) + 2
-}
-
-/// The exact encoded size of one RESP2 command, for pre-allocation.
-fn encode_len(args: &[Vec<u8>]) -> usize {
-    header_len(args.len()) + args.iter().map(|a| bulk_len(a.len())).sum::<usize>()
-}
-
-/// Encode one command (an array of bulk strings) onto `out`.
-pub fn encode(args: &[Vec<u8>], out: &mut Vec<u8>) {
-    out.push(b'*');
-    push_decimal(out, args.len() as u64);
-    out.extend_from_slice(b"\r\n");
-    for a in args {
-        out.push(b'$');
-        push_decimal(out, a.len() as u64);
-        out.extend_from_slice(b"\r\n");
-        out.extend_from_slice(a);
-        out.extend_from_slice(b"\r\n");
+impl Drop for Args {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.buf);
     }
 }
 
@@ -657,44 +866,50 @@ fn flat_bulks(reply: &[u8]) -> Option<([&[u8]; FLAT_MAX], usize)> {
 /// What a command argument writes: one or more bulk strings.
 pub trait ToArgs {
     /// Append this argument's bulk strings.
-    fn write_args(&self, out: &mut Vec<Vec<u8>>);
+    fn write_args(&self, out: &mut Args);
 }
 
 impl<T: ToArgs + ?Sized> ToArgs for &T {
-    fn write_args(&self, out: &mut Vec<Vec<u8>>) {
+    fn write_args(&self, out: &mut Args) {
         (**self).write_args(out);
     }
 }
 
 impl ToArgs for str {
-    fn write_args(&self, out: &mut Vec<Vec<u8>>) {
-        out.push(self.as_bytes().to_vec());
+    fn write_args(&self, out: &mut Args) {
+        out.bulk(self.as_bytes());
     }
 }
 
 impl ToArgs for String {
-    fn write_args(&self, out: &mut Vec<Vec<u8>>) {
-        out.push(self.as_bytes().to_vec());
+    fn write_args(&self, out: &mut Args) {
+        out.bulk(self.as_bytes());
     }
 }
 
 impl ToArgs for [u8] {
-    fn write_args(&self, out: &mut Vec<Vec<u8>>) {
-        out.push(self.to_vec());
+    fn write_args(&self, out: &mut Args) {
+        out.bulk(self);
     }
 }
 
 impl ToArgs for Vec<u8> {
-    fn write_args(&self, out: &mut Vec<Vec<u8>>) {
-        out.push(self.clone());
+    fn write_args(&self, out: &mut Args) {
+        out.bulk(self);
+    }
+}
+
+impl ToArgs for Args {
+    fn write_args(&self, out: &mut Args) {
+        out.append(self);
     }
 }
 
 macro_rules! numeric_args {
     ($($t:ty),*) => {$(
         impl ToArgs for $t {
-            fn write_args(&self, out: &mut Vec<Vec<u8>>) {
-                out.push(self.to_string().into_bytes());
+            fn write_args(&self, out: &mut Args) {
+                out.bulk(Decimal::new(self).as_bytes());
             }
         }
     )*};
@@ -702,7 +917,7 @@ macro_rules! numeric_args {
 numeric_args!(i128, i64, u64, i32, u32, usize, isize);
 
 impl<T: ToArgs> ToArgs for [T] {
-    fn write_args(&self, out: &mut Vec<Vec<u8>>) {
+    fn write_args(&self, out: &mut Args) {
         for t in self {
             t.write_args(out);
         }
@@ -710,19 +925,19 @@ impl<T: ToArgs> ToArgs for [T] {
 }
 
 impl<T: ToArgs> ToArgs for Vec<T> {
-    fn write_args(&self, out: &mut Vec<Vec<u8>>) {
+    fn write_args(&self, out: &mut Args) {
         self.as_slice().write_args(out);
     }
 }
 
 impl<T: ToArgs, const N: usize> ToArgs for [T; N] {
-    fn write_args(&self, out: &mut Vec<Vec<u8>>) {
+    fn write_args(&self, out: &mut Args) {
         self.as_slice().write_args(out);
     }
 }
 
 impl<A: ToArgs, B: ToArgs> ToArgs for (A, B) {
-    fn write_args(&self, out: &mut Vec<Vec<u8>>) {
+    fn write_args(&self, out: &mut Args) {
         self.0.write_args(out);
         self.1.write_args(out);
     }
@@ -741,7 +956,12 @@ pub trait FromValue: Sized {
     /// # Errors
     /// An item of another shape.
     fn from_values(items: Vec<Value>) -> RedisResult<Vec<Self>> {
-        items.into_iter().map(Self::from_value).collect()
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "config: arrays convert only for the connect-time and lifecycle queries; a per-op script reply is read in place (Conn::query_in_place)"
+        )]
+        let converted: RedisResult<Vec<Self>> = items.into_iter().map(Self::from_value).collect();
+        converted
     }
 
     /// A bulk string as a `Vec<Self>`: `u8` takes it whole (a `Vec<u8>` is bytes); every other
@@ -770,12 +990,19 @@ impl FromValue for String {
     fn from_value(v: Value) -> RedisResult<Self> {
         match v {
             Value::Data(b) => String::from_utf8(b)
-                .map_err(|_| RedisError::type_error("a bulk string is not UTF-8".into())),
+                .map_err(|_| RedisError::type_error(Detail::Fixed("a bulk string is not UTF-8"))),
             Value::Status(s) => Ok(s),
-            Value::Int(i) => Ok(i.to_string()),
-            other => Err(RedisError::type_error(format!(
-                "expected a string, got {}",
-                other.shape()
+            Value::Int(i) => {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "config: an integer read as text answers a connect-time INFO or CONFIG query"
+                )]
+                let text = i.to_string();
+                Ok(text)
+            }
+            other => Err(RedisError::type_error(Detail::Shape(
+                "expected a string, got ",
+                other.shape(),
             ))),
         }
     }
@@ -792,9 +1019,9 @@ macro_rules! numeric_from {
                     _ => None,
                 };
                 parsed.ok_or_else(|| {
-                    RedisError::type_error(format!(
-                        "expected an integer representable as {}, got {}",
-                        stringify!($t), v.shape()
+                    RedisError::type_error(Detail::Shape(
+                        concat!("expected an integer representable as ", stringify!($t), ", got "),
+                        v.shape(),
                     ))
                 })
             }
@@ -810,7 +1037,7 @@ impl FromValue for u8 {
             _ => None,
         }
         .ok_or_else(|| {
-            RedisError::type_error(format!("expected a byte, got a non-byte {}", v.shape()))
+            RedisError::type_error(Detail::Shape("expected a byte, got a non-byte ", v.shape()))
         })
     }
 
@@ -842,6 +1069,121 @@ impl<T: FromValue> FromValue for Vec<T> {
     }
 }
 
+/// The most bulk strings a script answers (a scan page has five).
+const MAX_ANSWER: usize = 5;
+
+/// A script's reply read in place: its bulk strings, borrowed.
+pub(crate) struct Answer<'a> {
+    items: [&'a [u8]; MAX_ANSWER],
+    len: usize,
+}
+
+impl<'a> Answer<'a> {
+    /// The bulk strings, in order. A reply longer than any script answers reads as empty, which
+    /// matches no answer.
+    pub(crate) fn as_slice(&self) -> &[&'a [u8]] {
+        &self.items[..self.len]
+    }
+}
+
+/// A reply element's kind by its type byte, for error text (as [`Value::shape`] names it).
+fn tag_shape(tag: Option<&u8>) -> &'static str {
+    match tag {
+        Some(b'$') => "bulk string",
+        Some(b'+') => "status",
+        Some(b':') => "integer",
+        Some(b'*') => "array",
+        Some(b'-') => "error",
+        _ => "nil",
+    }
+}
+
+/// One bulk string element of a measured reply: its bytes (`None` for nil) and the offset after it.
+struct Bulk<'a> {
+    bytes: Option<&'a [u8]>,
+    next: usize,
+}
+
+/// The bulk string at `at` in a measured reply; `None` for any other element.
+fn bulk_at(buf: &[u8], at: usize) -> RedisResult<Option<Bulk<'_>>> {
+    if buf.get(at) != Some(&b'$') {
+        return Ok(None);
+    }
+    let (text, next) = line(buf, at + 1).ok_or_else(|| bad("a reply ended early"))?;
+    let Some(n) = length(text)? else {
+        return Ok(Some(Bulk { bytes: None, next }));
+    };
+    let n = usize::try_from(n).map_err(|_| bad("a bulk length overflows"))?;
+    let end = next
+        .checked_add(n)
+        .ok_or_else(|| bad("a bulk length overflows"))?;
+    let bytes = buf
+        .get(next..end)
+        .ok_or_else(|| bad("a reply ended early"))?;
+    Ok(Some(Bulk {
+        bytes: Some(bytes),
+        next: end + 2,
+    }))
+}
+
+/// A measured reply's bulk strings, borrowed where they arrived, read as a `Vec<Vec<u8>>` conversion read
+/// them: a nil element is empty, any other non-bulk element does not convert, and an
+/// error reply is the server's refusal.
+fn answer_in_place(buf: &[u8]) -> RedisResult<Answer<'_>> {
+    let mut answer = Answer {
+        items: [&[][..]; MAX_ANSWER],
+        len: 0,
+    };
+    let not_bulk = |tag: Option<&u8>| {
+        RedisError::type_error(Detail::Shape(
+            "expected a bulk string, got ",
+            tag_shape(tag),
+        ))
+    };
+    match buf.first() {
+        Some(b'-') => {
+            let (text, _) = line(buf, 1).ok_or_else(|| bad("a reply ended early"))?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "error: an error line is the failure the caller reads, owned once"
+            )]
+            let error = String::from_utf8_lossy(text).into_owned();
+            Err(RedisError::server(error))
+        }
+        Some(b'*') => {
+            let (text, mut at) = line(buf, 1).ok_or_else(|| bad("a reply ended early"))?;
+            let Some(n) = length(text)? else {
+                return Ok(answer);
+            };
+            for _ in 0..n {
+                let Some(Bulk { bytes, next }) = bulk_at(buf, at)? else {
+                    return Err(not_bulk(buf.get(at)));
+                };
+                if let Some(slot) = answer.items.get_mut(answer.len) {
+                    *slot = bytes.unwrap_or(&[]);
+                }
+                answer.len += 1;
+                at = next;
+            }
+            if answer.len > MAX_ANSWER {
+                answer.len = 0;
+            }
+            Ok(answer)
+        }
+        Some(b'$') => {
+            if let Some(Bulk {
+                bytes: Some(bytes), ..
+            }) = bulk_at(buf, 0)?
+            {
+                answer.items[0] = bytes;
+                answer.len = 1;
+            }
+            Ok(answer)
+        }
+        tag => Err(not_bulk(tag)),
+    }
+}
+
 fn is_array(v: &Value) -> bool {
     matches!(v, Value::Array(_))
 }
@@ -857,22 +1199,28 @@ impl<A: FromValue, B: FromValue> FromValue for (A, B) {
                     B::from_value(b.unwrap_or(Value::Nil))?,
                 ))
             }
-            other => Err(RedisError::type_error(format!(
-                "expected a pair, got {}",
-                other.shape()
+            other => Err(RedisError::type_error(Detail::Shape(
+                "expected a pair, got ",
+                other.shape(),
             ))),
         }
     }
 
     fn from_values(items: Vec<Value>) -> RedisResult<Vec<Self>> {
         if items.iter().all(is_array) {
-            return items.into_iter().map(Self::from_value).collect();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "config: pairs are read only from connect-time and lifecycle replies (CONFIG GET, ACL)"
+            )]
+            let pairs = items.into_iter().map(Self::from_value).collect();
+            return pairs;
         }
         if !items.len().is_multiple_of(2) {
-            return Err(RedisError::type_error(
-                "pairs from an odd-length array".into(),
-            ));
+            return Err(RedisError::type_error(Detail::Fixed(
+                "pairs from an odd-length array",
+            )));
         }
+        // busbar:expect(bp::fresh_buffer, reason = "config: pairs are read only from connect-time and lifecycle replies (CONFIG GET, ACL)")
         let mut out = Vec::with_capacity(items.len() / 2);
         let mut it = items.into_iter();
         while let (Some(a), Some(b)) = (it.next(), it.next()) {
@@ -916,18 +1264,8 @@ impl Conn {
         }
     }
 
-    async fn send<C: AsRef<[Vec<u8>]>>(&mut self, cmds: &[C]) -> RedisResult<()> {
-        let mut out = zeroize::Zeroizing::new(Vec::new());
-        let needed: usize = cmds.iter().map(|c| encode_len(c.as_ref())).sum();
-        out.reserve(needed);
-        for c in cmds {
-            encode(c.as_ref(), &mut out);
-        }
-        self.send_encoded(&out).await
-    }
-
-    async fn send_encoded(&mut self, bytes: &[u8]) -> RedisResult<()> {
-        self.wire.write_all(bytes).await.map_err(|e| {
+    async fn send(&mut self, command: &[u8]) -> RedisResult<()> {
+        self.wire.write_all(command).await.map_err(|e| {
             self.wire.discard();
             RedisError::io(&e)
         })
@@ -1060,6 +1398,63 @@ impl Conn {
         }
     }
 
+    /// Run `command` and read its reply in place: `read` sees the reply's bulk strings while they
+    /// are still in the connection's buffer, so a script's answer is never copied out whole.
+    pub(crate) async fn query_in_place<R>(
+        &mut self,
+        command: &Cmd,
+        read: impl FnOnce(&[&[u8]]) -> R,
+    ) -> RedisResult<R> {
+        self.send(command.args.encoded()).await?;
+        self.frame = Frame {
+            max_bytes: self.reply_budget,
+            ..Frame::default()
+        };
+        let mut read = Some(read);
+        loop {
+            let frame = &mut self.frame;
+            let got = self.wire.input(|i| -> RedisResult<Option<RedisResult<R>>> {
+                let Some(n) = frame.measure(i)? else {
+                    return Ok(None);
+                };
+                let answered = match answer_in_place(&i[..n]) {
+                    Ok(answer) => read
+                        .take()
+                        .map(|read| read(answer.as_slice()))
+                        .ok_or_else(|| bad("a reply was read twice")),
+                    Err(e) => Err(e),
+                };
+                i.drain(..n);
+                Ok(Some(answered))
+            });
+            let got = match got {
+                Ok(got) => got,
+                Err(e) => {
+                    self.wire.discard();
+                    return Err(e);
+                }
+            };
+            if let Some(answered) = got {
+                match command.watch {
+                    Watch::Set => self.watching = true,
+                    Watch::Clear => self.watching = false,
+                    Watch::Keep => {}
+                }
+                return answered;
+            }
+            let n = self.wire.fill().await.map_err(|e| {
+                self.wire.discard();
+                RedisError::io(&e)
+            })?;
+            if n == 0 {
+                self.wire.discard();
+                return Err(RedisError {
+                    repr: Repr::Io("the server closed the connection".into()),
+                });
+            }
+        }
+    }
+
     /// Length-prefixed native replication RDB transfer. Valkey does not append
     /// RESP's bulk CRLF to this payload. EOF-marker mode is never negotiated.
     pub(crate) async fn native_rdb_length(&mut self) -> RedisResult<u64> {
@@ -1127,31 +1522,13 @@ impl Conn {
     }
 
     /// One command's reply; an error reply is `Err`.
-    async fn round_trip<C: AsRef<[Vec<u8>]>>(&mut self, cmds: &[C]) -> RedisResult<Vec<Value>> {
-        self.send(cmds).await?;
-        let mut out = Vec::with_capacity(cmds.len());
-        for _ in cmds {
-            out.push(self.read().await?);
-        }
-        Ok(out)
-    }
-
-    async fn request(&mut self, args: &[Vec<u8>]) -> RedisResult<Value> {
-        let name = args.first().map(Vec::as_slice);
-        let v = self
-            .round_trip(std::slice::from_ref(&args))
-            .await?
-            .pop()
-            .unwrap_or(Value::Nil);
-        if let Some(name) = name {
-            if name.eq_ignore_ascii_case(b"WATCH") {
-                self.watching = true;
-            } else if [b"UNWATCH".as_slice(), b"EXEC", b"DISCARD"]
-                .iter()
-                .any(|verb| name.eq_ignore_ascii_case(verb))
-            {
-                self.watching = false;
-            }
+    async fn request(&mut self, command: &Cmd) -> RedisResult<Value> {
+        self.send(command.args.encoded()).await?;
+        let v = self.read().await?;
+        match command.watch {
+            Watch::Set => self.watching = true,
+            Watch::Clear => self.watching = false,
+            Watch::Keep => {}
         }
         match v {
             Value::Error(e) => Err(RedisError::server(e)),
@@ -1174,10 +1551,18 @@ impl Conn {
     }
 }
 
+/// What a command does to the connection's `WATCH`, read from its name once.
+#[derive(Clone, Copy)]
+enum Watch {
+    Keep,
+    Set,
+    Clear,
+}
+
 /// One command.
-#[derive(Clone, Default)]
 pub struct Cmd {
-    args: Vec<Vec<u8>>,
+    args: Args,
+    watch: Watch,
 }
 
 impl fmt::Debug for Cmd {
@@ -1188,9 +1573,19 @@ impl fmt::Debug for Cmd {
 /// The command `name`.
 #[must_use]
 pub fn cmd(name: &str) -> Cmd {
-    Cmd {
-        args: vec![name.as_bytes().to_vec()],
-    }
+    let watch = if name.eq_ignore_ascii_case("WATCH") {
+        Watch::Set
+    } else if ["UNWATCH", "EXEC", "DISCARD"]
+        .iter()
+        .any(|verb| name.eq_ignore_ascii_case(verb))
+    {
+        Watch::Clear
+    } else {
+        Watch::Keep
+    };
+    let mut args = Args::new();
+    args.bulk(name.as_bytes());
+    Cmd { args, watch }
 }
 
 impl Cmd {
@@ -1200,12 +1595,18 @@ impl Cmd {
         self
     }
 
+    /// Append one argument: `text` as it displays, written straight into the command.
+    pub fn arg_fmt(&mut self, text: fmt::Arguments<'_>) -> &mut Self {
+        self.args.bulk_fmt(text);
+        self
+    }
+
     /// Run it and convert its reply.
     ///
     /// # Errors
     /// The connection failed, the server answered an error, or the reply does not convert.
     pub async fn query<T: FromValue>(&self, c: &mut Conn) -> RedisResult<T> {
-        T::from_value(c.request(&self.args).await?)
+        T::from_value(c.request(self).await?)
     }
 
     /// Run it for its effect.
@@ -1213,7 +1614,7 @@ impl Cmd {
     /// # Errors
     /// As [`Cmd::query`].
     pub async fn exec(&self, c: &mut Conn) -> RedisResult<()> {
-        c.request(&self.args).await.map(drop)
+        c.request(self).await.map(drop)
     }
 }
 
@@ -1221,11 +1622,6 @@ impl Cmd {
 #[path = "tests/resp_tests.rs"]
 pub(crate) mod tests;
 
-impl Drop for Cmd {
-    fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.args);
-    }
-}
 #[cfg(test)]
 mod v4_budget_tests {
     use super::*;

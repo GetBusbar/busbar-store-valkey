@@ -63,6 +63,10 @@ pub fn usage(profile: Profile, fields: &[(&[u8], &[u8])]) -> Result<UsageLedger,
             }
             _ => {}
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a migrated usage ledger owns its model and unit names"
+        )]
         let (model, unit) = if let Some(rest) = name.strip_prefix("m:") {
             let (model, unit) = rest.rsplit_once(':').ok_or(Error::Columns)?;
             if !RESERVED_UNITS.contains(&unit) {
@@ -95,7 +99,11 @@ pub fn usage(profile: Profile, fields: &[(&[u8], &[u8])]) -> Result<UsageLedger,
     if !fields.is_empty() && (requests.is_none() || billable.is_none()) {
         return Err(Error::Columns);
     }
-    Ok(UsageLedger {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: a migrated usage ledger owns its models"
+    )]
+    let ledger = UsageLedger {
         requests: requests.unwrap_or(0),
         billable_requests: billable.unwrap_or(0),
         models: models
@@ -106,7 +114,8 @@ pub fn usage(profile: Profile, fields: &[(&[u8], &[u8])]) -> Result<UsageLedger,
                 usage_units,
             })
             .collect(),
-    })
+    };
+    Ok(ledger)
 }
 
 pub fn metering(profile: Profile, fields: &[(&[u8], &[u8])]) -> Result<MeteringRow, Error> {
@@ -115,12 +124,15 @@ pub fn metering(profile: Profile, fields: &[(&[u8], &[u8])]) -> Result<MeteringR
     for (name, value) in fields {
         let name = text(name)?;
         if let Some(unit) = name.strip_prefix("u:") {
-            if profile == Profile::Released6
-                || RESERVED_UNITS.contains(&unit)
-                || units
-                    .insert(unit.to_owned(), quantity(value, profile)?)
-                    .is_some()
-            {
+            if profile == Profile::Released6 || RESERVED_UNITS.contains(&unit) {
+                return Err(Error::Columns);
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: a migrated metering row owns its unit names"
+            )]
+            let unit = unit.to_owned();
+            if units.insert(unit, quantity(value, profile)?).is_some() {
                 return Err(Error::Columns);
             }
         } else if columns.insert(name, *value).is_some() {
@@ -147,7 +159,11 @@ pub fn metering(profile: Profile, fields: &[(&[u8], &[u8])]) -> Result<MeteringR
         return Err(Error::Columns);
     }
     let get = |name: &str| columns.get(name).copied().ok_or(Error::Columns);
-    Ok(MeteringRow {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: a migrated metering row owns its text columns"
+    )]
+    let row = MeteringRow {
         scale: 6,
         key_id: text(get("key_id")?)?.to_owned(),
         model: text(get("model")?)?.to_owned(),
@@ -166,7 +182,8 @@ pub fn metering(profile: Profile, fields: &[(&[u8], &[u8])]) -> Result<MeteringR
             .transpose()?
             .unwrap_or(0),
         usage_units: units,
-    })
+    };
+    Ok(row)
 }
 
 #[cfg(test)]
@@ -596,7 +613,7 @@ pub fn complete_group<'a>(
         let mut positions = BTreeSet::new();
         for position in values.keys() {
             let index = counter(position)?;
-            if index.to_string().as_bytes() != *position || !positions.insert(index) {
+            if super::Decimal::new(index).as_bytes() != *position || !positions.insert(index) {
                 return Err(Error::Invalid);
             }
         }
@@ -609,13 +626,18 @@ pub fn complete_group<'a>(
             return Err(Error::Invalid);
         }
     }
-    Ok(CompleteGroup {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: a migrated native group owns its values, gathered once"
+    )]
+    let group = CompleteGroup {
         header,
         values: values
             .into_iter()
             .map(|(position, (_, value))| (position, value))
             .collect(),
-    })
+    };
+    Ok(group)
 }
 
 pub const NATIVE_COLUMNS: &[&str] = &["db", "kind", "absolute_expiry", "key", "position", "value"];
@@ -692,6 +714,10 @@ impl NativeLayout {
         {
             return Err(Error::Invalid);
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a native layout keeps its per-database key counts, decoded once"
+        )]
         let database_key_counts = counts
             .as_chunks::<8>()
             .0
@@ -732,6 +758,10 @@ impl NativeLayout {
             Some(Cell::Integer(9)) => Profile::Dev9,
             _ => return Err(Error::Unsupported),
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a native layout keeps its engine version, decoded once"
+        )]
         let engine_version = match cells.next() {
             Some(Cell::Blob(v))
                 if !v.is_empty() && v.len() <= 128 && v.iter().all(u8::is_ascii_graphic) =>
@@ -760,6 +790,10 @@ impl NativeLayout {
             Some(Cell::Blob(v)) if v.len() == count * 8 && (source_db as usize) < count => v,
             _ => return Err(Error::Invalid),
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a native layout keeps its per-database key counts, decoded once"
+        )]
         let database_key_counts = counts
             .as_chunks::<8>()
             .0
@@ -992,11 +1026,11 @@ pub fn verify_inventory(
         }
         if cell.kind == PhysicalKind::List {
             let index = counter(cell.position).map_err(|_| MigrationError::Corrupt)?;
-            if index.to_string().as_bytes() != cell.position {
+            if super::Decimal::new(index).as_bytes() != cell.position {
                 return Err(MigrationError::Corrupt);
             }
             if index != 0 {
-                let previous = (index - 1).to_string();
+                let previous = super::Decimal::new(index - 1);
                 let key = identity_frame(
                     cell,
                     5,
@@ -1113,7 +1147,7 @@ pub(crate) fn plane_key(key: &[u8]) -> Result<(String, &str), Error> {
 pub(crate) fn plane_position(position: &[u8]) -> Result<(u64, &str), Error> {
     let (seq, identity) = text(position)?.split_once(':').ok_or(Error::Invalid)?;
     let parsed = seq.parse::<u64>().map_err(|_| Error::Invalid)?;
-    if parsed.to_string() != seq {
+    if super::Decimal::new(parsed).as_bytes() != seq.as_bytes() {
         return Err(Error::Invalid);
     }
     Ok((parsed, identity))
@@ -1178,8 +1212,9 @@ impl SecondaryCensus {
     }
     fn finish(mut self) -> Result<(), busbar_contract::persistence::lifecycle::Error> {
         let seal = Own::here();
+        // Rows of one key are counted, not ordered, so an unstable sort reads them the same.
         self.observations
-            .sort_by(|a, b| a.key.expose_own(&seal).cmp(b.key.expose_own(&seal)));
+            .sort_unstable_by(|a, b| a.key.expose_own(&seal).cmp(b.key.expose_own(&seal)));
         let mut key = None;
         let mut actual = 0u64;
         let mut declared = None;
@@ -1284,6 +1319,10 @@ fn secondary_inventory(
             .and_then(|n| n.checked_add(128))
             .ok_or(MigrationError::Bounds)?;
         census.scratch(scratch)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a migrated record names its sibling index once, to check it"
+        )]
         let other = match (suffix, cell.kind) {
             ("v", PhysicalKind::Hash) => {
                 if cell.value.len() > busbar_contract::bounded::MAX_RECORD_BYTES {
@@ -1322,6 +1361,10 @@ fn secondary_inventory(
     }
     let (kind, suffix) = plane_key(cell.key).map_err(|_| MigrationError::Corrupt)?;
     let kind_hex = hex::encode(kind.as_bytes());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: a migrated plane record names its key prefix once, to check it"
+    )]
     let prefix = format!("busbar:plane:{kind_hex}:");
     let scratch = cell
         .key
@@ -1353,7 +1396,15 @@ fn secondary_inventory(
     }
     let (sequence, identity) =
         plane_position(cell.position).map_err(|_| MigrationError::Corrupt)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: a migrated plane record names its sidecar once, to check it"
+    )]
     let rec_key = format!("{prefix}rec");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: a migrated plane record names its body once, to check it"
+    )]
     let body_key = format!("{prefix}body");
     let side_row = indexed_cell(source, cell, 2, rec_key.as_bytes(), cell.position, scratch)?;
     let side_cell = physical(
@@ -1371,13 +1422,25 @@ fn secondary_inventory(
             if cell.kind != PhysicalKind::Hash {
                 return Err(MigrationError::Corrupt);
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: a migrated plane record names its size index once, to check it"
+            )]
             let byts = format!("{prefix}byts");
             indexed_cell(source, cell, 4, byts.as_bytes(), cell.position, scratch)?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: a migrated plane record names its identity index once, to check it"
+            )]
             let index = format!("{prefix}idx:{}", hex::encode(identity.as_bytes()));
             indexed_cell(source, cell, 4, index.as_bytes(), cell.position, scratch)?;
             if let Some(parent) = side.parent.as_deref() {
                 census.parent(cell.database, &kind, parent, None)?;
                 if parent != identity {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "boot: a migrated plane record names its parent index once, to check it"
+                    )]
                     let index = format!("{prefix}idx:{}", hex::encode(parent.as_bytes()));
                     indexed_cell(source, cell, 4, index.as_bytes(), cell.position, scratch)?;
                 }

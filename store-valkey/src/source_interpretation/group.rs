@@ -17,28 +17,36 @@ pub(super) struct LogicalGroup {
     pub family: HistoricalFamily,
     pub key: Secret<Vec<u8>, Own>,
 }
+/// The most parts a group key frames (a tag and two components).
+const MAX_PARTS: usize = 3;
 fn framed(parts: &[&[u8]]) -> Result<Secret<Vec<u8>, Own>, Error> {
     let size = parts
         .iter()
         .try_fold(64usize, |n, p| n.checked_add(p.len() + 16))
         .ok_or(Error::Range)?;
-    let value = legacy_row::encode::<Own>(
-        &parts.iter().map(|p| Cell::Blob(p)).collect::<Vec<_>>(),
-        size,
-    )
-    .map_err(|_| Error::Range)?;
+    let mut cells = [Cell::Null; MAX_PARTS];
+    let cells = cells.get_mut(..parts.len()).ok_or(Error::Range)?;
+    for (cell, part) in cells.iter_mut().zip(parts) {
+        *cell = Cell::Blob(part);
+    }
+    let value = legacy_row::encode::<Own>(cells, size).map_err(|_| Error::Range)?;
     Ok(value)
 }
 pub(super) fn classify(
     profile: valkey::Profile,
     source_db: u32,
     table: &str,
-    columns: &[&str],
+    columns: &[String],
     native_key: &[u8],
     row: Row<'_>,
 ) -> Result<LogicalGroup, Error> {
     use valkey::PhysicalKind as Kind;
-    if table != "valkey" || columns != valkey::NATIVE_COLUMNS {
+    if table != "valkey"
+        || !columns
+            .iter()
+            .map(String::as_str)
+            .eq(valkey::NATIVE_COLUMNS.iter().copied())
+    {
         return Err(Error::Columns);
     }
     let cell = valkey::physical(row)?;

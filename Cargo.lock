@@ -418,6 +418,7 @@ dependencies = [
  "busbar-core-connector",
  "busbar-plugin-loader",
  "busbar-transport-tcp",
+ "foldhash",
  "getrandom 0.3.4",
  "rcgen",
  "rdb-parser",

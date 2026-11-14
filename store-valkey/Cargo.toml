@@ -19,6 +19,8 @@ crate-type = ["rlib"]
 
 [dependencies]
 getrandom = { workspace = true }
+# One shared fast hasher for in-memory maps (the fleet rule bans the SipHash std maps).
+foldhash = { workspace = true }
 # The ONE busbar crate a plugin names (#40: contract only; DECISIONS #84 merged the plugin SDK into it
 # as `busbar_contract::abi::sdk`). Pinned by git rev to the busbar commit in `.busbar-ref`; a busbar
 # build that links this crate `[patch]`es the busbar git source to its own tree, so ONE copy of the

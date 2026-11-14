@@ -114,6 +114,26 @@ fn archive_error(error: archive::Error) -> busbar_contract::persistence::lifecyc
         _ => Error::Corrupt,
     }
 }
+/// `n` in canonical decimal, on the stack: legacy positions and sequence numbers are compared in
+/// place, never formatted into a String.
+struct Decimal {
+    digits: [u8; 20],
+    len: usize,
+}
+impl Decimal {
+    fn new(n: u64) -> Self {
+        use std::io::Write as _;
+        let mut digits = [0; 20];
+        let mut rest: &mut [u8] = &mut digits;
+        // 20 digits hold any u64, so the write never runs short.
+        let _ = write!(rest, "{n}");
+        let len = 20 - rest.len();
+        Self { digits, len }
+    }
+    fn as_bytes(&self) -> &[u8] {
+        &self.digits[..self.len]
+    }
+}
 mod hex {
     pub(super) fn encode(bytes: impl AsRef<[u8]>) -> String {
         crate::hex(bytes.as_ref())
@@ -129,6 +149,7 @@ mod hex {
             b'A'..=b'F' => Ok(value - b'A' + 10),
             _ => Err(()),
         };
+        // busbar:expect(bp::fresh_buffer, reason = "boot: a legacy hex field decodes once, as the migration reads it")
         let mut out = Vec::new();
         out.try_reserve_exact(bytes.len() / 2).map_err(|_| ())?;
         for pair in bytes.as_chunks::<2>().0 {
