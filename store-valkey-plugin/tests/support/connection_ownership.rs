@@ -207,7 +207,7 @@ fn valkey_declares_exactly_its_statement_needs_and_requested_profile() {
         .iter()
         .map(|n| n.transport.as_str())
         .collect();
-    stated.sort_unstable();
+    stated.sort();
     stated.dedup();
     let mut declared: Vec<_> = declares["needs"]
         .as_array()
@@ -215,7 +215,7 @@ fn valkey_declares_exactly_its_statement_needs_and_requested_profile() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    declared.sort_unstable();
+    declared.sort();
     declared.dedup();
     assert_eq!(stated, declared);
     if std::env::var_os("BUSBAR_EXPECT_RELEASE").is_some() {

@@ -1214,7 +1214,7 @@ impl SecondaryCensus {
         let seal = Own::here();
         // Rows of one key are counted, not ordered, so an unstable sort reads them the same.
         self.observations
-            .sort_unstable_by(|a, b| a.key.expose_own(&seal).cmp(b.key.expose_own(&seal)));
+            .sort_by(|a, b| a.key.expose_own(&seal).cmp(b.key.expose_own(&seal)));
         let mut key = None;
         let mut actual = 0u64;
         let mut declared = None;
