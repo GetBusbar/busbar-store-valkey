@@ -934,15 +934,20 @@ fn tag_shape(tag: Option<&u8>) -> &'static str {
     }
 }
 
-/// The bulk string at `at` in a measured reply and the offset after it: `None` for any other
-/// element; `Some((None, _))` for nil.
-fn bulk_at(buf: &[u8], at: usize) -> RedisResult<Option<(Option<&[u8]>, usize)>> {
+/// One bulk string element of a measured reply: its bytes (`None` for nil) and the offset after it.
+struct Bulk<'a> {
+    bytes: Option<&'a [u8]>,
+    next: usize,
+}
+
+/// The bulk string at `at` in a measured reply; `None` for any other element.
+fn bulk_at(buf: &[u8], at: usize) -> RedisResult<Option<Bulk<'_>>> {
     if buf.get(at) != Some(&b'$') {
         return Ok(None);
     }
     let (text, next) = line(buf, at + 1).ok_or_else(|| bad("a reply ended early"))?;
     let Some(n) = length(text)? else {
-        return Ok(Some((None, next)));
+        return Ok(Some(Bulk { bytes: None, next }));
     };
     let n = usize::try_from(n).map_err(|_| bad("a bulk length overflows"))?;
     let end = next
@@ -951,7 +956,10 @@ fn bulk_at(buf: &[u8], at: usize) -> RedisResult<Option<(Option<&[u8]>, usize)>>
     let bytes = buf
         .get(next..end)
         .ok_or_else(|| bad("a reply ended early"))?;
-    Ok(Some((Some(bytes), end + 2)))
+    Ok(Some(Bulk {
+        bytes: Some(bytes),
+        next: end + 2,
+    }))
 }
 
 /// A measured reply's bulk strings, borrowed where they arrived, read as a `Vec<Vec<u8>>` conversion read
@@ -959,7 +967,7 @@ fn bulk_at(buf: &[u8], at: usize) -> RedisResult<Option<(Option<&[u8]>, usize)>>
 /// error reply is the server's refusal.
 fn answer_in_place(buf: &[u8]) -> RedisResult<Answer<'_>> {
     let mut answer = Answer {
-        items: [&[]; MAX_ANSWER],
+        items: [&[][..]; MAX_ANSWER],
         len: 0,
     };
     let not_bulk = |tag: Option<&u8>| {
@@ -984,7 +992,7 @@ fn answer_in_place(buf: &[u8]) -> RedisResult<Answer<'_>> {
                 return Ok(answer);
             };
             for _ in 0..n {
-                let Some((bytes, next)) = bulk_at(buf, at)? else {
+                let Some(Bulk { bytes, next }) = bulk_at(buf, at)? else {
                     return Err(not_bulk(buf.get(at)));
                 };
                 if let Some(slot) = answer.items.get_mut(answer.len) {
@@ -999,7 +1007,10 @@ fn answer_in_place(buf: &[u8]) -> RedisResult<Answer<'_>> {
             Ok(answer)
         }
         Some(b'$') => {
-            if let Some((Some(bytes), _)) = bulk_at(buf, 0)? {
+            if let Some(Bulk {
+                bytes: Some(bytes), ..
+            }) = bulk_at(buf, 0)?
+            {
                 answer.items[0] = bytes;
                 answer.len = 1;
             }
