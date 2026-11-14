@@ -175,6 +175,29 @@ pub fn prepared(
     })
     .unwrap()
 }
+/// The key core would send: self-fenced when the candidate proves it, otherwise the
+/// op's own queue slot at seq 1, so a resend of one op replays and another body at
+/// the same op is OPID_CONFLICT (STORE-TRANSACTIONS §2.2, §2.5).
+pub fn key(candidate: &p::PreparedCandidate) -> p::CommitKey {
+    match p::SelfFenced::check(candidate) {
+        Ok(proof) => p::CommitKey::self_fenced(&proof),
+        Err(_) => {
+            let op = candidate.candidate().id.operation;
+            busbar_contract::abi::sdk::store::v4::conformance::slot(
+                u32::from(u16::from_le_bytes([op[0], op[1]])),
+                1,
+            )
+        }
+    }
+}
+/// Commit under [`key`].
+pub async fn commit(
+    backend: &dyn p::PersistenceBackend,
+    candidate: p::PreparedCandidate,
+) -> Result<p::Decision, p::Failure> {
+    let key = key(&candidate);
+    backend.commit(candidate, key).await
+}
 pub async fn bootstrap(backend: &dyn p::PersistenceBackend) {
     let info = backend.info();
     let root = p::Address {
@@ -234,8 +257,7 @@ pub async fn bootstrap(backend: &dyn p::PersistenceBackend) {
         result: Secret::new(vec![]),
     };
     assert!(matches!(
-        backend
-            .commit(p::PreparedCandidate::new(candidate).unwrap())
+        commit(backend, p::PreparedCandidate::new(candidate).unwrap())
             .await
             .unwrap(),
         p::Decision::Applied(_)

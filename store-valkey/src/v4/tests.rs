@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 use super::*;
+use busbar_contract::abi::sdk::store::v4::backend::CommitSlot;
+use busbar_contract::abi::sdk::store::v4::conformance as cases;
+use busbar_contract::abi::sdk::store::v4::slot::{SlotRow, Verdict};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::time::Instant;
 
 struct Server {
     child: Child,
@@ -292,8 +296,46 @@ fn bootstrap(backend: &OwnBackend) -> PreparedCandidate<Own> {
     c.result = Secret::held(Vec::new());
     prepare(c)
 }
+/// The slot a test operation travels on, as core would send it: an initialization is
+/// self-fenced; every other op keys its own slot at seq 1, so a resend of the same op
+/// replays and another body at that op is OPID_CONFLICT.
+fn slot_for(backend: &OwnBackend, c: &PreparedCandidate<Own>) -> CommitSlot {
+    if control::initialization(c.candidate(), backend.info().dataset) {
+        CommitSlot::decode(p::SLOT_SELF_FENCED, 0)
+    } else {
+        let op = c.candidate().id.operation;
+        CommitSlot::decode(u32::from(u16::from_le_bytes([op[0], op[1]])), 1)
+    }
+    .unwrap()
+}
 fn apply(server: &mut Server, backend: &OwnBackend, c: &PreparedCandidate<Own>) -> Vec<Vec<u8>> {
-    server.eval(COMMIT, &backend.commit_args(c, backend.info()).unwrap())
+    apply_at(server, backend, c, slot_for(backend, c))
+}
+fn apply_at(
+    server: &mut Server,
+    backend: &OwnBackend,
+    c: &PreparedCandidate<Own>,
+    slot: CommitSlot,
+) -> Vec<Vec<u8>> {
+    server.eval(
+        COMMIT,
+        &backend.commit_args(c, backend.info(), slot).unwrap(),
+    )
+}
+/// The writer's slot-row hash (STORE-TRANSACTIONS §2.6 valkey).
+fn slot_hash(base: &str, writer: [u8; 16]) -> String {
+    format!("{base}s:{}", hex(&writer))
+}
+/// The key a host-side caller sends: self-fenced when the candidate proves it,
+/// otherwise the op's own slot at seq 1 (the same rule as [`slot_for`]).
+fn host_key(c: &p::PreparedCandidate) -> p::CommitKey {
+    match p::SelfFenced::check(c) {
+        Ok(proof) => p::CommitKey::self_fenced(&proof),
+        Err(_) => {
+            let op = c.candidate().id.operation;
+            cases::slot(u32::from(u16::from_le_bytes([op[0], op[1]])), 1)
+        }
+    }
 }
 fn at(key: &[u8]) -> Address {
     Address {
@@ -341,7 +383,7 @@ fn v4_physical_addresses_are_binary_injective_and_same_slot() {
 
 #[test]
 #[ignore = "launches an isolated real Valkey; set BUSBAR_V4_TEST_TMP and BUSBAR_VALKEY_SERVER"]
-fn v4_real_server_atomic_receipts_fences_ranges_scans_and_bootstrap() {
+fn v4_real_server_atomic_slot_rows_fences_ranges_scans_and_bootstrap() {
     let mut s = Server::start();
     let b = backend();
     let info = b.info();
@@ -387,10 +429,60 @@ fn v4_real_server_atomic_receipts_fences_ranges_scans_and_bootstrap() {
         s.get(&nsgen),
         Some([vec![1], 1_u64.to_le_bytes().to_vec()].concat())
     );
+    // The slot row is 'BVS1' || seq LE8 || fp32 || verdict u8 || observed LE8, in the
+    // writer's hash under the dataset tag; no per-request key and no result echo.
+    assert_eq!(answer.len(), 2);
+    let row = |s: &mut Server, op: u8| -> Option<Vec<u8>> {
+        redis::cmd("HGET")
+            .arg(slot_hash(&base, [2; 16]))
+            .arg(u16::from_le_bytes([op, op]).to_string())
+            .query(&mut s.conn)
+            .unwrap()
+    };
+    assert_eq!(
+        row(&mut s, 3),
+        Some(
+            [
+                &b"BVS1"[..],
+                &1_u64.to_le_bytes()[..],
+                &c.fingerprint()[..],
+                &[1_u8][..],
+                &answer[1][..],
+            ]
+            .concat()
+        )
+    );
+    // The Lua-built bytes are exactly the SDK's packed slot row.
+    let packed = row(&mut s, 3).unwrap();
+    let decoded = SlotRow::decode_packed(&packed).unwrap();
+    assert_eq!(
+        decoded,
+        SlotRow {
+            seq: 1,
+            fp: c.fingerprint(),
+            verdict: Verdict::Applied,
+            observed: u64bytes(&answer[1]).unwrap(),
+        }
+    );
+    assert_eq!(packed, decoded.encode_packed());
+    assert_eq!(
+        s.get(&format!("{base}o:{}:{}", hex(&[2; 16]), hex(&[3; 16]))),
+        None
+    );
     // Exact replay returns the original observation and never advances generation.
     assert_eq!(apply(&mut s, &b, &c), answer);
     let conflicting = prepare(candidate(&b, 3, vec![put(b"x", b"different")]));
     assert_eq!(apply(&mut s, &b, &conflicting)[0], b"opconflict");
+    assert_eq!(s.get(&record(&base, [7; 16], b"x")), None);
+    // A lower sequence on the same slot is STALE and writes nothing.
+    assert_eq!(
+        apply_at(&mut s, &b, &c, CommitSlot::decode(771, 2).unwrap())[0],
+        b"applied"
+    );
+    assert_eq!(
+        apply_at(&mut s, &b, &c, CommitSlot::decode(771, 1).unwrap())[0],
+        b"stale"
+    );
     let scanargs = vec![
         persistent(info),
         base.as_bytes().to_vec(),
@@ -419,14 +511,27 @@ fn v4_real_server_atomic_receipts_fences_ranges_scans_and_bootstrap() {
         address: at(b"a\0"),
         expected: ExpectedValue::Exact(Secret::held(b"wrong".to_vec())),
     });
-    assert_eq!(apply(&mut s, &b, &prepare(fail))[0], b"condition");
+    let fail = prepare(fail);
+    let conflict = apply(&mut s, &b, &fail);
+    assert_eq!(conflict[0], b"condition");
     assert_eq!(s.get(&record(&base, [7; 16], b"z")), None);
+    // Conflicts are recorded and replay their original observation.
+    let recorded = SlotRow::decode_packed(&row(&mut s, 4).unwrap()).unwrap();
+    assert_eq!(recorded.verdict, Verdict::Conflict);
+    assert_eq!(row(&mut s, 4).unwrap(), recorded.encode_packed());
+    assert_eq!(apply(&mut s, &b, &fail), conflict);
     let mut timed = candidate(&b, 5, vec![put(b"time", b"no")]);
     timed.time = Some(TimeGuard {
         not_before: None,
         before: Some(1),
     });
-    assert_eq!(apply(&mut s, &b, &prepare(timed))[0], b"time");
+    let timed = prepare(timed);
+    let late = apply(&mut s, &b, &timed);
+    assert_eq!(late[0], b"time");
+    let recorded = SlotRow::decode_packed(&row(&mut s, 5).unwrap()).unwrap();
+    assert_eq!(recorded.verdict, Verdict::TimeGuard);
+    assert_eq!(row(&mut s, 5).unwrap(), recorded.encode_packed());
+    assert_eq!(apply(&mut s, &b, &timed), late);
     // Range matching uses exact raw length, is atomic, and scrubs the old secret at the same address.
     let deleted = prepare(candidate(
         &b,
@@ -488,25 +593,38 @@ fn v4_real_server_atomic_receipts_fences_ranges_scans_and_bootstrap() {
     .encode()
     .unwrap();
     s.set(&writer, &[vec![1], closed.to_vec()].concat());
-    assert_eq!(apply(&mut s, &b, &c), answer); // replay precedes retirement
+    assert_eq!(
+        apply_at(&mut s, &b, &c, CommitSlot::decode(771, 2).unwrap()),
+        answer_at(&mut s, &b, &c)
+    ); // the slot row precedes retirement
     assert_eq!(
         apply(
             &mut s,
             &b,
-            &prepare(candidate(&b, 9, vec![put(b"closed", b"no")]))
+            &prepare(candidate(&b, 10, vec![put(b"closed", b"no")]))
         )[0],
-        b"expired"
+        b"fenced"
     );
+    assert_eq!(row(&mut s, 10), None, "a FENCED send records nothing");
     s.del(&record(&base, control::NAMESPACE.0, control::DATASET_KEY));
-    let reinit = bootstrap(&b);
-    let mut args = b.commit_args(&reinit, info).unwrap();
-    args[3] = format!("{base}o:new:root").into_bytes();
-    assert_eq!(s.eval(COMMIT, &args)[0], b"expired");
+    // Slot rows alone keep the dataset non-empty: a re-initialization is FENCED.
+    assert_eq!(apply(&mut s, &b, &bootstrap(&b))[0], b"fenced");
+}
+/// The recorded answer of `c`'s latest send on slot 771 (its seq-2 row).
+fn answer_at(s: &mut Server, b: &OwnBackend, c: &PreparedCandidate<Own>) -> Vec<Vec<u8>> {
+    let raw: Vec<u8> = redis::cmd("HGET")
+        .arg(slot_hash(&prefix(b.info()), c.candidate().id.writer))
+        .arg("771")
+        .query(&mut s.conn)
+        .unwrap();
+    let row = SlotRow::decode_packed(&raw).unwrap();
+    assert_eq!(row.verdict, Verdict::Applied);
+    vec![b"applied".to_vec(), row.observed.to_le_bytes().to_vec()]
 }
 
 #[test]
 #[ignore = "launches an isolated real Valkey; set BUSBAR_V4_TEST_TMP and BUSBAR_VALKEY_SERVER"]
-fn v4_real_server_decodes_exact_control_formats_and_collects_only_closed_receipts() {
+fn v4_real_server_decodes_exact_control_formats_and_closure_deletes_slot_rows() {
     let mut s = Server::start();
     let b = backend();
     let info = b.info();
@@ -583,26 +701,85 @@ fn v4_real_server_decodes_exact_control_formats_and_collects_only_closed_receipt
     .unwrap();
     s.set(&writerkey, &[vec![1], w.to_vec()].concat());
     let original = prepare(candidate(&b, 30, vec![put(b"old", b"no")]));
-    assert_eq!(apply(&mut s, &b, &original)[0], b"expired");
-    // Bootstrap receipt at epoch 1 is collectible; an active epoch 2 receipt is retained.
+    assert_eq!(apply(&mut s, &b, &original)[0], b"fenced");
+    let hlen = |s: &mut Server, writer: [u8; 16]| -> usize {
+        redis::cmd("HLEN")
+            .arg(slot_hash(&base, writer))
+            .query(&mut s.conn)
+            .unwrap()
+    };
+    // The self-fenced bootstrap and the FENCED send hold no row; an epoch-2 op does.
+    assert_eq!(hlen(&mut s, [2; 16]), 0);
     let mut c = candidate(&b, 31, vec![put(b"active", b"yes")]);
     c.id.execution_epoch = 2;
-    assert_eq!(apply(&mut s, &b, &prepare(c))[0], b"applied");
-    let oldreceipt = format!("{base}o:{}:{}", hex(&[2; 16]), hex(&[1; 16]));
-    let active = format!("{base}o:{}:{}", hex(&[2; 16]), hex(&[31; 16]));
-    let args = vec![
-        persistent(info),
-        writerkey.as_bytes().to_vec(),
-        1_u64.to_le_bytes().to_vec(),
-        format!("{base}o:{}:", hex(&[2; 16])).into_bytes(),
-    ];
-    assert_eq!(s.eval(GC, &args)[0], b"ok");
-    assert_eq!(s.get(&oldreceipt), None);
-    assert!(s.get(&active).is_some());
-    // Replay after receipt collection remains fenced; missing root never reinitializes.
-    assert_eq!(apply(&mut s, &b, &bootstrap(&b))[0], b"expired");
+    let c = prepare(c);
+    assert_eq!(apply(&mut s, &b, &c)[0], b"applied");
+    assert_eq!(hlen(&mut s, [2; 16]), 1);
+    // A partial epoch roll keeps the rows (the active op still replays).
+    let roll = control::Writer {
+        retired_through: 1,
+        admitted_through: 3,
+    }
+    .encode()
+    .unwrap();
+    let transition = |op: u8, old: &[u8], next: &[u8]| {
+        let mut t = candidate(
+            &b,
+            op,
+            vec![Mutation::Put {
+                address: Address {
+                    namespace: control::NAMESPACE.0,
+                    key: control::writer_key([2; 16]).to_vec(),
+                },
+                value: Secret::held(next.to_vec()),
+            }],
+        );
+        t.id.execution_epoch = 2;
+        t.predicates.push(Predicate {
+            address: Address {
+                namespace: control::NAMESPACE.0,
+                key: control::writer_key([2; 16]).to_vec(),
+            },
+            expected: ExpectedValue::Exact(Secret::held(old.to_vec())),
+        });
+        prepare(t)
+    };
+    let rolled = transition(32, &w, &roll);
+    assert_eq!(
+        apply_at(
+            &mut s,
+            &b,
+            &rolled,
+            CommitSlot::decode(p::SLOT_SELF_FENCED, 0).unwrap()
+        )[0],
+        b"applied"
+    );
+    assert_eq!(hlen(&mut s, [2; 16]), 1);
+    assert_eq!(apply(&mut s, &b, &c)[0], b"applied");
+    // A closing writer row deletes every slot row of that writer in the same script.
+    let closed = control::Writer {
+        retired_through: 3,
+        admitted_through: 3,
+    }
+    .encode()
+    .unwrap();
+    // The closing commit is itself slotted by the writer: its own row goes too.
+    let close = transition(33, &roll, &closed);
+    assert_eq!(apply(&mut s, &b, &close)[0], b"applied");
+    assert_eq!(hlen(&mut s, [2; 16]), 0);
+    assert_eq!(
+        redis::cmd("EXISTS")
+            .arg(slot_hash(&base, [2; 16]))
+            .query::<u64>(&mut s.conn)
+            .unwrap(),
+        0
+    );
+    // The late copy of the active op is FENCED and applies nothing.
+    assert_eq!(apply(&mut s, &b, &c)[0], b"fenced");
+    // A re-initialization stays fenced; a missing root never reinitializes.
+    assert_eq!(apply(&mut s, &b, &bootstrap(&b))[0], b"fenced");
     s.del(&root);
-    assert_eq!(apply(&mut s, &b, &original)[0], b"expired");
+    assert_eq!(apply(&mut s, &b, &original)[0], b"fenced");
 }
 
 use crate::tests::valkey_io;
@@ -639,11 +816,13 @@ fn v4_real_server_door_uses_host_connections_and_returns_persistent_metadata() {
         let values=[control::Dataset{id:info.dataset,writer_epoch:1}.encode().unwrap().to_vec(),control::Writer{retired_through:0,admitted_through:1}.encode().unwrap().to_vec()];
         let id=AttemptId{dataset:info.dataset,writer:[2;16],operation:[1;16],writer_epoch:1,execution_epoch:1};
         let initial=p::Candidate{id,codec:p::CANDIDATE_VERSION,predicates:addresses.iter().map(|a|Predicate{address:a.clone(),expected:ExpectedValue::Absent}).collect(),mutations:addresses.into_iter().zip(values).map(|(address,value)|Mutation::Put{address,value:Secret::new(value)}).collect(),time:None,result:Secret::new(Vec::new())};
-        assert!(matches!(store.commit(PreparedCandidate::new(initial).unwrap()).await.unwrap(),Decision::Applied(_)));
+        let initial=PreparedCandidate::new(initial).unwrap();let key=host_key(&initial);
+        assert!(key.is_self_fenced());
+        assert!(matches!(store.commit(initial,key).await.unwrap(),Decision::Applied(_)));
         let c=p::Candidate{id:AttemptId{operation:[3;16],..id},codec:p::CANDIDATE_VERSION,predicates:Vec::new(),mutations:vec![Mutation::Put{address:at(b"host"),value:Secret::new(b"through connector".to_vec())}],time:None,result:Secret::new(b"result".to_vec())};
         let c=PreparedCandidate::new(c).unwrap();
-        assert!(matches!(store.commit(c.clone()).await.unwrap(),Decision::Applied(_)));
-        assert!(matches!(store.commit(c).await.unwrap(),Decision::Applied(_)));
+        assert!(matches!(store.commit(c.clone(),host_key(&c)).await.unwrap(),Decision::Applied(_)));
+        assert!(matches!(store.commit(c.clone(),host_key(&c)).await.unwrap(),Decision::Applied(_)));
         let read=store.read(Arc::new(p::Read{dataset:info.dataset,addresses:vec![at(b"host"),at(b"absent")],time:None})).await.unwrap();
         assert!(matches!(read,ReadResult::Values{values,..} if values.len()==2 && values[0].is_some() && values[1].is_none()));
         let scan=store.scan(Arc::new(p::Scan{dataset:info.dataset,namespace:NamespaceId([7;16]),prefix:Vec::new(),after:None,generation:None,allow_change:false,max_items:10,max_bytes:1024})).await.unwrap();
@@ -713,7 +892,8 @@ fn v4_real_server_legacy_ceiling_range_uses_one_native_mset() {
 
 #[test]
 #[ignore = "launches an isolated real Valkey; set BUSBAR_V4_TEST_TMP and BUSBAR_VALKEY_SERVER"]
-fn v4_real_server_lost_reply_replays_after_expiry_and_preparation_error_publishes_nothing() {
+fn v4_real_server_lost_reply_replays_slot_row_after_expiry_and_preparation_error_publishes_nothing()
+{
     let mut s = Server::start();
     let b = backend();
     let info = b.info();
@@ -727,7 +907,7 @@ fn v4_real_server_lost_reply_replays_after_expiry_and_preparation_error_publishe
         before: Some(seconds + 2),
     });
     let c = prepare(c);
-    let args = b.commit_args(&c, info).unwrap();
+    let args = b.commit_args(&c, info, slot_for(&b, &c)).unwrap();
     let mut command = redis::cmd("EVAL");
     command
         .arg(format!("{COMMON}\n{COMMIT}"))
@@ -740,10 +920,16 @@ fn v4_real_server_lost_reply_replays_after_expiry_and_preparation_error_publishe
         .send_packed_command(&command.get_packed_command())
         .unwrap();
     drop(dropped); // The caller has relinquished its reply; no rollback is inferred.
-    let receipt = String::from_utf8(args[3].clone()).unwrap();
+    let rows = slot_hash(&base, [2; 16]);
+    let field = u16::from_le_bytes([50, 50]).to_string();
     let deadline = Instant::now() + std::time::Duration::from_secs(1);
     let original = loop {
-        if let Some(r) = s.get(&receipt) {
+        let row: Option<Vec<u8>> = redis::cmd("HGET")
+            .arg(&rows)
+            .arg(&field)
+            .query(&mut s.conn)
+            .unwrap();
+        if let Some(r) = row {
             break r;
         }
         assert!(Instant::now() < deadline);
@@ -758,8 +944,11 @@ fn v4_real_server_lost_reply_replays_after_expiry_and_preparation_error_publishe
     }
     let replay = apply(&mut s, &b, &c);
     assert_eq!(replay[0], b"applied");
-    assert_eq!(replay[1], original[44..52]);
-    assert_eq!(replay[2], b"2");
+    assert_eq!(
+        u64bytes(&replay[1]).unwrap(),
+        SlotRow::decode_packed(&original).unwrap().observed
+    );
+    assert_eq!(replay.len(), 2, "results are never echoed");
     assert_eq!(
         s.get(&record(&base, control::GENERATION_NAMESPACE.0, &[7; 16])),
         Some([vec![1], 1_u64.to_le_bytes().to_vec()].concat())
@@ -778,7 +967,9 @@ fn v4_real_server_lost_reply_replays_after_expiry_and_preparation_error_publishe
             put(b"wrong type", b"never"),
         ],
     ));
-    let args = b.commit_args(&request, info).unwrap();
+    let args = b
+        .commit_args(&request, info, slot_for(&b, &request))
+        .unwrap();
     let refused: redis::RedisResult<redis::Value> = redis::cmd("EVAL")
         .arg(format!("{COMMON}\n{COMMIT}"))
         .arg(1)
@@ -787,7 +978,12 @@ fn v4_real_server_lost_reply_replays_after_expiry_and_preparation_error_publishe
         .query(&mut s.conn);
     assert!(refused.unwrap_err().to_string().contains("V4_CORRUPT"));
     assert_eq!(s.get(&record(&base, [7; 16], b"first prepared")), None);
-    assert_eq!(s.get(std::str::from_utf8(&args[3]).unwrap()), None);
+    let row: Option<Vec<u8>> = redis::cmd("HGET")
+        .arg(std::str::from_utf8(&args[3]).unwrap())
+        .arg(u16::from_le_bytes([51, 51]).to_string())
+        .query(&mut s.conn)
+        .unwrap();
+    assert_eq!(row, None);
 }
 
 #[test]
@@ -1077,13 +1273,40 @@ fn native_bootstrap_lifecycle(resume: bool, large: bool, broad: bool) {
                 Mutation::Put{address:writer,value:Secret::new(control::Writer{retired_through:0,admitted_through:1}.encode().unwrap().to_vec())}],
             time:None,result:Secret::new(Vec::new()),
         }).unwrap();
-        let initial_result=target.commit(initial).await.unwrap();
+        let key=host_key(&initial);
+        let initial_result=target.commit(initial,key).await.unwrap();
         assert!(matches!(initial_result,Decision::Applied(_)),"native initialization decision: {initial_result:?}");
-        let activation=native_checkpoint(target.as_ref(),2,b"activated",l::CompletionPhase::Activation).await;
-        let finished=prepared.bootstrap(Arc::new(l::Request::Finish{upgrade:upgrade.reference.clone(),activation_receipt:activation.clone()})).await.unwrap();
+        // The store only compares and writes (decision 185): the host decided this
+        // Finish. An undecodable marker whose digest matches still publishes.
+        let mut admin=client.get_connection().unwrap();
+        let journal=|admin:&mut redis::Connection|->Vec<u8>{redis::cmd("GET").arg("busbar:v4:bootstrap").query(admin).unwrap()};
+        let slot=|bytes:&[u8],name:&str|->Vec<u8>{let v:serde_json::Value=serde_json::from_slice(bytes).unwrap();v[name].as_array().unwrap().iter().map(|b|b.as_u64().unwrap() as u8).collect()};
+        let finish=|decision:l::FinishDecision|prepared.bootstrap(Arc::new(l::Request::Finish{upgrade:upgrade.reference.clone(),decision}));
+        let activation=native_checkpoint(target.as_ref(),upgrade.reference.id,2,b"activated",b"not a decodable marker",l::CompletionPhase::Activation).await;
+        let before=journal(&mut admin);
+        for wrong in [
+            l::FinishDecision{checkpoint_value_digest:[0xEE;32],..activation.clone()},
+            l::FinishDecision{marker_value_digest:[0xEE;32],..activation.clone()},
+            l::FinishDecision{phase:l::CompletionPhase::Complete,..activation.clone()},
+        ] {
+            assert!(matches!(finish(wrong).await,Err(l::Error::Refused)),"mismatched or premature Finish refused");
+            assert_eq!(journal(&mut admin),before,"a refused Finish writes nothing");
+        }
+        let finished=finish(activation.clone()).await.unwrap();
         let l::Response::RecoveryReady(recovery)=finished.as_ref() else{panic!("recovery-only native selection")};
         let recovery=recovery.clone();
         drop(finished);
+        assert_eq!(recovery.activation_receipt_digest,activation.phase_digest);
+        let published=journal(&mut admin);
+        assert_eq!(slot(&published,"recovery"),activation.phase_digest.to_vec(),"the host's digest, byte for byte");
+        // Same digest: success, no write, no precondition. Another digest: Refused.
+        let replayed=finish(l::FinishDecision{checkpoint_value_digest:[0xEE;32],..activation.clone()}).await.unwrap();
+        assert!(matches!(replayed.as_ref(),l::Response::RecoveryReady(observed) if observed==&recovery));
+        drop(replayed);
+        assert_eq!(journal(&mut admin),published);
+        assert!(matches!(finish(l::FinishDecision{phase_digest:[0xDD;32],..activation.clone()}).await,Err(l::Error::Refused)));
+        assert_eq!(journal(&mut admin),published);
+        drop(admin);
         assert!(prepared.serving().is_err());
         if resume {
             // An activation reply can be lost with the process. Reclaim native
@@ -1099,7 +1322,7 @@ fn native_bootstrap_lifecycle(resume: bool, large: bool, broad: bool) {
             assert_eq!(resumed.snapshot,upgrade.snapshot);
             assert_eq!(resumed.target,upgrade.target);
             upgrade=copy_native_upgrade(resumed);
-            let finished=prepared.bootstrap(Arc::new(l::Request::Finish{upgrade:upgrade.reference.clone(),activation_receipt:activation})).await.unwrap();
+            let finished=prepared.bootstrap(Arc::new(l::Request::Finish{upgrade:upgrade.reference.clone(),decision:activation.clone()})).await.unwrap();
             assert!(matches!(finished.as_ref(),l::Response::RecoveryReady(observed) if observed==&recovery));
         }
         let binding=l::OpenBinding::Recovery(recovery);
@@ -1108,9 +1331,24 @@ fn native_bootstrap_lifecycle(resume: bool, large: bool, broad: bool) {
         assert!(Arc::ptr_eq(&reopened,&same_open),"recovery OPEN must retain the same backend");
         let observed=reopened.read(Arc::new(p::Read{dataset:info.dataset,addresses:vec![Address{namespace:[9;16],key:b"upgrade-checkpoint".to_vec()}],time:None})).await.unwrap();
         assert!(matches!(observed,ReadResult::Values{values,..} if values==vec![Some(Secret::new(b"activated".to_vec()))]));
-        let complete=native_checkpoint(reopened.as_ref(),3,b"complete",l::CompletionPhase::Complete).await;
-        let finished=prepared.bootstrap(Arc::new(l::Request::Finish{upgrade:upgrade.reference.clone(),activation_receipt:complete})).await.unwrap();
-        assert!(matches!(finished.as_ref(),l::Response::ServingReady(_)));
+        let marker=l::codec::encode_completion_marker(&l::CompletionMarker{version:l::VERSION,phase:l::CompletionPhase::Complete,upgrade:upgrade.reference.id,
+            source:upgrade.source.dataset,target:info.dataset,checkpoint_address:Address{namespace:[9;16],key:b"upgrade-checkpoint".to_vec()},
+            checkpoint_value_digest:p::archive::digest(b"complete")},l::Bounds{items:64,bytes:1<<20}).unwrap();
+        let complete=native_checkpoint(reopened.as_ref(),upgrade.reference.id,3,b"complete",marker.expose(&busbar_contract::plugin::TestKernelSeal),l::CompletionPhase::Complete).await;
+        let finished=prepared.bootstrap(Arc::new(l::Request::Finish{upgrade:upgrade.reference.clone(),decision:complete.clone()})).await.unwrap();
+        // Complete leaves the Activation slot and RecoveryReady unchanged.
+        assert!(matches!(finished.as_ref(),l::Response::ServingReady(ready) if ready.recovery==recovery && ready.completed_checkpoint_digest==complete.checkpoint_value_digest));
+        drop(finished);
+        let mut admin=redis::Client::open(url.as_str()).unwrap().get_connection().unwrap();
+        let done:Vec<u8>=redis::cmd("GET").arg("busbar:v4:bootstrap").query(&mut admin).unwrap();
+        let done:serde_json::Value=serde_json::from_slice(&done).unwrap();
+        let field=|name:&str|->Vec<u8>{done[name].as_array().unwrap().iter().map(|b|b.as_u64().unwrap() as u8).collect()};
+        assert_eq!(field("recovery"),activation.phase_digest.to_vec());
+        assert_eq!(field("completed"),complete.phase_digest.to_vec());
+        // An Activation replay after Complete is still the same published Finish.
+        let again=prepared.bootstrap(Arc::new(l::Request::Finish{upgrade:upgrade.reference.clone(),decision:activation})).await.unwrap();
+        assert!(matches!(again.as_ref(),l::Response::RecoveryReady(observed) if observed==&recovery));
+        drop(again);
         let serving=prepared.serving().unwrap();assert_eq!(serving.info(),info);
         assert!(Arc::ptr_eq(&reopened,&serving),"Complete must adopt the same recovered backend");
         let observed=serving.read(Arc::new(p::Read{dataset:info.dataset,addresses:vec![Address{namespace:[9;16],key:b"upgrade-checkpoint".to_vec()}],time:None})).await.unwrap();
@@ -1306,12 +1544,17 @@ impl busbar_contract::services::HostServices for BootstrapClock {
     }
 }
 
+/// Commit an activation checkpoint and its completion marker in one candidate, as the
+/// coordinator does, and return the Finish the host would decide for it. The marker
+/// bytes are opaque here: the store must never decode them.
 async fn native_checkpoint(
     backend: &dyn p::PersistenceBackend,
+    upgrade: p::lifecycle::Id,
     operation: u8,
     value: &[u8],
+    marker: &[u8],
     phase: p::lifecycle::CompletionPhase,
-) -> p::lifecycle::ActivationReceipt {
+) -> p::lifecycle::FinishDecision {
     let info = backend.info();
     let address = Address {
         namespace: [9; 16],
@@ -1328,26 +1571,32 @@ async fn native_checkpoint(
         id: attempt,
         codec: p::CANDIDATE_VERSION,
         predicates: Vec::new(),
-        mutations: vec![Mutation::Put {
-            address: address.clone(),
-            value: Secret::new(value.to_vec()),
-        }],
+        mutations: vec![
+            Mutation::Put {
+                address: address.clone(),
+                value: Secret::new(value.to_vec()),
+            },
+            Mutation::Put {
+                address: p::lifecycle::completion_marker_address(upgrade),
+                value: Secret::new(marker.to_vec()),
+            },
+        ],
         time: None,
         result: Secret::new(vec![operation]),
     })
     .unwrap();
     let fingerprint = candidate.fingerprint();
+    let key = host_key(&candidate);
     assert!(matches!(
-        backend.commit(candidate).await.unwrap(),
+        backend.commit(candidate, key).await.unwrap(),
         Decision::Applied(_)
     ));
-    p::lifecycle::ActivationReceipt {
-        attempt,
-        candidate_fingerprint: fingerprint,
-        original_result: Secret::new(vec![operation]),
+    p::lifecycle::FinishDecision {
+        phase,
+        phase_digest: p::archive::digest(&[&fingerprint[..], &[operation]].concat()),
         checkpoint_address: address,
         checkpoint_value_digest: p::archive::digest(value),
-        phase,
+        marker_value_digest: p::archive::digest(marker),
     }
 }
 
@@ -1620,5 +1869,420 @@ fn assert_native_unrelated_writes(conn: &mut redis::Connection) {
                 panic!("unrelated read/write script refused for {key:?}: {error}")
             });
         assert_eq!(retained, value);
+    }
+}
+
+#[test]
+fn v4_commit_args_name_the_writer_slot_hash_field_and_sequence() {
+    let b = backend();
+    let info = b.info();
+    let base = prefix(info);
+    let c = prepare(candidate(&b, 3, vec![put(b"k", b"v")]));
+    let args = b
+        .commit_args(&c, info, CommitSlot::decode(4095, 9).unwrap())
+        .unwrap();
+    // ARGV[4] is the writer's slot hash; ARGV[13] the decimal field; ARGV[16] seq LE8.
+    assert_eq!(args[3], slot_hash(&base, [2; 16]).into_bytes());
+    assert_eq!(args[12], b"4095");
+    assert_eq!(args[15], 9_u64.to_le_bytes());
+    assert_eq!(args[16], b"0", "predicate count follows the fixed header");
+    let init = bootstrap(&b);
+    let args = b
+        .commit_args(
+            &init,
+            info,
+            CommitSlot::decode(p::SLOT_SELF_FENCED, 0).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(args[12], p::SLOT_SELF_FENCED.to_string().into_bytes());
+    assert_eq!(args[15], 0_u64.to_le_bytes());
+    // Results are never echoed, so the result bytes never travel to the script.
+    let c = prepare(candidate(&b, 0x7e, vec![put(b"k", b"v")]));
+    let args = b.commit_args(&c, info, slot_for(&b, &c)).unwrap();
+    assert!(!args.iter().any(|a| a.as_slice() == [0x7e]));
+}
+
+#[test]
+fn v4_proposes_physical_version_two_with_no_receipt_scripts() {
+    assert_eq!(
+        backend().0.proposed.physical_version,
+        busbar_contract::abi::sdk::store::v4::slot::PHYSICAL_VERSION
+    );
+    for script in [COMMIT, CONNECT, COMMON, READ, SCAN] {
+        assert!(!script.contains("BVR1"), "no receipt format survives");
+    }
+}
+
+/// 8.9 Slot fields outside the contract are Refused before any read, touching nothing.
+#[test]
+#[ignore = "launches an isolated real Valkey; set BUSBAR_V4_TEST_TMP and BUSBAR_VALKEY_SERVER"]
+fn v4_real_server_refuses_invalid_slot_fields_untouched() {
+    let mut s = Server::start();
+    let b = backend();
+    let info = b.info();
+    let base = prefix(info);
+    s.eval(CONNECT, &[persistent(info), base.as_bytes().to_vec()]);
+    assert_eq!(apply(&mut s, &b, &bootstrap(&b))[0], b"applied");
+    let c = prepare(candidate(&b, 3, vec![put(b"k", b"v")]));
+    let valid = b
+        .commit_args(&c, info, CommitSlot::decode(1, 1).unwrap())
+        .unwrap();
+    let keys = |s: &mut Server| -> Vec<Vec<u8>> {
+        let mut keys: Vec<Vec<u8>> = redis::cmd("KEYS").arg("*").query(&mut s.conn).unwrap();
+        keys.sort();
+        keys
+    };
+    let before = keys(&mut s);
+    for (slot, seq) in [
+        (p::MAX_SLOTS.to_string(), 1_u64),
+        (p::SLOT_SELF_FENCED.to_string(), 1),
+        ("0".to_string(), 0),
+        ("01".to_string(), 1),
+        ("".to_string(), 1),
+        ("-1".to_string(), 1),
+    ] {
+        let mut args = valid.clone();
+        args[12] = slot.clone().into_bytes();
+        args[15] = seq.to_le_bytes().to_vec();
+        assert_eq!(
+            s.eval(COMMIT, &args),
+            vec![b"refused".to_vec()],
+            "{slot}/{seq}"
+        );
+    }
+    assert_eq!(keys(&mut s), before);
+    assert_eq!(s.get(&record(&base, [7; 16], b"k")), None);
+}
+
+/// Open a store through its door and the loader, as the host does.
+async fn loaded(
+    port: u16,
+    durability: &str,
+) -> (
+    Result<busbar_plugin_loader::store_v4::LoadedPersistence, String>,
+    Arc<busbar_plugin_loader::dispatch::Dispatcher>,
+) {
+    use busbar_plugin_loader::dispatch::kinds::store_v4::StoreV4;
+    use busbar_plugin_loader::dispatch::{
+        load_linked, Bind, ConnTable, DispatchConfig, Dispatcher, LinkedRow, NoSink,
+    };
+    use busbar_plugin_loader::store_v4::{Limits, LoadedPersistence};
+    let dispatcher = Arc::new(Dispatcher::new(
+        DispatchConfig::default(),
+        busbar_contract::services::test_caller_binding(),
+    ));
+    let conns = valkey_io::host(
+        dispatcher.conn_waker(),
+        busbar_contract::transport::EgressTrust::default(),
+    );
+    let row =
+        LinkedRow::of_kind::<StoreV4>(super::door as busbar_contract::abi::mechanism::door::DoorFn)
+            .unwrap();
+    let plugin = load_linked::<StoreV4>(
+        &row,
+        Bind {
+            instance: Arc::from("valkey-v4-slots"),
+            max_inflight_cap: 64,
+            sink: Arc::new(NoSink),
+            dispatcher: dispatcher.adopter(),
+            conns: ConnTable::Host(
+                busbar_contract::conn::admissions::AdmissionAuthority::issue(
+                    &busbar_contract::caps::KernelSeal::acquire_for_kernel(),
+                    conns,
+                    busbar_contract::secret_ref::Sugars::default(),
+                ),
+            ),
+        },
+    )
+    .unwrap();
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "url": format!("redis://127.0.0.1:{port}"),
+        "input_budget": 67108864,
+        "durability": durability,
+    }))
+    .unwrap();
+    let limits = Limits {
+        descriptor_bytes: 1 << 20,
+        output_items: 1 << 20,
+        output_bytes: 1 << 24,
+        decode_bytes: 1 << 25,
+    };
+    (
+        LoadedPersistence::open(plugin, dispatcher.clone(), &bytes, limits).await,
+        dispatcher,
+    )
+}
+fn current_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// 8.12 A receipt-era (physical_version 1) dataset is refused at open, explained.
+#[test]
+#[ignore = "launches an isolated real Valkey; set BUSBAR_V4_TEST_TMP and BUSBAR_VALKEY_SERVER"]
+fn v4_real_server_refuses_receipt_era_physical_version_one() {
+    let mut s = Server::start();
+    let old = BackendInfo {
+        physical_version: 1,
+        ..backend().info()
+    };
+    s.set(META, &persistent(old));
+    let port = s.port;
+    current_thread().block_on(async {
+        let (opened, _dispatcher) = loaded(port, "ephemeral").await;
+        let Err(error) = opened else {
+            panic!("a physical_version 1 dataset must be refused")
+        };
+        assert!(
+            error.contains(busbar_contract::abi::sdk::store::v4::slot::RECEIPT_ERA_REFUSAL),
+            "{error}"
+        );
+    });
+    assert_eq!(s.get(META), Some(persistent(old)), "refusal writes nothing");
+}
+
+fn host_candidate(
+    info: BackendInfo,
+    operation: u8,
+    mutations: Vec<Mutation>,
+) -> p::PreparedCandidate {
+    PreparedCandidate::new(Candidate {
+        id: AttemptId {
+            dataset: info.dataset,
+            writer: [2; 16],
+            operation: [operation; 16],
+            writer_epoch: 1,
+            execution_epoch: 1,
+        },
+        codec: p::CANDIDATE_VERSION,
+        predicates: Vec::new(),
+        mutations,
+        time: None,
+        result: Secret::new(vec![operation]),
+    })
+    .unwrap()
+}
+
+/// 8.13 Hit path: one EVAL per commit holding the slot-row HGET and HSET and one MSET,
+/// and no post-commit maintenance command, even under local durability.
+#[test]
+#[ignore = "launches an isolated real Valkey; set BUSBAR_V4_TEST_TMP and BUSBAR_VALKEY_SERVER"]
+fn v4_real_server_hit_path_round_trips_per_commit() {
+    let mut s = Server::start();
+    for (key, value) in [
+        ("appendfsync", "always"),
+        ("no-appendfsync-on-rewrite", "no"),
+        ("appendonly", "yes"),
+    ] {
+        let _: () = redis::cmd("CONFIG")
+            .arg("SET")
+            .arg(key)
+            .arg(value)
+            .query(&mut s.conn)
+            .unwrap();
+    }
+    let port = s.port;
+    const COMMITS: u32 = 8;
+    let stats = current_thread().block_on(async {
+        let (opened, _dispatcher) = loaded(port, "local").await;
+        let store = opened.unwrap();
+        let info = store.info();
+        assert_eq!(info.durability, Durability::Local);
+        let root = Address {
+            namespace: control::NAMESPACE.0,
+            key: control::DATASET_KEY.to_vec(),
+        };
+        let writer = Address {
+            namespace: control::NAMESPACE.0,
+            key: control::writer_key([2; 16]).to_vec(),
+        };
+        let init = Candidate {
+            id: AttemptId {
+                dataset: info.dataset,
+                writer: [2; 16],
+                operation: [1; 16],
+                writer_epoch: 1,
+                execution_epoch: 1,
+            },
+            codec: p::CANDIDATE_VERSION,
+            predicates: [root.clone(), writer.clone()]
+                .into_iter()
+                .map(|address| Predicate {
+                    address,
+                    expected: ExpectedValue::Absent,
+                })
+                .collect(),
+            mutations: vec![
+                Mutation::Put {
+                    address: root,
+                    value: Secret::new(
+                        control::Dataset {
+                            id: info.dataset,
+                            writer_epoch: 1,
+                        }
+                        .encode()
+                        .unwrap()
+                        .to_vec(),
+                    ),
+                },
+                Mutation::Put {
+                    address: writer,
+                    value: Secret::new(
+                        control::Writer {
+                            retired_through: 0,
+                            admitted_through: 1,
+                        }
+                        .encode()
+                        .unwrap()
+                        .to_vec(),
+                    ),
+                },
+            ],
+            time: None,
+            result: Secret::new(Vec::new()),
+        };
+        let init = PreparedCandidate::new(init).unwrap();
+        let key = host_key(&init);
+        assert!(matches!(
+            store.commit(init, key).await.unwrap(),
+            Decision::Applied(_)
+        ));
+        // Warm every slot, so the measured commits take the hit path.
+        for n in 0..COMMITS {
+            let c = host_candidate(
+                info,
+                10 + n as u8,
+                vec![Mutation::Put {
+                    address: at(b"hot"),
+                    value: Secret::new(vec![n as u8]),
+                }],
+            );
+            assert!(matches!(
+                store.commit(c, cases::slot(n, 1)).await.unwrap(),
+                Decision::Applied(_)
+            ));
+        }
+        let mut admin = redis::Client::open(format!("redis://127.0.0.1:{port}"))
+            .unwrap()
+            .get_connection()
+            .unwrap();
+        let _: () = redis::cmd("CONFIG")
+            .arg("RESETSTAT")
+            .query(&mut admin)
+            .unwrap();
+        for n in 0..COMMITS {
+            let c = host_candidate(
+                info,
+                40 + n as u8,
+                vec![Mutation::Put {
+                    address: at(b"hot"),
+                    value: Secret::new(vec![n as u8]),
+                }],
+            );
+            assert!(matches!(
+                store.commit(c, cases::slot(n, 2)).await.unwrap(),
+                Decision::Applied(_)
+            ));
+        }
+        let info: String = redis::cmd("INFO")
+            .arg("commandstats")
+            .query(&mut admin)
+            .unwrap();
+        info
+    });
+    let calls = |command: &str| -> u64 {
+        stats
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("cmdstat_{command}:calls=")))
+            .map_or(0, |rest| rest.split(',').next().unwrap().parse().unwrap())
+    };
+    let commits = u64::from(COMMITS);
+    assert_eq!(calls("eval"), commits, "no maintenance EVAL: {stats}");
+    assert_eq!(calls("hget"), commits, "{stats}");
+    assert_eq!(calls("hset"), commits, "{stats}");
+    assert_eq!(calls("mset"), commits, "{stats}");
+    assert_eq!(calls("scan"), 0, "no receipt sweep: {stats}");
+    assert_eq!(calls("del"), 0, "{stats}");
+}
+
+/// The shared SDK store conformance cases (STORE-TRANSACTIONS §8), each on a fresh
+/// isolated server, through the store's door and the loader as the host opens it.
+mod conformance {
+    use super::*;
+
+    struct Subject {
+        store: busbar_plugin_loader::store_v4::LoadedPersistence,
+        admin: Mutex<redis::Connection>,
+        _dispatcher: Arc<busbar_plugin_loader::dispatch::Dispatcher>,
+    }
+    impl cases::Subject for Subject {
+        fn backend(&self) -> &dyn p::PersistenceBackend {
+            &self.store
+        }
+        fn slot_rows(&self, writer: [u8; 16]) -> usize {
+            redis::cmd("HLEN")
+                .arg(slot_hash(&prefix(self.store.info()), writer))
+                .query(&mut *self.admin.lock().unwrap())
+                .unwrap()
+        }
+        fn jump_clock(&self, _: u64) -> bool {
+            // The store clock is the server's TIME, which a test cannot move.
+            false
+        }
+    }
+
+    fn run<F>(case: impl FnOnce(Arc<Subject>) -> F)
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let server = Server::start();
+        let port = server.port;
+        current_thread().block_on(async move {
+            let (opened, dispatcher) = loaded(port, "ephemeral").await;
+            let admin = redis::Client::open(format!("redis://127.0.0.1:{port}"))
+                .unwrap()
+                .get_connection()
+                .unwrap();
+            let subject = Arc::new(Subject {
+                store: opened.unwrap(),
+                admin: Mutex::new(admin),
+                _dispatcher: dispatcher,
+            });
+            case(subject).await;
+        });
+        drop(server);
+    }
+
+    macro_rules! case {
+        ($name:ident) => {
+            #[test]
+            #[ignore = "launches an isolated real Valkey; set BUSBAR_V4_TEST_TMP and BUSBAR_VALKEY_SERVER"]
+            fn $name() {
+                run(|subject| async move { cases::$name(&*subject).await });
+            }
+        };
+    }
+    case!(detached_original_after_reuse);
+    case!(initialize_lost_reply);
+    case!(initialize_race_lost_reply);
+    case!(register_race);
+    case!(duplicate_and_conflict_replay);
+    case!(zombie_fenced_in_doubt);
+    case!(clean_exit_and_crash);
+
+    /// 8.10: 1M commits leave at most peak rows. The server clock cannot jump.
+    #[test]
+    #[ignore = "1M commits on an isolated real Valkey; set BUSBAR_V4_TEST_TMP and BUSBAR_VALKEY_SERVER"]
+    fn no_growth() {
+        run(|subject| async move {
+            assert!(!cases::no_growth(&*subject, cases::NO_GROWTH_COMMITS, 64).await);
+            let keys: Vec<Vec<u8>> = redis::cmd("KEYS")
+                .arg("*:o:*")
+                .query(&mut *subject.admin.lock().unwrap())
+                .unwrap();
+            assert!(keys.is_empty(), "no per-request receipt keys");
+        });
     }
 }

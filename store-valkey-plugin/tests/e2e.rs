@@ -36,7 +36,7 @@ fn load_and_exercise_valkey_plugin_persists_to_real_valkey_across_reopen() {
             }],
         );
         assert!(matches!(
-            backend.commit(candidate.clone()).await.unwrap(),
+            commit(&backend, candidate.clone()).await.unwrap(),
             p::Decision::Applied(_)
         ));
         drop(backend);
@@ -46,7 +46,7 @@ fn load_and_exercise_valkey_plugin_persists_to_real_valkey_across_reopen() {
             matches!(linked.read(Arc::new(p::Read{dataset:info.dataset,addresses:vec![address.clone()],time:None})).await.unwrap(),p::ReadResult::Values{values,..} if values==vec![Some(Secret::new(vec![0,255,7]))])
         );
         assert!(matches!(
-            linked.commit(candidate).await.unwrap(),
+            commit(&linked, candidate).await.unwrap(),
             p::Decision::Applied(_)
         ));
         let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
