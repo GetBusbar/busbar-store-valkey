@@ -37,11 +37,94 @@ const COMMIT: &str = include_str!("commit.lua");
 #[cfg(test)]
 const GC: &str = include_str!("gc.lua");
 
-/// One v4 script's whole `EVAL` source, spelled at compile time: `<common>\n<script>`, and the
-/// same behind the native bootstrap guard ([`OwnBackend::native_eval`]).
+/// One v4 script's whole source, spelled at compile time: `<common>\n<script>`, and the same behind
+/// the native bootstrap guard ([`OwnBackend::native_eval`]). Each form is sent to the server once
+/// per process with `SCRIPT LOAD` (again only after a `NOSCRIPT`), and every op sends `EVALSHA` of
+/// the SHA1 the server returned (WASTE-STORES W17).
 struct Script {
     plain: &'static str,
     guarded: &'static str,
+    plain_sha: OnceLock<[u8; SHA_LEN]>,
+    guarded_sha: OnceLock<[u8; SHA_LEN]>,
+}
+/// A script SHA1 in hex, as `SCRIPT LOAD` answers it and `EVALSHA` takes it.
+const SHA_LEN: usize = 40;
+/// The SHA slot of a command encoded before the SHA is known; [`run_script`] fills it.
+const SHA_SLOT: [u8; SHA_LEN] = [b'0'; SHA_LEN];
+/// A script could not be loaded (or the server lost it twice in one op): nothing ran.
+const SCRIPT_UNAVAILABLE: &str = "V4_SCRIPT_UNAVAILABLE";
+impl Script {
+    /// This form's SHA: the one this process already loaded, or a `SCRIPT LOAD` of the body when
+    /// none is kept yet or on `reload` (the server answered `NOSCRIPT`). The answer must be 40 hex
+    /// digits and, once kept, never changes: it is the SHA1 of a constant body.
+    async fn sha(
+        &self,
+        c: &mut Conn,
+        guarded: bool,
+        reload: bool,
+    ) -> Result<[u8; SHA_LEN], crate::resp::RedisError> {
+        let (body, kept) = if guarded {
+            (self.guarded, &self.guarded_sha)
+        } else {
+            (self.plain, &self.plain_sha)
+        };
+        if let (false, Some(sha)) = (reload, kept.get()) {
+            return Ok(*sha);
+        }
+        let unavailable = || crate::resp::RedisError::refused(SCRIPT_UNAVAILABLE);
+        let answer: Vec<u8> = cmd("SCRIPT")
+            .arg("LOAD")
+            .arg(body)
+            .query(c)
+            .await
+            .map_err(|_| unavailable())?;
+        let sha: [u8; SHA_LEN] = answer.as_slice().try_into().map_err(|_| unavailable())?;
+        if !sha.iter().all(u8::is_ascii_hexdigit) || *kept.get_or_init(|| sha) != sha {
+            return Err(unavailable());
+        }
+        Ok(sha)
+    }
+}
+/// Send `command`, an `EVALSHA` of `script`'s plain or guarded form whose SHA slot starts at
+/// `sha_at`, with the slot filled from [`Script::sha`]. A `NOSCRIPT` answer means nothing ran: load
+/// once more and retry once; a second `NOSCRIPT` is [`SCRIPT_UNAVAILABLE`].
+async fn run_script<R>(
+    c: &mut Conn,
+    script: &Script,
+    guarded: bool,
+    command: &mut [u8],
+    sha_at: usize,
+    answer: impl FnOnce(&[&[u8]]) -> R,
+) -> Result<R, crate::resp::RedisError> {
+    let unavailable = || crate::resp::RedisError::refused(SCRIPT_UNAVAILABLE);
+    let mut answer = Some(answer);
+    let mut reload = false;
+    loop {
+        let sha = script.sha(c, guarded, reload).await?;
+        command
+            .get_mut(sha_at..sha_at + SHA_LEN)
+            .ok_or_else(unavailable)?
+            .copy_from_slice(&sha);
+        match c
+            .query_encoded(command, |rows| answer.take().map(|f| f(rows)))
+            .await
+        {
+            Err(e) if e.to_string().starts_with("NOSCRIPT") => {
+                if reload {
+                    return Err(unavailable());
+                }
+                reload = true;
+            }
+            Err(e) => return Err(e),
+            Ok(Some(r)) => return Ok(r),
+            Ok(None) => return Err(unavailable()),
+        }
+    }
+}
+/// Where the SHA of an `EVALSHA` encoded by [`crate::resp::command`] with `count` strings starts:
+/// after the array header, the `EVALSHA` string and the SHA string's own `$40\r\n` header.
+fn sha_at(count: usize) -> usize {
+    crate::resp::offset_after(count, &["EVALSHA".len()]) + "$40\r\n".len()
 }
 /// The guard a target request runs behind while a native bootstrap owns the dataset.
 macro_rules! native_guard {
@@ -59,6 +142,8 @@ macro_rules! script {
                 "\n",
                 include_str!($file)
             ),
+            plain_sha: OnceLock::new(),
+            guarded_sha: OnceLock::new(),
         }
     };
 }
@@ -68,16 +153,18 @@ static SCAN_SCRIPT: Script = script!("scan.lua");
 static COMMIT_SCRIPT: Script = script!("commit.lua");
 static GC_SCRIPT: Script = script!("gc.lua");
 
-/// One v4 `EVAL <script> 1 <META> <ARGV...>`, encoded once in one exactly-sized buffer; its
+/// One v4 `EVALSHA <sha> 1 <META> <ARGV...>`, encoded once in one exactly-sized buffer; its
 /// ARGV stay addressable for the guarded form. Only the ARGV can carry values, so only they are
-/// wiped when it drops: the public script text before them is not (it is most of the command).
-/// The buffer never grows, so no unwiped copy of the ARGV is ever retired.
+/// wiped when it drops: the public command head before them is not. The buffer never grows, so no
+/// unwiped copy of the ARGV is ever retired.
 struct EvalArgs {
     bytes: Vec<u8>,
     /// Where the first ARGV string starts in `bytes`.
     argv_at: usize,
     /// How many ARGV strings follow.
     argc: usize,
+    /// The script whose SHA fills the slot when it is sent.
+    script: &'static Script,
 }
 impl EvalArgs {
     fn new<E>(
@@ -85,23 +172,33 @@ impl EvalArgs {
         argv: impl Fn(&mut Encoder<'_>) -> Result<(), E>,
     ) -> Result<Self, E> {
         let (mut wiping, count) = crate::resp::command(|e| {
-            e.arg(b"EVAL");
-            e.arg(script.plain.as_bytes());
+            e.arg(b"EVALSHA");
+            e.arg(&SHA_SLOT);
             e.arg(b"1");
             e.arg(META.as_bytes());
             argv(e)
         })?;
         // Moved out whole (the wiping owner is left empty): this owner wipes the ARGV.
         let bytes = std::mem::take(&mut *wiping);
-        let argv_at = crate::resp::offset_after(count, &[4, script.plain.len(), 1, META.len()]);
+        let argv_at = crate::resp::offset_after(count, &["EVALSHA".len(), SHA_LEN, 1, META.len()]);
         Ok(Self {
             bytes,
             argv_at,
             argc: count - 4,
+            script,
         })
     }
     fn argv(&self) -> &[u8] {
         &self.bytes[self.argv_at..]
+    }
+    /// Send it: `EVALSHA` of the plain script, its SHA filled in ([`run_script`]).
+    async fn run<R>(
+        &mut self,
+        c: &mut Conn,
+        answer: impl FnOnce(&[&[u8]]) -> R,
+    ) -> Result<R, crate::resp::RedisError> {
+        let at = sha_at(self.argc + 4);
+        run_script(c, self.script, false, &mut self.bytes, at, answer).await
     }
 }
 impl Drop for EvalArgs {
@@ -264,6 +361,9 @@ fn fault(error: crate::resp::RedisError, commit: bool) -> Failure {
         Failure::Corrupt
     } else if text.contains("V4_RESOURCE") {
         Failure::Refused
+    } else if text.contains(SCRIPT_UNAVAILABLE) {
+        // The script never ran, so even a commit had no effect.
+        Failure::Unavailable
     } else if commit {
         Failure::Unknown
     } else {
@@ -375,12 +475,12 @@ impl OwnBackend {
             return Err("local durability requires healthy AOF with appendfsync always and no fsync suppression".into());
         }
         let (persistent, prefix) = (persistent(self.0.proposed), prefix(self.0.proposed));
-        let args = eval_args(&CONNECT_SCRIPT, |e| {
+        let mut args = eval_args(&CONNECT_SCRIPT, |e| {
             e.arg(&persistent);
             e.arg(prefix.as_bytes());
         });
-        let decoded = c
-            .query_encoded(&args.bytes, |rows| match rows {
+        let decoded = args
+            .run(c, |rows| match rows {
                 [tag, bytes] if *tag == b"metadata" => Some(metadata::decode(bytes)),
                 _ => None,
             })
@@ -408,9 +508,9 @@ impl OwnBackend {
         if self.info().durability != Durability::Local {
             return Ok(());
         }
-        let read = self.writer_read_eval(writer);
+        let mut read = self.writer_read_eval(writer);
         let state = self
-            .native_eval(c, &READ_SCRIPT, &read, |rows| {
+            .native_eval(c, &READ_SCRIPT, &mut read, |rows| {
                 let encoded = match rows {
                     [tag, _, bytes] if *tag == b"values" => *bytes,
                     _ => return Err(Failure::Corrupt),
@@ -444,12 +544,12 @@ impl OwnBackend {
         if floor == 0 {
             return Ok(());
         }
-        let gc = self.gc_eval(writer, floor);
+        let mut gc = self.gc_eval(writer, floor);
         let ok = self
             .native_eval(
                 c,
                 &GC_SCRIPT,
-                &gc,
+                &mut gc,
                 |rows| matches!(rows, [ok] if *ok == b"ok"),
             )
             .await
@@ -720,10 +820,10 @@ impl Backend for OwnBackend {
         if let Err(e) = self.checked_info(request.dataset) {
             return Step::Ready(Err(e));
         }
-        let args = self.read_eval(request);
+        let mut args = self.read_eval(request);
         let count = request.addresses.len();
         operation!(self, op, me, c, {
-            me.native_eval(&mut c, &READ_SCRIPT, &args, |rows| match rows {
+            me.native_eval(&mut c, &READ_SCRIPT, &mut args, |rows| match rows {
                 [tag, time] if *tag == b"time" => Ok(ReadResult::TimeGuardFailed {
                     observed_at: me.observation(time)?,
                 }),
@@ -764,9 +864,9 @@ impl Backend for OwnBackend {
             return Step::Ready(Err(Failure::Refused));
         }
         let ns = request.namespace.0;
-        let args = self.scan_eval(request);
+        let mut args = self.scan_eval(request);
         operation!(self, op, me, c, {
-            me.native_eval(&mut c, &SCAN_SCRIPT, &args, |rows| match rows {
+            me.native_eval(&mut c, &SCAN_SCRIPT, &mut args, |rows| match rows {
                 [tag, generation, bytes, next, more] if *tag == b"page" => {
                     let mut input = *bytes;
                     let mut rows = Vec::new();
@@ -804,7 +904,7 @@ impl Backend for OwnBackend {
             Ok(v) => v,
             Err(e) => return Step::Ready(Err(e)),
         };
-        let args = match self.commit_eval(request, info) {
+        let mut args = match self.commit_eval(request, info) {
             Ok(v) => v,
             Err(e) => return Step::Ready(Err(e)),
         };
@@ -827,7 +927,7 @@ impl Backend for OwnBackend {
         }
         operation!(self, op, me, c, {
             let response = me
-                .native_eval(&mut c, &COMMIT_SCRIPT, &args, |rows| match rows {
+                .native_eval(&mut c, &COMMIT_SCRIPT, &mut args, |rows| match rows {
                     [tag] if *tag == b"refused" => Err(Failure::Refused),
                     [tag] if *tag == b"corrupt" => Err(Failure::Corrupt),
                     [tag, time, result] if *tag == b"applied" => Ok(Committed {
@@ -874,13 +974,13 @@ impl Backend for OwnBackend {
             return Step::Ready(Err(e));
         }
         let d = self.derived();
-        let args = eval_args(&READ_SCRIPT, |e| {
+        let mut args = eval_args(&READ_SCRIPT, |e| {
             e.arg(&d.persistent);
             e.arg(b"");
             e.arg(b"");
         });
         operation!(self, op, me, c, {
-            me.native_eval(&mut c, &READ_SCRIPT, &args, |rows| match rows {
+            me.native_eval(&mut c, &READ_SCRIPT, &mut args, |rows| match rows {
                 [tag, time, bytes] if *tag == b"values" && bytes.is_empty() => me.observation(time),
                 _ => Err(Failure::Corrupt),
             })

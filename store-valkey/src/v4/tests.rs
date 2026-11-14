@@ -661,6 +661,225 @@ fn v4_real_server_door_uses_host_connections_and_returns_persistent_metadata() {
     });
 }
 
+/// `calls=` of one `INFO commandstats` row (0 when the command has not run yet).
+fn command_calls(server: &mut Server, command: &str) -> u64 {
+    let info: String = redis::cmd("INFO")
+        .arg("commandstats")
+        .query(&mut server.conn)
+        .unwrap();
+    let row = format!("cmdstat_{command}:");
+    info.lines()
+        .find_map(|line| line.strip_prefix(row.as_str()))
+        .and_then(|fields| fields.split(',').next())
+        .and_then(|calls| calls.strip_prefix("calls="))
+        .map_or(0, |n| n.parse().unwrap())
+}
+
+/// WASTE-STORES W17 (test 8): every op sends `EVALSHA` of a script loaded once per process, never
+/// the 3.5-9.3 KB script body with `EVAL`. After `SCRIPT FLUSH` one `SCRIPT LOAD` restores it.
+#[test]
+#[ignore = "launches an isolated real Valkey; set BUSBAR_V4_TEST_TMP and BUSBAR_VALKEY_SERVER"]
+fn v4_real_server_ops_send_script_hashes_not_script_bodies() {
+    use busbar_plugin_loader::dispatch::kinds::store_v4::StoreV4;
+    use busbar_plugin_loader::dispatch::{
+        load_linked, Bind, ConnTable, DispatchConfig, Dispatcher, LinkedRow, NoSink,
+    };
+    use busbar_plugin_loader::store_v4::{Limits, LoadedPersistence};
+    let mut server = Server::start();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dispatcher = Arc::new(Dispatcher::new(
+            DispatchConfig::default(),
+            busbar_contract::services::test_caller_binding(),
+        ));
+        let conns = valkey_io::host(
+            dispatcher.conn_waker(),
+            busbar_contract::transport::EgressTrust::default(),
+        );
+        let row = LinkedRow::of_kind::<StoreV4>(
+            super::door as busbar_contract::abi::mechanism::door::DoorFn,
+        )
+        .unwrap();
+        let loaded = load_linked::<StoreV4>(
+            &row,
+            Bind {
+                instance: Arc::from("valkey-v4-script-hashes"),
+                max_inflight_cap: 64,
+                sink: Arc::new(NoSink),
+                dispatcher: dispatcher.adopter(),
+                conns: ConnTable::Host(
+                    busbar_contract::conn::admissions::AdmissionAuthority::issue(
+                        &busbar_contract::caps::KernelSeal::acquire_for_kernel(),
+                        conns.clone(),
+                        busbar_contract::secret_ref::Sugars::default(),
+                    ),
+                ),
+            },
+        )
+        .unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "url": format!("redis://127.0.0.1:{}", server.port),
+            "input_budget": 67108864,
+            "durability": "ephemeral"
+        }))
+        .unwrap();
+        let limits = Limits {
+            descriptor_bytes: 1 << 20,
+            output_items: 1 << 20,
+            output_bytes: 1 << 24,
+            decode_bytes: 1 << 25,
+        };
+        let store = LoadedPersistence::open(loaded, dispatcher.clone(), &bytes, limits)
+            .await
+            .unwrap();
+        let info = store.info();
+        let addresses = [
+            Address {
+                namespace: control::NAMESPACE.0,
+                key: control::DATASET_KEY.to_vec(),
+            },
+            Address {
+                namespace: control::NAMESPACE.0,
+                key: control::writer_key([2; 16]).to_vec(),
+            },
+        ];
+        let values = [
+            control::Dataset {
+                id: info.dataset,
+                writer_epoch: 1,
+            }
+            .encode()
+            .unwrap()
+            .to_vec(),
+            control::Writer {
+                retired_through: 0,
+                admitted_through: 1,
+            }
+            .encode()
+            .unwrap()
+            .to_vec(),
+        ];
+        let id = AttemptId {
+            dataset: info.dataset,
+            writer: [2; 16],
+            operation: [1; 16],
+            writer_epoch: 1,
+            execution_epoch: 1,
+        };
+        let initial = p::Candidate {
+            id,
+            codec: p::CANDIDATE_VERSION,
+            predicates: addresses
+                .iter()
+                .map(|a| Predicate {
+                    address: a.clone(),
+                    expected: ExpectedValue::Absent,
+                })
+                .collect(),
+            mutations: addresses
+                .into_iter()
+                .zip(values)
+                .map(|(address, value)| Mutation::Put {
+                    address,
+                    value: Secret::new(value),
+                })
+                .collect(),
+            time: None,
+            result: Secret::new(Vec::new()),
+        };
+        assert!(matches!(
+            store
+                .commit(PreparedCandidate::new(initial).unwrap())
+                .await
+                .unwrap(),
+            Decision::Applied(_)
+        ));
+        let commit = |op: u8| {
+            PreparedCandidate::new(p::Candidate {
+                id: AttemptId {
+                    operation: [op; 16],
+                    ..id
+                },
+                codec: p::CANDIDATE_VERSION,
+                predicates: Vec::new(),
+                mutations: vec![Mutation::Put {
+                    address: at(&[op]),
+                    value: Secret::new(b"v".to_vec()),
+                }],
+                time: None,
+                result: Secret::new(Vec::new()),
+            })
+            .unwrap()
+        };
+        let read = || {
+            Arc::new(p::Read {
+                dataset: info.dataset,
+                addresses: vec![at(&[3])],
+                time: None,
+            })
+        };
+        let scan = || {
+            Arc::new(p::Scan {
+                dataset: info.dataset,
+                namespace: NamespaceId([7; 16]),
+                prefix: Vec::new(),
+                after: None,
+                generation: None,
+                allow_change: false,
+                max_items: 10,
+                max_bytes: 1024,
+            })
+        };
+        // Warm every op's script once.
+        assert!(matches!(
+            store.commit(commit(2)).await.unwrap(),
+            Decision::Applied(_)
+        ));
+        store.read(read()).await.unwrap();
+        store.scan(scan()).await.unwrap();
+        let (eval, evalsha) = (
+            command_calls(&mut server, "eval"),
+            command_calls(&mut server, "evalsha"),
+        );
+        for op in 3..13 {
+            assert!(matches!(
+                store.commit(commit(op)).await.unwrap(),
+                Decision::Applied(_)
+            ));
+            store.read(read()).await.unwrap();
+            store.scan(scan()).await.unwrap();
+        }
+        assert_eq!(
+            command_calls(&mut server, "eval") - eval,
+            0,
+            "no op may send a script body"
+        );
+        assert_eq!(
+            command_calls(&mut server, "evalsha") - evalsha,
+            30,
+            "each of 10 commits, reads and scans is exactly one EVALSHA"
+        );
+        let _: () = redis::cmd("SCRIPT")
+            .arg("FLUSH")
+            .query(&mut server.conn)
+            .unwrap();
+        let load = command_calls(&mut server, "script|load");
+        assert!(matches!(
+            store.commit(commit(13)).await.unwrap(),
+            Decision::Applied(_)
+        ));
+        assert_eq!(
+            command_calls(&mut server, "script|load") - load,
+            1,
+            "a flushed script is loaded again once"
+        );
+        assert_eq!(command_calls(&mut server, "eval") - eval, 0);
+    });
+}
+
 #[test]
 #[ignore = "large admitted-range witness; isolated Valkey and explicit task tmp required"]
 fn v4_real_server_legacy_ceiling_range_uses_one_native_mset() {
@@ -1631,6 +1850,43 @@ mod encoded_oracle {
 
     const OLD_GUARD: &str = "local raw=redis.call('GET',KEYS[2]); if not raw then return redis.error_reply('V4_SOURCE_CHANGED') end local c=cjson.decode(raw); local token=ARGV[#ARGV]; table.remove(ARGV); if c.stage<4 or #c.token~=32 or string.char(unpack(c.token))~=token then return redis.error_reply('V4_SOURCE_CHANGED') end\n";
 
+    /// What each `EVALSHA` is the SHA of: the very body the old `EVAL` sent, plain and guarded.
+    #[test]
+    fn script_bodies_are_the_old_eval_sources() {
+        for (script, source) in [
+            (&CONNECT_SCRIPT, CONNECT),
+            (&READ_SCRIPT, READ),
+            (&SCAN_SCRIPT, SCAN),
+            (&COMMIT_SCRIPT, COMMIT),
+            (&GC_SCRIPT, GC),
+        ] {
+            assert_eq!(script.plain, format!("{COMMON}\n{source}"));
+            assert_eq!(script.guarded, format!("{OLD_GUARD}{COMMON}\n{source}"));
+        }
+    }
+
+    /// The SHA slot sits where [`sha_at`] says, plain and guarded, so the loaded SHA lands on it.
+    #[test]
+    fn sha_slot_is_where_it_is_filled() {
+        let b = backend();
+        let args = eval_args(&READ_SCRIPT, |e| {
+            e.arg(&b.derived().persistent);
+            e.arg(b"");
+            e.arg(b"");
+        });
+        let at = sha_at(args.argc + 4);
+        assert_eq!(
+            &args.bytes[at - 5..at + SHA_LEN + 2],
+            b"$40\r\n0000000000000000000000000000000000000000\r\n"
+        );
+        let guarded = args.guarded([1; 16], b"t");
+        let at = sha_at(args.argc + 6);
+        assert_eq!(
+            &guarded[at - 5..at + SHA_LEN + 2],
+            b"$40\r\n0000000000000000000000000000000000000000\r\n"
+        );
+    }
+
     fn guard(time: Option<TimeGuard>) -> [Vec<u8>; 2] {
         [
             time.and_then(|v| v.not_before)
@@ -1641,11 +1897,12 @@ mod encoded_oracle {
                 .unwrap_or_default(),
         ]
     }
-    /// `cmd("EVAL").arg(format!("{COMMON}\n{source}")).arg(1).arg(META).arg(args)`, encoded.
-    fn eval(source: &str, args: &[Vec<u8>]) -> Vec<u8> {
+    /// `cmd("EVALSHA").arg(SHA_SLOT).arg(1).arg(META).arg(args)`, encoded (the SHA is filled when
+    /// sent; [`script_bodies_are_the_old_eval_sources`] pins what it is the SHA of).
+    fn evalsha(args: &[Vec<u8>]) -> Vec<u8> {
         let mut all = vec![
-            b"EVAL".to_vec(),
-            format!("{COMMON}\n{source}").into_bytes(),
+            b"EVALSHA".to_vec(),
+            SHA_SLOT.to_vec(),
             b"1".to_vec(),
             META.as_bytes().to_vec(),
         ];
@@ -1654,10 +1911,10 @@ mod encoded_oracle {
         encode(&all, &mut out);
         out
     }
-    fn guarded(source: &str, id: [u8; 16], args: &[Vec<u8>], token: &[u8]) -> Vec<u8> {
+    fn guarded(id: [u8; 16], args: &[Vec<u8>], token: &[u8]) -> Vec<u8> {
         let mut all = vec![
-            b"EVAL".to_vec(),
-            format!("{OLD_GUARD}{COMMON}\n{source}").into_bytes(),
+            b"EVALSHA".to_vec(),
+            SHA_SLOT.to_vec(),
             b"2".to_vec(),
             format!("busbar:v4:bootstrap:target:{}", hex(&id)).into_bytes(),
             b"busbar:v4:bootstrap".to_vec(),
@@ -1880,7 +2137,7 @@ mod encoded_oracle {
                 let new = b.commit_eval(&prepared, info);
                 match (old, new) {
                     (Ok(old), Ok(new)) => {
-                        assert_eq!(*new.bytes, eval(COMMIT, &old));
+                        assert_eq!(*new.bytes, evalsha(&old));
                         assert_eq!(new.bytes.capacity(), new.bytes.len());
                         // Everything before the ARGV is the public command head.
                         assert!(new.bytes[..new.argv_at]
@@ -1896,8 +2153,8 @@ mod encoded_oracle {
                         assert_eq!(new.argv_strings(), old);
                         let token = [0xa5; 32];
                         assert_eq!(
-                            *new.guarded(&COMMIT_SCRIPT, [4; 16], &token),
-                            guarded(COMMIT, [4; 16], &old, &token)
+                            *new.guarded([4; 16], &token),
+                            guarded([4; 16], &old, &token)
                         );
                         checked += 1;
                     }
@@ -1933,12 +2190,9 @@ mod encoded_oracle {
                 };
                 let new = b.read_eval(&request);
                 let old = read_args(info, &request);
-                assert_eq!(*new.bytes, eval(READ, &old));
+                assert_eq!(*new.bytes, evalsha(&old));
                 assert_eq!(new.argv_strings(), old);
-                assert_eq!(
-                    *new.guarded(&READ_SCRIPT, [1; 16], b"t"),
-                    guarded(READ, [1; 16], &old, b"t")
-                );
+                assert_eq!(*new.guarded([1; 16], b"t"), guarded([1; 16], &old, b"t"));
             }
         }
         for after in [None, Some(Vec::new()), Some(b"a\0\xff".to_vec())] {
@@ -1956,7 +2210,7 @@ mod encoded_oracle {
                     };
                     let new = b.scan_eval(&request);
                     let old = scan_args(info, &request);
-                    assert_eq!(*new.bytes, eval(SCAN, &old));
+                    assert_eq!(*new.bytes, evalsha(&old));
                     assert_eq!(new.argv_strings(), old);
                 }
             }
@@ -1968,7 +2222,7 @@ mod encoded_oracle {
         });
         assert_eq!(
             *clock.bytes,
-            eval(READ, &[persistent(info), Vec::new(), Vec::new()])
+            evalsha(&[persistent(info), Vec::new(), Vec::new()])
         );
         let base = prefix(info);
         let connect = eval_args(&CONNECT_SCRIPT, |e| {
@@ -1977,34 +2231,28 @@ mod encoded_oracle {
         });
         assert_eq!(
             *connect.bytes,
-            eval(CONNECT, &[persistent(info), base.as_bytes().to_vec()])
+            evalsha(&[persistent(info), base.as_bytes().to_vec()])
         );
         let writer = [2; 16];
         let address = record(&base, control::NAMESPACE.0, &control::writer_key(writer));
         let gc = b.gc_eval(writer, 5);
         assert_eq!(
             *b.writer_read_eval(writer).bytes,
-            eval(
-                READ,
-                &[
-                    persistent(info),
-                    Vec::new(),
-                    Vec::new(),
-                    address.as_bytes().to_vec()
-                ]
-            )
+            evalsha(&[
+                persistent(info),
+                Vec::new(),
+                Vec::new(),
+                address.as_bytes().to_vec()
+            ])
         );
         assert_eq!(
             *gc.bytes,
-            eval(
-                GC,
-                &[
-                    persistent(info),
-                    address.into_bytes(),
-                    5_u64.to_le_bytes().to_vec(),
-                    format!("{base}o:{}:", hex(&writer)).into_bytes(),
-                ]
-            )
+            evalsha(&[
+                persistent(info),
+                address.into_bytes(),
+                5_u64.to_le_bytes().to_vec(),
+                format!("{base}o:{}:", hex(&writer)).into_bytes(),
+            ])
         );
     }
 }
