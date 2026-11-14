@@ -1,6 +1,7 @@
 -- Fixed header: metadata, prefix, dataset id, receipt key, fingerprint,
 -- execution epoch, writer epoch, root address, writer address, lower, upper,
--- bootstrap-shape flag, result, control record prefix, generation record prefix.
+-- bootstrap-shape flag, result, control record prefix, generation record prefix, import
+-- record prefix (records Initialize's emptiness proof does not count).
 -- Then predicate count + (physical address, expected live-tagged bytes), mutation
 -- count + (kind,physical address/prefix,value or exact physical key length,namespace).
 local receipt=get(ARGV[4])
@@ -15,7 +16,7 @@ local root=live(ARGV[8]); local registered=live(ARGV[9])
 if registered and not writer(registered) then return {'corrupt'} end
 local bootstrap=false
 if not root then
-    if ARGV[12]=='1' and empty(ARGV[2]..'r:*') and empty(ARGV[2]..'o:*') then bootstrap=true
+    if ARGV[12]=='1' and empty(ARGV[2]..'r:*',ARGV[16]) and empty(ARGV[2]..'o:*') then bootstrap=true
     else return {'expired',now()} end
 else
     if not dataset(root,ARGV[3]) then return {'corrupt'} end
@@ -25,7 +26,7 @@ else
 end
 local n=now()
 if not permits(n,ARGV[10],ARGV[11]) then return {'time',n} end
-local i=16; local predicates={}; local np=tonumber(ARGV[i]); i=i+1
+local i=17; local predicates={}; local np=tonumber(ARGV[i]); i=i+1
 for p=1,np do
     local k,e=ARGV[i],ARGV[i+1]; i=i+2
     predicates[k]=e

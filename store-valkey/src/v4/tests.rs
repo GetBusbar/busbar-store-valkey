@@ -1698,6 +1698,7 @@ mod encoded_oracle {
             source.result.expose_own(&b.0.owner).clone(),
             record_prefix(&base, control::NAMESPACE.0).into_bytes(),
             record_prefix(&base, control::GENERATION_NAMESPACE.0).into_bytes(),
+            record_prefix(&base, control::IMPORT_NAMESPACE.0).into_bytes(),
             source.predicates.len().to_string().into_bytes(),
         ];
         for item in &source.predicates {
@@ -2007,4 +2008,47 @@ mod encoded_oracle {
             )
         );
     }
+}
+
+/// FIRST-START-TAKEOVER §2.9 (b), T17's store half: records in MIGRATE-ON-BOOT's import namespace
+/// (written by this store's migrate before admission) do not make the dataset non-empty for
+/// Initialize, and survive it untouched, across several SCAN pages; a record in any other
+/// namespace still refuses it.
+#[test]
+#[ignore = "launches an isolated real Valkey; set BUSBAR_V4_TEST_TMP and BUSBAR_VALKEY_SERVER"]
+fn v4_real_server_import_records_do_not_block_initialize() {
+    const IMPORT: [u8; 16] = *b"busbar.import.r0";
+    const ROWS: u32 = 4096;
+    let mut s = Server::start();
+    let b = backend();
+    let info = b.info();
+    let base = prefix(info);
+    s.eval(CONNECT, &[persistent(info), base.as_bytes().to_vec()]);
+    for row in 0..ROWS {
+        s.set(
+            &record(&base, IMPORT, &row.to_be_bytes()),
+            &[&[1][..], &row.to_le_bytes()[..]].concat(),
+        );
+    }
+    let started = Instant::now();
+    assert_eq!(apply(&mut s, &b, &bootstrap(&b))[0], b"applied");
+    println!(
+        "Initialize over {ROWS} import records took {:?}",
+        started.elapsed()
+    );
+    for row in [0, ROWS / 2, ROWS - 1] {
+        assert_eq!(
+            s.get(&record(&base, IMPORT, &row.to_be_bytes())),
+            Some([&[1][..], &row.to_le_bytes()[..]].concat()),
+            "import record {row} survives Initialize"
+        );
+    }
+
+    let mut other = Server::start();
+    let o = backend();
+    let info = o.info();
+    let base = prefix(info);
+    other.eval(CONNECT, &[persistent(info), base.as_bytes().to_vec()]);
+    other.set(&record(&base, *b"busbar.kit.other", b"row"), b"\x01r");
+    assert_ne!(apply(&mut other, &o, &bootstrap(&o))[0], b"applied");
 }

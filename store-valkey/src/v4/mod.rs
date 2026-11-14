@@ -538,6 +538,8 @@ impl OwnBackend {
             e.arg(source.result.expose_own(owner));
             record_prefix_arg(e, base, &control::NAMESPACE.0);
             record_prefix_arg(e, base, &control::GENERATION_NAMESPACE.0);
+            // Initialize's emptiness proof counts every record `control::counts_toward_empty` counts.
+            record_prefix_arg(e, base, &control::IMPORT_NAMESPACE.0);
             e.bulk(&[Part::Dec(source.predicates.len() as u64)]);
             for item in &source.predicates {
                 record_arg(e, base, &item.address.namespace, &item.address.key);
