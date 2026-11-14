@@ -368,8 +368,8 @@ impl OwnBackend {
         candidate: &PreparedCandidate<Own>,
         info: BackendInfo,
     ) -> Result<zeroize::Zeroizing<Vec<Vec<u8>>>, Failure> {
+        // PreparedCandidate::new validated it once (LINT-RULES R26).
         let source = candidate.candidate();
-        source.validate().map_err(|_| Failure::Refused)?;
         let base = prefix(info);
         let id = source.id;
         let bounds = guard(source.time);
@@ -385,7 +385,7 @@ impl OwnBackend {
             record(&base, control::NAMESPACE.0, &control::writer_key(id.writer)).into_bytes(),
             bounds[0].clone(),
             bounds[1].clone(),
-            if control::initialization(source, info.dataset) {
+            if control::initialization(candidate, info.dataset) {
                 b"1".to_vec()
             } else {
                 b"0".to_vec()
