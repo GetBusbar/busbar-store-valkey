@@ -459,8 +459,8 @@ impl OwnBackend {
         anchor
             .try_reserve_exact(run_id.len() + 4)
             .map_err(|_| l::Error::Bounds)?;
-        anchor.extend_from_slice(&run_id);
-        anchor.extend_from_slice(&db.to_le_bytes());
+        busbar_contract::secure::append(&mut anchor, &run_id);
+        busbar_contract::secure::append(&mut anchor, &db.to_le_bytes());
         let anchor = archive::digest(&anchor);
         let catalogue = layout(db, physical, databases, &engine)?;
         let catalogue_digest = archive::digest(&catalogue.native_layout);
@@ -1074,7 +1074,7 @@ impl OwnBackend {
             if same_instance && old.client == client {
                 if let Some(owned) = own_token {
                     token.clear();
-                    token.extend_from_slice(&owned);
+                    busbar_contract::secure::append(&mut token, &owned);
                 } else {
                     return Err(l::Error::Busy);
                 };

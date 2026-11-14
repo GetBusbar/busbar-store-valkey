@@ -208,7 +208,7 @@ impl Snapshot {
             .try_reserve_exact(self.counts.len() * 8)
             .map_err(|_| l::Error::Bounds)?;
         for count in &self.counts {
-            counts.extend_from_slice(&count.to_le_bytes());
+            busbar_contract::secure::append(&mut counts, &count.to_le_bytes());
         }
         let layout = legacy_row::encode::<Own>(
             &[

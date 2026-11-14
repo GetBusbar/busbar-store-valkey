@@ -493,17 +493,19 @@ impl OwnBackend {
         ));
         args.arg(source.predicates.len());
         for item in &source.predicates {
-            args.bulk_fmt(format_args!(
-                "{base}r:{}:{}",
-                Hex(&item.address.namespace),
-                Hex(&item.address.key)
-            ));
-            match &item.expected {
-                ExpectedValue::Absent => args.bulk(&[0]),
-                ExpectedValue::Exact(v) => args.bulk_parts(&[&[1], v.expose_own(&self.0.owner)]),
-            }
+            busbar_contract::secure::push(
+                &mut args,
+                record(&base, item.address.namespace, &item.address.key).into_bytes(),
+            );
+            busbar_contract::secure::push(
+                &mut args,
+                match &item.expected {
+                    ExpectedValue::Absent => vec![0],
+                    ExpectedValue::Exact(v) => [&[1_u8][..], v.expose_own(&self.0.owner)].concat(),
+                },
+            );
         }
-        args.arg(source.mutations.len());
+        busbar_contract::secure::push(&mut args, source.mutations.len().to_string().into_bytes());
         for item in &source.mutations {
             match item {
                 Mutation::Put { address, value } => {
@@ -541,6 +543,9 @@ impl OwnBackend {
                     args.arg(bytes);
                     args.bulk_fmt(format_args!("{}", Hex(&namespace.0)));
                 }
+            };
+            for arg in [kind, key.into_bytes(), value, hex(&namespace).into_bytes()] {
+                busbar_contract::secure::push(&mut args, arg);
             }
         }
         Ok(args)

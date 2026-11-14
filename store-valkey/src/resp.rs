@@ -1264,8 +1264,14 @@ impl Conn {
         }
     }
 
-    async fn send(&mut self, command: &[u8]) -> RedisResult<()> {
-        self.wire.write_all(command).await.map_err(|e| {
+    async fn send<C: AsRef<[Vec<u8>]>>(&mut self, cmds: &[C]) -> RedisResult<()> {
+        let needed: usize = cmds.iter().map(|c| encode_len(c.as_ref())).sum();
+        // Its final size up front: the wiping buffer never grows (LINT-RULES LR-117).
+        let mut out = zeroize::Zeroizing::new(Vec::with_capacity(needed));
+        for c in cmds {
+            encode(c.as_ref(), &mut out);
+        }
+        self.wire.write_all(&out).await.map_err(|e| {
             self.wire.discard();
             RedisError::io(&e)
         })
@@ -1507,7 +1513,7 @@ impl Conn {
         while bytes.len() < count {
             self.wire.input(|input| {
                 let take = (count - bytes.len()).min(input.len());
-                bytes.extend_from_slice(&input[..take]);
+                busbar_contract::secure::append(&mut bytes, &input[..take]);
                 input.drain(..take);
             });
             if bytes.len() == count {
