@@ -223,37 +223,6 @@ checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 [[package]]
 name = "busbar-contract"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar?rev=0c9e61af5c56bd8f3e4e4fd75bfcc7130dfc8a88#0c9e61af5c56bd8f3e4e4fd75bfcc7130dfc8a88"
-dependencies = [
- "async-trait",
- "aws-lc-sys",
- "base64 0.22.1",
- "bytes",
- "futures",
- "getrandom 0.3.4",
- "hex",
- "http",
- "idna",
- "indexmap",
- "libc",
- "memchr",
- "num-bigint",
- "ring",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "sha2 0.10.9",
- "smallvec",
- "tracing",
- "tracing-core",
- "tracing-log",
- "windows-sys 0.61.2",
- "zeroize",
-]
-
-[[package]]
-name = "busbar-contract"
-version = "1.6.0"
 source = "git+https://github.com/GetBusbar/busbar?rev=7aeb81c0e5da9c3cf517a051224e926a83604663#7aeb81c0e5da9c3cf517a051224e926a83604663"
 dependencies = [
  "async-trait",
@@ -289,7 +258,7 @@ source = "git+https://github.com/GetBusbar/busbar?rev=7aeb81c0e5da9c3cf517a05122
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
- "busbar-contract 1.6.0 (git+https://github.com/GetBusbar/busbar?rev=facf98d8b6d5cc589315327130b0a3faf621c653)",
+ "busbar-contract",
  "busbar-kernel",
  "busbar-kernel-egress",
  "busbar-plugin-loader",
@@ -324,7 +293,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bumpalo",
- "busbar-contract 1.6.0 (git+https://github.com/GetBusbar/busbar?rev=facf98d8b6d5cc589315327130b0a3faf621c653)",
+ "busbar-contract",
  "busbar-kernel-audit",
  "busbar-kernel-breaker",
  "busbar-kernel-egress",
@@ -365,7 +334,7 @@ name = "busbar-kernel-audit"
 version = "1.6.0"
 source = "git+https://github.com/GetBusbar/busbar?rev=7aeb81c0e5da9c3cf517a051224e926a83604663#7aeb81c0e5da9c3cf517a051224e926a83604663"
 dependencies = [
- "busbar-contract 1.6.0 (git+https://github.com/GetBusbar/busbar?rev=facf98d8b6d5cc589315327130b0a3faf621c653)",
+ "busbar-contract",
  "ed25519-dalek",
  "ring",
  "serde_json",
@@ -377,7 +346,7 @@ name = "busbar-kernel-breaker"
 version = "1.6.0"
 source = "git+https://github.com/GetBusbar/busbar?rev=7aeb81c0e5da9c3cf517a051224e926a83604663#7aeb81c0e5da9c3cf517a051224e926a83604663"
 dependencies = [
- "busbar-contract 1.6.0 (git+https://github.com/GetBusbar/busbar?rev=facf98d8b6d5cc589315327130b0a3faf621c653)",
+ "busbar-contract",
 ]
 
 [[package]]
@@ -385,7 +354,7 @@ name = "busbar-kernel-egress"
 version = "1.6.0"
 source = "git+https://github.com/GetBusbar/busbar?rev=7aeb81c0e5da9c3cf517a051224e926a83604663#7aeb81c0e5da9c3cf517a051224e926a83604663"
 dependencies = [
- "busbar-contract 1.6.0 (git+https://github.com/GetBusbar/busbar?rev=facf98d8b6d5cc589315327130b0a3faf621c653)",
+ "busbar-contract",
  "busbar-kernel-breaker",
 ]
 
@@ -394,7 +363,7 @@ name = "busbar-kernel-identity"
 version = "1.6.0"
 source = "git+https://github.com/GetBusbar/busbar?rev=7aeb81c0e5da9c3cf517a051224e926a83604663#7aeb81c0e5da9c3cf517a051224e926a83604663"
 dependencies = [
- "busbar-contract 1.6.0 (git+https://github.com/GetBusbar/busbar?rev=facf98d8b6d5cc589315327130b0a3faf621c653)",
+ "busbar-contract",
  "hex",
  "ring",
 ]
@@ -404,7 +373,7 @@ name = "busbar-kernel-ledger"
 version = "1.6.0"
 source = "git+https://github.com/GetBusbar/busbar?rev=7aeb81c0e5da9c3cf517a051224e926a83604663#7aeb81c0e5da9c3cf517a051224e926a83604663"
 dependencies = [
- "busbar-contract 1.6.0 (git+https://github.com/GetBusbar/busbar?rev=facf98d8b6d5cc589315327130b0a3faf621c653)",
+ "busbar-contract",
  "serde",
 ]
 
@@ -413,7 +382,7 @@ name = "busbar-kernel-wal"
 version = "1.6.0"
 source = "git+https://github.com/GetBusbar/busbar?rev=7aeb81c0e5da9c3cf517a051224e926a83604663#7aeb81c0e5da9c3cf517a051224e926a83604663"
 dependencies = [
- "busbar-contract 1.6.0 (git+https://github.com/GetBusbar/busbar?rev=facf98d8b6d5cc589315327130b0a3faf621c653)",
+ "busbar-contract",
  "ring",
 ]
 
@@ -423,7 +392,7 @@ version = "1.6.0"
 source = "git+https://github.com/GetBusbar/busbar?rev=7aeb81c0e5da9c3cf517a051224e926a83604663#7aeb81c0e5da9c3cf517a051224e926a83604663"
 dependencies = [
  "arc-swap",
- "busbar-contract 1.6.0 (git+https://github.com/GetBusbar/busbar?rev=facf98d8b6d5cc589315327130b0a3faf621c653)",
+ "busbar-contract",
  "ed25519-dalek",
  "flate2",
  "futures",
@@ -445,7 +414,7 @@ dependencies = [
 name = "busbar-store-valkey"
 version = "1.6.0"
 dependencies = [
- "busbar-contract 1.6.0 (git+https://github.com/GetBusbar/busbar?rev=facf98d8b6d5cc589315327130b0a3faf621c653)",
+ "busbar-contract",
  "busbar-core-connector",
  "busbar-plugin-loader",
  "busbar-transport-tcp",
@@ -467,7 +436,7 @@ name = "busbar-store-valkey-plugin"
 version = "1.6.0"
 dependencies = [
  "base64 0.22.1",
- "busbar-contract 1.6.0 (git+https://github.com/GetBusbar/busbar?rev=facf98d8b6d5cc589315327130b0a3faf621c653)",
+ "busbar-contract",
  "busbar-core-connector",
  "busbar-plugin-loader",
  "busbar-store-valkey",
@@ -485,9 +454,9 @@ dependencies = [
 [[package]]
 name = "busbar-transport-tcp"
 version = "1.6.0"
-source = "git+https://github.com/GetBusbar/busbar-transport-tcp?rev=86e640a36c57ea7739f3074add260fe824aa7256#86e640a36c57ea7739f3074add260fe824aa7256"
+source = "git+https://github.com/GetBusbar/busbar-transport-tcp?rev=35c4d0c482a26a9f3fa58f1875a54c487e4ef556#35c4d0c482a26a9f3fa58f1875a54c487e4ef556"
 dependencies = [
- "busbar-contract 1.6.0 (git+https://github.com/GetBusbar/busbar?rev=87b5d5fa1042d26aa1fcfece65f036fe8ee254ec)",
+ "busbar-contract",
 ]
 
 [[package]]
@@ -2089,19 +2058,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_yaml_ng"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b4db627b98b36d4203a7b458cf3573730f2bb591b28871d916dfa9efabfd41f"
-dependencies = [
- "indexmap",
- "itoa",
- "ryu",
- "serde",
- "unsafe-libyaml",
-]
-
-[[package]]
 name = "sha1_smol"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2561,12 +2517,6 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
-
-[[package]]
-name = "unsafe-libyaml"
-version = "0.2.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"
