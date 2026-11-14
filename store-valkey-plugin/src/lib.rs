@@ -37,10 +37,6 @@ pub use busbar_store_valkey::{door, MACRO_DOOR};
         clippy::allow_attributes_without_reason
     )
 )]
-#[expect(
-    unsafe_code,
-    reason = "the macro's #[unsafe(no_mangle)] symbol is the one exemption"
-)]
 mod exported {
     busbar_contract::export_door!(busbar_store_valkey::door);
 }
