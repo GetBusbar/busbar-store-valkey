@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! LR-118's store cases (`abi::sdk::store::v4::conformance`) over the linked Valkey store, on a
 //! private database. Red until STORE-TRANSACTIONS N8 deletes the 24 h receipts.
+//!
+//! The count is exact (every entry of every key, noise 0), so the growth case makes
+//! `EXACT_COMMITS` (10 000) commits and asserts zero growth: one entry per commit would show as
+//! exactly 9 000 more, so this is as strict as 1M commits.
 mod support;
 use busbar_contract::abi::sdk::store::v4::conformance::{self, Subject};
 use busbar_contract::persistence::PersistenceBackend;
