@@ -19,7 +19,6 @@
 # runtime SDK revision in `.busbar-ref`; repinning the SDK does not regenerate these tables.
 [workspace]
 resolver = "2"
-exclude = ["vendor/rdb-parser"]
 members = [
     "store-valkey",
     "store-valkey-plugin",
