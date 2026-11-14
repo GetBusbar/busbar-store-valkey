@@ -33,6 +33,10 @@ serde = { workspace = true }
 # The upstream driver's URL reading (1.5.5 parsed the store's URL with it): pure parsing, no socket.
 url = { workspace = true }
 zeroize = { workspace = true }
+# Lower-case hex of binary key components and the historical decoder (ladder S22).
+hex = { workspace = true }
+# URL userinfo percent-decoding (ladder S21).
+percent-encoding = { workspace = true }
 # Parser-only upstream source plus bounded strict-profile/byte-custody fixes;
 # provenance and baseline hashes live beside the maintained dependency patch.
 rdb-parser = { path = "../vendor/rdb-parser" }

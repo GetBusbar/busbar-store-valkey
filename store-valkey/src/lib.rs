@@ -34,37 +34,17 @@ pub(crate) type TransportResult<T> = Result<T, TransportError>;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const KEPT_CONNECTIONS: usize = 8;
 
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-
-/// Lower-case hex of `bytes` — the collision-free spelling of a caller-supplied component inside a
+/// Lower-case hex of `bytes`: the collision-free spelling of a caller-supplied component inside a
 /// key or field name (hex contains no separator character).
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push(char::from(HEX_DIGITS[usize::from(b >> 4)]));
-        out.push(char::from(HEX_DIGITS[usize::from(b & 15)]));
-    }
-    out
-}
+pub(crate) use hex::encode as hex;
 
-/// Percent-decode public URL components (the upstream driver's username reading).
+/// Percent-decode public URL components (the upstream driver's username reading): a `%` not
+/// followed by two hex digits stays literal; bytes that are not UTF-8 refuse.
 fn percent_decode_utf8(s: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut bytes = s.bytes();
-    while let Some(b) = bytes.next() {
-        if b == b'%' {
-            let mut rest = bytes.clone();
-            if let (Some(h), Some(l)) = (rest.next(), rest.next()) {
-                if let (Some(h), Some(l)) = ((h as char).to_digit(16), (l as char).to_digit(16)) {
-                    out.push((h * 16 + l) as u8);
-                    bytes = rest;
-                    continue;
-                }
-            }
-        }
-        out.push(b);
-    }
-    String::from_utf8(out).ok()
+    percent_encoding::percent_decode_str(s)
+        .decode_utf8()
+        .ok()
+        .map(std::borrow::Cow::into_owned)
 }
 
 /// What the store connects to, parsed once from its settings' URL.

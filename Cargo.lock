@@ -416,6 +416,8 @@ dependencies = [
  "busbar-plugin-loader",
  "busbar-transport-tcp",
  "getrandom 0.3.4",
+ "hex",
+ "percent-encoding",
  "rcgen",
  "rdb-parser",
  "redis",

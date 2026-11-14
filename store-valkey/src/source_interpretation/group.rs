@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 //! Physical ownership groups, including their native secondary memberships.
-use super::{decode as valkey, hex, Error, Own};
+use super::{decode as valkey, Error, Own};
 use busbar_contract::{
     persistence::{
         legacy_row::{self, Cell, Row},
