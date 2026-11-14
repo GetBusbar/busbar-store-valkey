@@ -305,16 +305,16 @@ fn linked_and_dropped_preserve_every_primitive_operation() {
                 }],
             );
             assert!(matches!(
-                backend.commit(candidate.clone()).await.unwrap(),
+                backend.commit_for_test(candidate.clone()).await.unwrap(),
                 p::Decision::Applied(_)
             ));
             assert!(matches!(
-                backend.commit(candidate).await.unwrap(),
+                backend.commit_for_test(candidate).await.unwrap(),
                 p::Decision::Applied(_)
             ));
             assert!(matches!(
                 backend
-                    .commit(prepared(
+                    .commit_for_test(prepared(
                         info,
                         2,
                         vec![],
@@ -339,7 +339,7 @@ fn linked_and_dropped_preserve_every_primitive_operation() {
             assert_eq!(page.rows[0].0, address);
             assert!(matches!(
                 backend
-                    .commit(prepared(
+                    .commit_for_test(prepared(
                         info,
                         3,
                         vec![p::Predicate {
@@ -354,7 +354,7 @@ fn linked_and_dropped_preserve_every_primitive_operation() {
             ));
             assert!(matches!(
                 backend
-                    .commit(prepared(
+                    .commit_for_test(prepared(
                         info,
                         4,
                         vec![],
@@ -592,4 +592,25 @@ fn both_actual_valkey_images_complete_a_successful_minimal_lifecycle() {
             assert_eq!(first() - before_close, 1, "exactly one CLOSE");
         }
     });
+}
+
+/// Core's `PersistenceBackend::commit` takes a `CommitKey` (LINT-RULES R9): a test that drives
+/// the loaded backend directly commits with the dev-only test key.
+trait CommitForTest {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision>;
+}
+
+impl<T: busbar_contract::persistence::PersistenceBackend + ?Sized> CommitForTest for T {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision> {
+        self.commit(
+            candidate,
+            busbar_contract::persistence::CommitKey::for_tests(),
+        )
+    }
 }

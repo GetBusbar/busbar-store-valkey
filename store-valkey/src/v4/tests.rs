@@ -639,11 +639,11 @@ fn v4_real_server_door_uses_host_connections_and_returns_persistent_metadata() {
         let values=[control::Dataset{id:info.dataset,writer_epoch:1}.encode().unwrap().to_vec(),control::Writer{retired_through:0,admitted_through:1}.encode().unwrap().to_vec()];
         let id=AttemptId{dataset:info.dataset,writer:[2;16],operation:[1;16],writer_epoch:1,execution_epoch:1};
         let initial=p::Candidate{id,codec:p::CANDIDATE_VERSION,predicates:addresses.iter().map(|a|Predicate{address:a.clone(),expected:ExpectedValue::Absent}).collect(),mutations:addresses.into_iter().zip(values).map(|(address,value)|Mutation::Put{address,value:Secret::new(value)}).collect(),time:None,result:Secret::new(Vec::new())};
-        assert!(matches!(store.commit(PreparedCandidate::new(initial).unwrap()).await.unwrap(),Decision::Applied(_)));
+        assert!(matches!(store.commit_for_test(PreparedCandidate::new(initial).unwrap()).await.unwrap(),Decision::Applied(_)));
         let c=p::Candidate{id:AttemptId{operation:[3;16],..id},codec:p::CANDIDATE_VERSION,predicates:Vec::new(),mutations:vec![Mutation::Put{address:at(b"host"),value:Secret::new(b"through connector".to_vec())}],time:None,result:Secret::new(b"result".to_vec())};
         let c=PreparedCandidate::new(c).unwrap();
-        assert!(matches!(store.commit(c.clone()).await.unwrap(),Decision::Applied(_)));
-        assert!(matches!(store.commit(c).await.unwrap(),Decision::Applied(_)));
+        assert!(matches!(store.commit_for_test(c.clone()).await.unwrap(),Decision::Applied(_)));
+        assert!(matches!(store.commit_for_test(c).await.unwrap(),Decision::Applied(_)));
         let read=store.read(Arc::new(p::Read{dataset:info.dataset,addresses:vec![at(b"host"),at(b"absent")],time:None})).await.unwrap();
         assert!(matches!(read,ReadResult::Values{values,..} if values.len()==2 && values[0].is_some() && values[1].is_none()));
         let scan=store.scan(Arc::new(p::Scan{dataset:info.dataset,namespace:NamespaceId([7;16]),prefix:Vec::new(),after:None,generation:None,allow_change:false,max_items:10,max_bytes:1024})).await.unwrap();
@@ -1077,7 +1077,7 @@ fn native_bootstrap_lifecycle(resume: bool, large: bool, broad: bool) {
                 Mutation::Put{address:writer,value:Secret::new(control::Writer{retired_through:0,admitted_through:1}.encode().unwrap().to_vec())}],
             time:None,result:Secret::new(Vec::new()),
         }).unwrap();
-        let initial_result=target.commit(initial).await.unwrap();
+        let initial_result=target.commit_for_test(initial).await.unwrap();
         assert!(matches!(initial_result,Decision::Applied(_)),"native initialization decision: {initial_result:?}");
         let activation=native_checkpoint(target.as_ref(),2,b"activated",l::CompletionPhase::Activation).await;
         let finished=prepared.bootstrap(Arc::new(l::Request::Finish{upgrade:upgrade.reference.clone(),activation_receipt:activation.clone()})).await.unwrap();
@@ -1338,7 +1338,7 @@ async fn native_checkpoint(
     .unwrap();
     let fingerprint = candidate.fingerprint();
     assert!(matches!(
-        backend.commit(candidate).await.unwrap(),
+        backend.commit_for_test(candidate).await.unwrap(),
         Decision::Applied(_)
     ));
     p::lifecycle::ActivationReceipt {
@@ -1620,5 +1620,26 @@ fn assert_native_unrelated_writes(conn: &mut redis::Connection) {
                 panic!("unrelated read/write script refused for {key:?}: {error}")
             });
         assert_eq!(retained, value);
+    }
+}
+
+/// Core's `PersistenceBackend::commit` takes a `CommitKey` (LINT-RULES R9): a test that drives
+/// the loaded backend directly commits with the dev-only test key.
+trait CommitForTest {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision>;
+}
+
+impl<T: busbar_contract::persistence::PersistenceBackend + ?Sized> CommitForTest for T {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision> {
+        self.commit(
+            candidate,
+            busbar_contract::persistence::CommitKey::for_tests(),
+        )
     }
 }
