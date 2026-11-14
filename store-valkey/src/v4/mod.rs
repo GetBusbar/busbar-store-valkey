@@ -454,12 +454,19 @@ impl OwnBackend {
         info: BackendInfo,
     ) -> Result<Args, Failure> {
         let source = candidate.candidate();
-        source.validate().map_err(|_| Failure::Refused)?;
-        let base = Prefix(info.dataset.0);
+        // PreparedCandidate::new validated it once (LINT-RULES R26).
+        let derived;
+        let d = if self.0.info.get() == Some(&info) {
+            self.derived()
+        } else {
+            derived = Derived::of(info);
+            &derived
+        };
+        let base = &*d.prefix;
         let id = source.id;
         let (not_before, not_before_len) = bound(source.time.and_then(|v| v.not_before));
         let (before, before_len) = bound(source.time.and_then(|v| v.before));
-        let initialization: &[u8] = if control::initialization(source, info.dataset) {
+        let initialization: &[u8] = if control::initialization(candidate, info.dataset) {
             b"1"
         } else {
             b"0"
