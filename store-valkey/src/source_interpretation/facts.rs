@@ -90,6 +90,10 @@ fn identity(
         }
         // Valkey stored no creation instant for a denial. Canonical zero is
         // the explicit unstamped legacy discriminator, not an invented time.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a migrated denial owns its subject and reason"
+        )]
         return Ok(vec![HistoricalFact::Denial {
             subject: subject.to_owned(),
             reason: reason.to_owned(),
@@ -97,6 +101,7 @@ fn identity(
         }]);
     }
     let mut owner = None;
+    // busbar:expect(bp::fresh_buffer, reason = "boot: a migrated key gathers its credentials once")
     let mut credentials = Vec::<CredentialSecret>::new();
     let mut key_member = None;
     let mut key_revision = None;
@@ -175,14 +180,27 @@ fn identity(
     {
         return Err(l::Error::Corrupt);
     }
+    // busbar:expect(bp::fresh_buffer, reason = "boot: a migrated key's facts are gathered once")
     let mut facts = Vec::with_capacity(credentials.len() + 1);
     for credential in &credentials {
         let meta = &credential.meta;
         if meta.key_id != owner.id {
             return Err(l::Error::Corrupt);
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a migrated credential's slot index is named once, to check it"
+        )]
         let slot = format!("{}:{}", meta.kind, meta.slot);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a migrated credential's pointer is named once, to check it"
+        )]
         let pointer = format!("{}:{}:{}", meta.key_id, meta.kind, meta.slot);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a migrated credential's public index is named once, to check it"
+        )]
         let public = format!("busbar:cred:pub:{}:{}", meta.kind, meta.public_id);
         if !slots.remove(slot.as_str())
             || ids.remove(meta.id.as_str()) != Some(pointer.as_bytes())
@@ -192,6 +210,10 @@ fn identity(
             return Err(l::Error::Corrupt);
         }
         revisions.remove(pointer.as_str());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a migrated credential owns its envelope"
+        )]
         facts.push(HistoricalFact::Credential {
             meta: meta.clone(),
             envelope: Secret::held(credential.secret.as_bytes().to_vec()),
@@ -235,6 +257,10 @@ fn accounting(
         let (bucket, window) = rest.rsplit_once(':').ok_or(l::Error::Corrupt)?;
         let window = window.parse::<u64>().map_err(|_| l::Error::Corrupt)?;
         let ledger = valkey::usage(layout.profile, &group.values).map_err(fail)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a migrated usage ledger owns its bucket name"
+        )]
         return Ok(vec![HistoricalFact::Usage {
             bucket: bucket.to_owned(),
             window,
@@ -290,6 +316,10 @@ fn check_meter_identity(
     row: &busbar_contract::records::MeteringRow,
     profile: valkey::Profile,
 ) -> Result<(), l::Error> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: a migrated metering row names its key prefix once, to check it"
+    )]
     let prefix = format!("busbar:metering:{bucket}:");
     let rest = text(key)?.strip_prefix(&prefix).ok_or(l::Error::Corrupt)?;
     let mut fields = vec![String::new()];
@@ -443,21 +473,28 @@ pub(super) fn interpret(
     match family {
         HistoricalFamily::Identity => identity(layout, cells, bounds),
         HistoricalFamily::Accounting => accounting(layout, cells, bounds),
-        HistoricalFamily::Audit => cells
-            .iter()
-            .map(|cell| {
-                if cell.database != layout.source_db
-                    || cell.kind != Kind::SortedSet
-                    || cell.key != b"busbar:audit"
-                    || cell.expires_at_ms.is_some()
-                {
-                    return Err(l::Error::Corrupt);
-                }
-                valkey::audit(cell.position)
-                    .map(HistoricalFact::Audit)
-                    .map_err(fail)
-            })
-            .collect(),
+        HistoricalFamily::Audit => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: a migrated audit log's entries are gathered once"
+            )]
+            let audit: Result<Vec<Fact>, l::Error> = cells
+                .iter()
+                .map(|cell| {
+                    if cell.database != layout.source_db
+                        || cell.kind != Kind::SortedSet
+                        || cell.key != b"busbar:audit"
+                        || cell.expires_at_ms.is_some()
+                    {
+                        return Err(l::Error::Corrupt);
+                    }
+                    valkey::audit(cell.position)
+                        .map(HistoricalFact::Audit)
+                        .map_err(fail)
+                })
+                .collect();
+            audit
+        }
         HistoricalFamily::Archival => archival(layout, cells, bounds),
         HistoricalFamily::Evidence => Err(l::Error::Corrupt),
     }
@@ -481,6 +518,10 @@ fn archival(
             return Err(l::Error::UnsupportedFormat);
         }
         let receipt = receipt_group(cells, bounds)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a migrated receipt owns its body"
+        )]
         return Ok(vec![HistoricalFact::Receipt {
             operation: receipt.operation,
             body: Secret::held(receipt.body.to_vec()),
@@ -527,6 +568,10 @@ fn archival(
         if index.as_ref().map(|(s, k)| (s.as_str(), *k)) != Some((schema.as_str(), key)) {
             return Err(l::Error::Corrupt);
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a migrated record owns its key and value"
+        )]
         return Ok(vec![HistoricalFact::Record {
             schema,
             key: Secret::held(key.to_vec()),
@@ -548,6 +593,10 @@ fn archival(
             (false, true) => Some(false),
             (false, false) => return Err(l::Error::Corrupt),
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a migrated history entry owns its body"
+        )]
         return Ok(vec![HistoricalFact::History {
             kind,
             id: sidecar.id,
@@ -559,6 +608,7 @@ fn archival(
             append,
         }]);
     }
+    // busbar:expect(bp::fresh_buffer, reason = "boot: a migrated identity group's facts are gathered once")
     let mut facts = Vec::new();
     for cell in cells {
         let key = text(cell.key)?;
@@ -649,6 +699,10 @@ fn archival(
                         return Err(l::Error::Corrupt);
                     }
                 }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "boot: a migrated token owns its value"
+                )]
                 facts.push(HistoricalFact::Token {
                     kind,
                     token: Secret::held(token.to_vec()),

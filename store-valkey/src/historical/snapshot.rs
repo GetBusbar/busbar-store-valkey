@@ -72,8 +72,22 @@ fn parser_error(error: rdb_parser::RdbError) -> l::Error {
         _ => l::Error::Corrupt,
     }
 }
-pub(crate) fn chunk_key(id: l::Id, index: u64) -> String {
-    format!("busbar:v4:bootstrap:rdb:{}:{index}", crate::hex(&id))
+/// A snapshot chunk's key, `busbar:v4:bootstrap:rdb:<upgrade hex>:<index>`, written straight into
+/// the command that names it.
+pub(crate) struct ChunkKey(l::Id, u64);
+
+impl crate::resp::ToArgs for ChunkKey {
+    fn write_args(&self, out: &mut crate::resp::Args) {
+        out.bulk_fmt(format_args!(
+            "busbar:v4:bootstrap:rdb:{}:{}",
+            crate::Hex(&self.0),
+            self.1
+        ));
+    }
+}
+
+pub(crate) fn chunk_key(id: l::Id, index: u64) -> ChunkKey {
+    ChunkKey(id, index)
 }
 
 impl Snapshot {
@@ -210,14 +224,19 @@ impl Snapshot {
             4096 + counts.len(),
         )
         .map_err(|_| l::Error::Bounds)?;
-        Ok(archive::Table {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a snapshot names its native table's columns once, in the catalogue it returns"
+        )]
+        let table = archive::Table {
             name: "valkey".into(),
             columns: ["db", "kind", "absolute_expiry", "key", "position", "value"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
             native_layout: layout.expose_own(&Own::here()).clone(),
-        })
+        };
+        Ok(table)
     }
     pub(crate) async fn page<O: OwnerSeal>(
         &self,
@@ -284,6 +303,7 @@ impl Snapshot {
         after: u64,
         bounds: l::Bounds,
     ) -> Result<l::SourcePage<O>, l::Error> {
+        // busbar:expect(bp::fresh_buffer, reason = "boot: a migration page owns the rows it hands the importer")
         let mut rows = Vec::new();
         rows.try_reserve_exact(bounds.items as usize)
             .map_err(|_| l::Error::Bounds)?;
@@ -348,6 +368,10 @@ impl Snapshot {
         if worker.cursor < after {
             return Err(l::Error::SourceChanged);
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a migration page owns its resume cursor"
+        )]
         let next = if complete {
             None
         } else {
@@ -431,7 +455,7 @@ impl Worker {
             .stack_size(128 * 1024)
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    decode(shared.clone(), rx, length, capture, limits, frame, rows)
+                    decode(&shared, rx, length, &capture, limits, frame, rows)
                 }));
                 match result {
                     Ok(Ok(summary)) => {
@@ -558,10 +582,10 @@ impl Read for NativeInput {
     }
 }
 fn decode(
-    bridge: Arc<Bridge>,
+    bridge: &Arc<Bridge>,
     rx: mpsc::Receiver<Command>,
     length: u64,
-    capture: Capture,
+    capture: &Capture,
     limits: Limits,
     frame: usize,
     rows: bool,
@@ -589,7 +613,7 @@ fn decode(
         (b"9.1.3", rdb_parser::RdbMagic::Valkey, 80) => {}
         _ => return Err(l::Error::UnsupportedFormat),
     }
-    metadata(&reader, &capture)?;
+    metadata(&reader, capture)?;
     let mut counts = vec![0u64; capture.databases as usize];
     let mut marker = None;
     while let Some(entry) = reader.next_protected() {
@@ -647,7 +671,7 @@ fn decode(
             }
         }
     }
-    metadata(&reader, &capture)?;
+    metadata(&reader, capture)?;
     if marker != Some(Some(capture.physical)) {
         return Err(l::Error::SourceChanged);
     };
@@ -716,6 +740,10 @@ fn physical(entry: &mut RdbEntry) -> Result<Cells, l::Error> {
         _ => return Err(l::Error::UnsupportedFormat),
     };
     if entry.element_offset.unwrap_or(0) == 0 {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a migrated key's type cell owns its type name, once per key"
+        )]
         cells.push_back((0, Bytes::new(Vec::new()), Bytes::new(type_name.to_vec())));
     }
     let mut push = |kind, position, value| {
@@ -730,6 +758,10 @@ fn physical(entry: &mut RdbEntry) -> Result<Cells, l::Error> {
                     .unwrap_or(0)
                     .checked_add(index as u64)
                     .ok_or(l::Error::Bounds)?;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "boot: a migrated list element's position cell owns its decimal index"
+                )]
                 push(5, index.to_string().into_bytes(), value);
             }
         }

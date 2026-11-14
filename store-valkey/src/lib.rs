@@ -111,6 +111,21 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// [`hex`] as it displays: the same lower-case digits, written where they are used.
+#[derive(Clone, Copy)]
+pub(crate) struct Hex<'a>(pub(crate) &'a [u8]);
+
+impl std::fmt::Display for Hex<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        for b in self.0 {
+            f.write_char(char::from(HEX_DIGITS[usize::from(b >> 4)]))?;
+            f.write_char(char::from(HEX_DIGITS[usize::from(b & 15)]))?;
+        }
+        Ok(())
+    }
+}
+
 /// Percent-decode public URL components (the upstream driver's username reading).
 fn percent_decode_utf8(s: &str) -> Option<String> {
     let mut out = Vec::with_capacity(s.len());

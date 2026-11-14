@@ -11,8 +11,8 @@ pub fn parse(buf: &[u8]) -> RedisResult<Option<(Value, usize)>> {
 
 use super::*;
 
-fn args_of<T: ToArgs>(t: T) -> Vec<Vec<u8>> {
-    let mut v = Vec::new();
+fn args_of<T: ToArgs>(t: T) -> Args {
+    let mut v = Args::new();
     t.write_args(&mut v);
     v
 }
@@ -57,9 +57,12 @@ fn a_malformed_or_partial_bulk_is_refused_or_waited_for() {
 
 #[test]
 fn encodes_a_command_as_bulk_strings() {
-    let mut out = Vec::new();
-    encode(&args_of(("SET", ["k", "v"])), &mut out);
-    assert_eq!(out, b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n");
+    let mut set = cmd("SET");
+    set.arg(["k", "v"]);
+    assert_eq!(
+        set.args.encoded(),
+        b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"
+    );
 }
 
 #[test]
@@ -226,11 +229,9 @@ fn server_error_controls_are_escaped_and_numeric_range_is_named() {
 #[test]
 fn i128_quantity_arguments_are_exact_decimal_bulk_strings() {
     for count in [i128::MIN, i128::MAX, i128::from(u64::MAX) + 1] {
-        assert_eq!(args_of(count), vec![count.to_string().into_bytes()]);
-        let mut wire = Vec::new();
-        encode(&args_of(count), &mut wire);
+        assert_eq!(args_of(count).bulks(), vec![count.to_string().into_bytes()]);
         let expected = format!("*1\r\n${}\r\n{count}\r\n", count.to_string().len());
-        assert_eq!(wire, expected.as_bytes());
+        assert_eq!(args_of(count).encoded(), expected.as_bytes());
     }
 }
 

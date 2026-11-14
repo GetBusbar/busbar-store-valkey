@@ -47,7 +47,7 @@ fn fail(error: crate::resp::RedisError, line: u32) -> l::Error {
 fn uncertain(error: crate::resp::RedisError) -> l::Error {
     #[cfg(test)]
     eprintln!("native bootstrap publication uncertain: {error:?}");
-    let _ = error;
+    drop(error);
     l::Error::Unknown
 }
 /// Distinguish a permanent capability denial (`NOPERM`, `ERR unknown command`, etc.) from
@@ -58,7 +58,7 @@ fn capability(error: crate::resp::RedisError) -> l::Error {
     } else {
         #[cfg(test)]
         eprintln!("native bootstrap capability probe failed (transient): {error:?}");
-        let _ = error;
+        drop(error);
         l::Error::Unavailable
     }
 }
@@ -306,10 +306,15 @@ impl OwnBackend {
                 if *self.0.info.get_or_init(|| info) != info {
                     return Err(l::Error::Refused);
                 };
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "boot: the target binding hands the caller its own copy of the upgrade token, once"
+                )]
+                let binding = Secret::held(state.token.to_vec());
                 Ok(l::Response::Target(l::TargetBinding {
                     upgrade: control.id,
                     info,
-                    binding: Secret::held(state.token.to_vec()),
+                    binding,
                 }))
             }
             l::Request::Finish {
@@ -328,10 +333,18 @@ impl OwnBackend {
             .await
             .map_err(|error| fail(error, line!()))?;
         let server = server.as_bytes();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the inspected facts keep the engine version, read once per inspection"
+        )]
         let engine = info(server, b"valkey_version")?.to_vec();
         if !engine.starts_with(b"8.1.") && engine != b"9.1.3" {
             return Err(l::Error::UnsupportedFormat);
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the inspected facts keep the server run id, read once per inspection"
+        )]
         let run_id = info(server, b"run_id")?.to_vec();
         if run_id.len() != 40 || !run_id.iter().all(u8::is_ascii_hexdigit) {
             return Err(l::Error::Corrupt);
@@ -526,7 +539,8 @@ impl OwnBackend {
             };
             facts.source.dataset = native.dataset;
             facts.source.format = Some(l::CORE_FORMAT);
-            admission = Some(Secret::held(bytes.as_bytes().to_vec()));
+            let mut guarded = bytes.into_guarded();
+            admission = Some(Secret::held(std::mem::take(&mut *guarded)));
             l::InspectionState::Current
         } else if count == 0 {
             l::InspectionState::Empty
@@ -672,7 +686,7 @@ impl OwnBackend {
             return Err(l::Error::MissingCapability);
         };
         let authority = Authority {
-            user: who.as_bytes().to_vec(),
+            user: std::mem::take(&mut *who.into_guarded()),
             aclfile,
             fence,
         };
@@ -716,14 +730,19 @@ fn layout(
         4096,
     )
     .map_err(|_| l::Error::Bounds)?;
-    Ok(archive::Table {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "boot: an inspection names its native table's columns once, in the catalogue it returns"
+    )]
+    let table = archive::Table {
         name: "valkey".into(),
         columns: ["db", "kind", "absolute_expiry", "key", "position", "value"]
             .into_iter()
             .map(str::to_owned)
             .collect(),
         native_layout: bytes.expose_own(&Own::here()).clone(),
-    })
+    };
+    Ok(table)
 }
 fn copy_request(r: &l::Request<Own>) -> l::Request<Own> {
     r.clone()
@@ -881,9 +900,12 @@ impl Control {
         Ok(info)
     }
     fn encoded(&self) -> Result<Zeroizing<Vec<u8>>, l::Error> {
-        serde_json::to_vec(self)
-            .map(Zeroizing::new)
-            .map_err(|_| l::Error::Corrupt)
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a lifecycle control record is written once per lifecycle step"
+        )]
+        let encoded = serde_json::to_vec(self);
+        encoded.map(Zeroizing::new).map_err(|_| l::Error::Corrupt)
     }
     fn decode(bytes: &[u8]) -> Result<Self, l::Error> {
         if bytes.len() > 65536 {
@@ -953,6 +975,7 @@ impl OwnBackend {
         if users.len() > 1024 {
             return Err(l::Error::Bounds);
         };
+        // busbar:expect(bp::fresh_buffer, reason = "boot: the ACL inventory sorts its user names once per inspection")
         let mut names = Vec::new();
         names
             .try_reserve_exact(users.len())
@@ -1017,6 +1040,10 @@ impl OwnBackend {
         let client: u64 = cmd("CLIENT").arg("ID").query(c).await.map_err(capability)?;
         let clients = self.client_list(c).await?;
         let mut token = Zeroizing::new(vec![0u8; 32]);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: an upgrade draws its owner token once, as it begins"
+        )]
         getrandom::fill(&mut token).map_err(|_| l::Error::Unavailable)?;
         let hash = archive::digest(&token);
         let mut control = if let Some(old) = previous {
@@ -1052,18 +1079,14 @@ impl OwnBackend {
                 };
                 old
             } else {
-                if same_instance
-                    && native_clients(clients.as_bytes())?
-                        .iter()
-                        .any(|v| v.id == old.client)
-                {
+                if same_instance && any_native_client(clients.as_bytes(), |id| id == old.client)? {
                     return Err(l::Error::Busy);
                 };
                 let mut next = old.clone();
                 next.client = client;
                 next.clients.clear();
                 next.token = hash;
-                next.run_id = facts.run_id.clone();
+                next.run_id.clone_from(&facts.run_id);
                 self.cas(c, &old, &next).await?;
                 next
             }
@@ -1071,17 +1094,23 @@ impl OwnBackend {
             // Refuse active legacy sessions before creating durable ownership.
             // A preceding EXEC/script has completed before these native commands;
             // queued or reconnected writes are denied by the installed key ACL.
-            if native_clients(clients.as_bytes())?
-                .iter()
-                .any(|v| v.id != client)
-            {
+            if any_native_client(clients.as_bytes(), |id| id != client)? {
                 return Err(l::Error::Busy);
             };
             let mut id = [0u8; 16];
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: an upgrade draws its identity once, as it begins"
+            )]
             getrandom::fill(&mut id).map_err(|_| l::Error::Unavailable)?;
             if id == [0; 16] {
                 return Err(l::Error::Unavailable);
             };
+            // busbar:expect(bp::clone_alloc, reason = "boot: a new upgrade's control record owns its copy of the inspected facts, once")
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: a new upgrade's control record owns its copy of the target metadata, once"
+            )]
             let value = Control {
                 version: 1,
                 id,
@@ -1097,7 +1126,7 @@ impl OwnBackend {
                 databases: facts.databases,
                 engine: facts.engine.clone(),
                 run_id: facts.run_id.clone(),
-                target: persistent(self.0.proposed),
+                target: persisted(self.0.proposed).to_vec(),
                 acl_digest: [0; 32],
                 client,
                 clients: Vec::new(),
@@ -1158,6 +1187,7 @@ impl OwnBackend {
             self.capture_native(c, capture, &facts, &mut control)
                 .await?;
         }
+        // busbar:expect(bp::clone_alloc, reason = "boot: the snapshot admission owns its copy of the capture's identity, once per upgrade")
         let snapshot = Arc::new(
             snapshot::Snapshot::admit(
                 c,
@@ -1184,7 +1214,11 @@ impl OwnBackend {
             control = next;
         }
         if control.stage < 4 {
-            let target = target_meta(control.id);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: an upgrade names its target metadata key once, as it installs the target"
+            )]
+            let target = format!("{TARGET_META}{}", Hex(&control.id));
             let old: Option<Bytes> = cmd("GET")
                 .arg(&target)
                 .query(c)
@@ -1210,6 +1244,10 @@ impl OwnBackend {
         self.policy(c, &control).await?;
         let snapshot_id = snapshot.id;
         let catalogue = vec![snapshot.catalogue()?];
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: the upgrade reference hands the caller its own copy of the owner token, once"
+        )]
         let response = l::Upgrade {
             reference: l::UpgradeRef {
                 id: control.id,
@@ -1304,10 +1342,9 @@ impl OwnBackend {
         let fence = self.policy(c, &control).await?;
         let current = self.control(c).await?.ok_or(l::Error::SourceChanged)?;
         let clients = self.client_list(c).await?;
-        if native_clients(clients.as_bytes())?
-            .iter()
-            .any(|v| v.id != control.client && !current.clients.contains(&v.id))
-        {
+        if any_native_client(clients.as_bytes(), |id| {
+            id != control.client && !current.clients.contains(&id)
+        })? {
             return Err(l::Error::Busy);
         };
         self.0
@@ -1355,6 +1392,10 @@ impl OwnBackend {
         if pieces.next() != Some(b"FULLRESYNC".as_slice()) {
             return Err(l::Error::Corrupt);
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a native capture keeps the replication id of its one full resync"
+        )]
         let replid = pieces.next().ok_or(l::Error::Corrupt)?.to_vec();
         let offset = pieces
             .next()
@@ -1421,14 +1462,11 @@ impl OwnBackend {
     }
 }
 
-fn target_meta(id: [u8; 16]) -> String {
-    format!("busbar:v4:bootstrap:target:{}", hex(&id))
-}
-struct NativeClient {
-    id: u64,
-}
-fn native_clients(bytes: &[u8]) -> Result<Vec<NativeClient>, l::Error> {
-    let mut clients = Vec::new();
+const TARGET_META: &str = "busbar:v4:bootstrap:target:";
+/// Whether any client in a `CLIENT LIST` reply satisfies `matches`. Every line is read, and each
+/// must name exactly one id.
+fn any_native_client(bytes: &[u8], matches: impl Fn(u64) -> bool) -> Result<bool, l::Error> {
+    let mut found = false;
     for line in bytes.split(|v| *v == b'\n').filter(|v| !v.is_empty()) {
         let mut id = None;
         for field in line.split(|v| *v == b' ') {
@@ -1446,12 +1484,9 @@ fn native_clients(bytes: &[u8]) -> Result<Vec<NativeClient>, l::Error> {
                 };
             }
         }
-        clients.try_reserve_exact(1).map_err(|_| l::Error::Bounds)?;
-        clients.push(NativeClient {
-            id: id.ok_or(l::Error::Corrupt)?,
-        });
+        found |= matches(id.ok_or(l::Error::Corrupt)?);
     }
-    Ok(clients)
+    Ok(found)
 }
 
 impl OwnBackend {
@@ -1460,9 +1495,9 @@ impl OwnBackend {
     pub(super) async fn native_eval(
         &self,
         c: &mut Conn,
-        source: &str,
-        args: &[Vec<u8>],
-    ) -> Result<Zeroizing<Vec<Vec<u8>>>, crate::resp::RedisError> {
+        script: Script,
+        args: &Args,
+    ) -> Result<Bulks, crate::resp::RedisError> {
         let binding = {
             let state = self
                 .0
@@ -1476,22 +1511,20 @@ impl OwnBackend {
                 .map(|control| (control.id, control.token))
         };
         let Some((id, token)) = binding else {
-            return super::eval(c, source, args).await;
+            return super::eval(c, script, args).await;
         };
         self.authorize_target(c, id, token)
             .await
             .map_err(|_| crate::resp::RedisError::refused("V4_SOURCE_CHANGED"))?;
-        const GUARD: &str = "local raw=redis.call('GET',KEYS[2]); if not raw then return redis.error_reply('V4_SOURCE_CHANGED') end local c=cjson.decode(raw); local token=ARGV[#ARGV]; table.remove(ARGV); if c.stage<4 or #c.token~=32 or string.char(unpack(c.token))~=token then return redis.error_reply('V4_SOURCE_CHANGED') end\n";
-        cmd("EVAL")
-            .arg(format!("{GUARD}{COMMON}\n{source}"))
+        let mut command = cmd("EVAL");
+        command
+            .arg(script.guarded)
             .arg(2)
-            .arg(target_meta(id))
+            .arg_fmt(format_args!("{TARGET_META}{}", Hex(&id)))
             .arg(JOURNAL)
             .arg(args)
-            .arg(token.as_slice())
-            .query(c)
-            .await
-            .map(Zeroizing::new)
+            .arg(token.as_slice());
+        command.query(c).await
     }
     async fn authorize_target(
         &self,
@@ -1574,17 +1607,25 @@ impl OwnBackend {
         {
             return Err(l::Error::Refused);
         }
-        let base = prefix(info);
+        let base = Prefix(info.dataset.0);
         let attempt = receipt.attempt;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: an upgrade's completion names its receipt key once, for its check and its publication"
+        )]
         let receipt_key = format!(
             "{base}o:{}:{}",
-            hex(&attempt.writer),
-            hex(&attempt.operation)
+            Hex(&attempt.writer),
+            Hex(&attempt.operation)
         );
-        let checkpoint_key = record(
-            &base,
-            receipt.checkpoint_address.namespace,
-            &receipt.checkpoint_address.key,
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: an upgrade's completion names its checkpoint key once, for its check and its publication"
+        )]
+        let checkpoint_key = format!(
+            "{base}r:{}:{}",
+            Hex(&receipt.checkpoint_address.namespace),
+            Hex(&receipt.checkpoint_address.key)
         );
         let observed: Vec<Bytes> = cmd("MGET")
             .arg(&receipt_key)

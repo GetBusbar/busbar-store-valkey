@@ -4,8 +4,8 @@
 //! Normal primitive backend. Legacy decoding and migration are independent.
 //! Every candidate publishes exactly one native MSET after read-only preparation.
 
-use crate::resp::{cmd, Conn, Value};
-use crate::{hex, ValkeyStore};
+use crate::resp::{cmd, Args, Bulks, Conn, Value};
+use crate::{Hex, ValkeyStore};
 use busbar_contract::abi::sdk::conn::Host;
 use busbar_contract::abi::sdk::store::v4::retirement::Horizon;
 use busbar_contract::abi::sdk::store::v4::{
@@ -16,7 +16,7 @@ use busbar_contract::abi::sdk::store::wire::drive_kept;
 use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::{self as p, control, *};
 use busbar_contract::redacted::Secret;
-use std::collections::HashMap;
+use foldhash::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -24,12 +24,54 @@ mod bootstrap;
 
 busbar_contract::own_seal!(Own);
 const META: &str = "busbar:v4:metadata";
+#[cfg(test)]
 const COMMON: &str = include_str!("common.lua");
+#[cfg(test)]
 const CONNECT: &str = include_str!("connect.lua");
+#[cfg(test)]
 const READ: &str = include_str!("read.lua");
+#[cfg(test)]
 const SCAN: &str = include_str!("scan.lua");
+#[cfg(test)]
 const COMMIT: &str = include_str!("commit.lua");
+#[cfg(test)]
 const GC: &str = include_str!("gc.lua");
+
+/// The guard a script runs behind while a native upgrade targets the dataset: the upgrade's
+/// control record must still name the caller's token.
+macro_rules! target_guard {
+    () => {
+        "local raw=redis.call('GET',KEYS[2]); if not raw then return redis.error_reply('V4_SOURCE_CHANGED') end local c=cjson.decode(raw); local token=ARGV[#ARGV]; table.remove(ARGV); if c.stage<4 or #c.token~=32 or string.char(unpack(c.token))~=token then return redis.error_reply('V4_SOURCE_CHANGED') end\n"
+    };
+}
+
+/// One script as EVAL sends it, joined at compile time: the common functions, then the script;
+/// and the same behind the target guard.
+#[derive(Clone, Copy)]
+struct Script {
+    plain: &'static str,
+    guarded: &'static str,
+}
+
+macro_rules! script {
+    ($file:literal) => {
+        Script {
+            plain: concat!(include_str!("common.lua"), "\n", include_str!($file)),
+            guarded: concat!(
+                target_guard!(),
+                include_str!("common.lua"),
+                "\n",
+                include_str!($file)
+            ),
+        }
+    };
+}
+
+const EVAL_CONNECT: Script = script!("connect.lua");
+const EVAL_READ: Script = script!("read.lua");
+const EVAL_SCAN: Script = script!("scan.lua");
+const EVAL_COMMIT: Script = script!("commit.lua");
+const EVAL_GC: Script = script!("gc.lua");
 
 /// This type and its owner seal stay private to the primitive door.
 #[derive(Clone)]
@@ -74,94 +116,120 @@ macro_rules! operation {
     }};
 }
 
-struct SettingsJson(serde_json::Value);
-impl Drop for SettingsJson {
-    fn drop(&mut self) {
-        fn wipe(v: &mut serde_json::Value) {
-            use zeroize::Zeroize;
-            match v {
-                serde_json::Value::String(s) => s.zeroize(),
-                serde_json::Value::Array(a) => a.iter_mut().for_each(wipe),
-                serde_json::Value::Object(o) => o.values_mut().for_each(wipe),
-                _ => {}
+fn settings(bytes: &[u8]) -> Result<(zeroize::Zeroizing<Vec<u8>>, usize, bool), String> {
+    use zeroize::Zeroize;
+    #[expect(
+        clippy::disallowed_types,
+        reason = "config: the v4 settings are split once, at open, through one JSON tree wiped below"
+    )]
+    let mut value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| "invalid valkey v4 settings")?;
+    let split = match value.as_object_mut() {
+        None => Err("valkey v4 settings must be an object"),
+        Some(object) => {
+            let budget = object
+                .remove("input_budget")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|v| *v > 0 && *v <= isize::MAX as usize);
+            let local = match budget {
+                None => None,
+                Some(_) => match object
+                    .remove("durability")
+                    .as_ref()
+                    .and_then(|v| v.as_str())
+                {
+                    Some("local") => Some(true),
+                    Some("ephemeral") => Some(false),
+                    _ => None,
+                },
+            };
+            match (budget, local) {
+                (None, _) => Err("input_budget must be a positive allocation budget"),
+                (Some(_), None) => Err("durability must be local or ephemeral"),
+                (Some(budget), Some(local)) => {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "config: the transport's settings are written once, at open"
+                    )]
+                    let transport = serde_json::to_vec(&*object);
+                    transport
+                        .map(|transport| (zeroize::Zeroizing::new(transport), budget, local))
+                        .map_err(|_| "invalid valkey v4 settings")
+                }
             }
         }
-        wipe(&mut self.0);
-    }
-}
-fn settings(bytes: &[u8]) -> Result<(zeroize::Zeroizing<Vec<u8>>, usize, bool), String> {
-    let mut value =
-        SettingsJson(serde_json::from_slice(bytes).map_err(|_| "invalid valkey v4 settings")?);
-    let object = value
-        .0
-        .as_object_mut()
-        .ok_or("valkey v4 settings must be an object")?;
-    let budget = object
-        .remove("input_budget")
-        .and_then(|v| v.as_u64())
-        .and_then(|v| usize::try_from(v).ok())
-        .filter(|v| *v > 0 && *v <= isize::MAX as usize)
-        .ok_or("input_budget must be a positive allocation budget")?;
-    let local = match object
-        .remove("durability")
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .as_deref()
-    {
-        Some("local") => true,
-        Some("ephemeral") => false,
-        _ => return Err("durability must be local or ephemeral".into()),
     };
-    let transport = serde_json::to_vec(&value.0).map_err(|_| "invalid valkey v4 settings")?;
-    Ok((zeroize::Zeroizing::new(transport), budget, local))
+    let mut open = vec![&mut value];
+    while let Some(node) = open.pop() {
+        match node {
+            serde_json::Value::String(text) => text.zeroize(),
+            serde_json::Value::Array(items) => open.extend(items.iter_mut()),
+            serde_json::Value::Object(fields) => open.extend(fields.values_mut()),
+            _ => {}
+        }
+    }
+    Ok(split?)
 }
 
+/// The dataset's key prefix, `busbar:v4:{<dataset hex>}:`, written where it is used.
+#[derive(Clone, Copy)]
+struct Prefix([u8; 16]);
+
+impl std::fmt::Display for Prefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "busbar:v4:{{{}}}:", Hex(&self.0))
+    }
+}
+
+/// The length of a record prefix, `<prefix>r:<namespace hex>:`.
+const RECORD_PREFIX_LEN: usize = "busbar:v4:{".len() + 32 + "}:".len() + "r:".len() + 32 + 1;
+
+#[cfg(test)]
 fn prefix(info: BackendInfo) -> String {
-    format!("busbar:v4:{{{}}}:", hex(&info.dataset.0))
+    format!("{}", Prefix(info.dataset.0))
 }
+#[cfg(test)]
 fn record(prefix: &str, namespace: [u8; 16], key: &[u8]) -> String {
-    format!("{prefix}r:{}:{}", hex(&namespace), hex(key))
+    format!("{prefix}r:{}:{}", Hex(&namespace), Hex(key))
 }
+#[cfg(test)]
 fn record_prefix(prefix: &str, namespace: [u8; 16]) -> String {
-    format!("{prefix}r:{}:", hex(&namespace))
+    format!("{prefix}r:{}:", Hex(&namespace))
 }
+#[cfg(test)]
 fn persistent(info: BackendInfo) -> Vec<u8> {
+    persisted(info).to_vec()
+}
+/// The connected metadata as it persists (always written ephemeral).
+fn persisted(info: BackendInfo) -> [u8; metadata::ENCODED_SIZE] {
     metadata::encode(BackendInfo {
         durability: Durability::Ephemeral,
         ..info
     })
     .expect("valid connected metadata")
-    .to_vec()
 }
-fn guard(time: Option<TimeGuard>) -> [Vec<u8>; 2] {
-    [
-        time.and_then(|v| v.not_before)
-            .map(|v| v.to_le_bytes().to_vec())
-            .unwrap_or_default(),
-        time.and_then(|v| v.before)
-            .map(|v| v.to_le_bytes().to_vec())
-            .unwrap_or_default(),
-    ]
+/// A time guard's two bounds, little-endian, empty where absent.
+fn guard(args: &mut Args, time: Option<TimeGuard>) {
+    let not_before = time.and_then(|v| v.not_before).map(|v| v.to_le_bytes());
+    let before = time.and_then(|v| v.before).map(|v| v.to_le_bytes());
+    args.bulk(not_before.as_ref().map_or(&[][..], |v| &v[..]));
+    args.bulk(before.as_ref().map_or(&[][..], |v| &v[..]));
 }
-async fn eval(
-    c: &mut Conn,
-    source: &str,
-    args: &[Vec<u8>],
-) -> Result<zeroize::Zeroizing<Vec<Vec<u8>>>, crate::resp::RedisError> {
+async fn eval(c: &mut Conn, script: Script, args: &Args) -> Result<Bulks, crate::resp::RedisError> {
     cmd("EVAL")
-        .arg(format!("{COMMON}\n{source}"))
+        .arg(script.plain)
         .arg(1)
         .arg(META)
         .arg(args)
         .query(c)
         .await
-        .map(zeroize::Zeroizing::new)
 }
-fn fault(error: crate::resp::RedisError, commit: bool) -> Failure {
+fn fault(error: &crate::resp::RedisError, commit: bool) -> Failure {
     // Only these deliberate script errors precede the publication instruction.
-    let text = error.to_string();
-    if text.contains("V4_CORRUPT") {
+    if error.mentions("V4_CORRUPT") {
         Failure::Corrupt
-    } else if text.contains("V4_RESOURCE") {
+    } else if error.mentions("V4_RESOURCE") {
         Failure::Refused
     } else if commit {
         Failure::Unknown
@@ -169,6 +237,7 @@ fn fault(error: crate::resp::RedisError, commit: bool) -> Failure {
         Failure::Unavailable
     }
 }
+
 fn owned(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
     let mut out = Vec::new();
     out.try_reserve_exact(bytes.len())
@@ -244,7 +313,7 @@ impl OwnBackend {
             .query(c)
             .await
             .map_err(|_| "cannot inspect authoritative role")?;
-        if !matches!(role,Value::Array(ref rows) if rows.first()==Some(&Value::Data(b"master".to_vec())))
+        if !matches!(&role, Value::Array(rows) if matches!(rows.first(), Some(Value::Data(name)) if name == b"master"))
         {
             return Err("v4 requires an authoritative writable primary".into());
         }
@@ -273,15 +342,17 @@ impl OwnBackend {
         if self.0.local && !durable {
             return Err("local durability requires healthy AOF with appendfsync always and no fsync suppression".into());
         }
-        let args = vec![
-            persistent(self.0.proposed),
-            prefix(self.0.proposed).into_bytes(),
-        ];
-        let answer = eval(c, CONNECT, &args)
+        let mut args = Args::new();
+        args.bulk(&persisted(self.0.proposed));
+        args.bulk_fmt(format_args!("{}", Prefix(self.0.proposed.dataset.0)));
+        let reply = eval(c, EVAL_CONNECT, &args)
             .await
             .map_err(|_| "v4 metadata initialization failed; reopen to inspect persistent state")?;
+        let answer = reply
+            .answer()
+            .map_err(|_| "v4 metadata initialization failed; reopen to inspect persistent state")?;
         let bytes = match answer.as_slice() {
-            [tag, bytes] if tag == b"metadata" => bytes,
+            [tag, bytes] if tag == b"metadata" => *bytes,
             _ => return Err("v4 refuses existing legacy or incomplete namespace".into()),
         };
         let mut info = metadata::decode(bytes).map_err(|_| "malformed v4 metadata")?;
@@ -298,32 +369,33 @@ impl OwnBackend {
         }
         Ok(())
     }
-    async fn maintain(&self, c: &mut Conn, writer: [u8; 16]) -> Result<(), Failure> {
+    async fn maintain(&self, c: &mut Conn, writer: [u8; 16], now: Instant) -> Result<(), Failure> {
         // An ephemeral acknowledgement does not establish a durable retirement.
         if self.info().durability != Durability::Local {
             return Ok(());
         }
         let info = self.info();
-        let base = prefix(info);
-        let address = record(&base, control::NAMESPACE.0, &control::writer_key(writer));
+        let base = Prefix(info.dataset.0);
+        let writer_key = control::writer_key(writer);
+        let mut read = Args::new();
+        read.bulk(&persisted(info));
+        read.bulk(b"");
+        read.bulk(b"");
+        read.bulk_fmt(format_args!(
+            "{base}r:{}:{}",
+            Hex(&control::NAMESPACE.0),
+            Hex(&writer_key)
+        ));
         let observed = self
-            .native_eval(
-                c,
-                READ,
-                &[
-                    persistent(info),
-                    Vec::new(),
-                    Vec::new(),
-                    address.as_bytes().to_vec(),
-                ],
-            )
+            .native_eval(c, EVAL_READ, &read)
             .await
-            .map_err(|e| fault(e, false))?;
+            .map_err(|e| fault(&e, false))?;
+        let observed = observed.answer().map_err(|e| fault(&e, false))?;
         let encoded = match observed.as_slice() {
-            [tag, _, bytes] if tag == b"values" => bytes,
+            [tag, _, bytes] if tag == b"values" => *bytes,
             _ => return Err(Failure::Corrupt),
         };
-        let mut input = encoded.as_slice();
+        let mut input = encoded;
         if take(&mut input, 1)? != [1] {
             return Ok(());
         }
@@ -333,7 +405,6 @@ impl OwnBackend {
         }
         let floor = {
             let mut horizons = self.0.horizons.lock().map_err(|_| Failure::Corrupt)?;
-            let now = Instant::now();
             if !horizons.contains_key(&writer) {
                 horizons.try_reserve(1).map_err(|_| Failure::Overloaded)?;
             }
@@ -345,20 +416,21 @@ impl OwnBackend {
         if floor == 0 {
             return Ok(());
         }
+        let mut collect = Args::new();
+        collect.bulk(&persisted(info));
+        collect.bulk_fmt(format_args!(
+            "{base}r:{}:{}",
+            Hex(&control::NAMESPACE.0),
+            Hex(&writer_key)
+        ));
+        collect.bulk(&floor.to_le_bytes());
+        collect.bulk_fmt(format_args!("{base}o:{}:", Hex(&writer)));
         let reply = self
-            .native_eval(
-                c,
-                GC,
-                &[
-                    persistent(info),
-                    address.into_bytes(),
-                    floor.to_le_bytes().to_vec(),
-                    format!("{base}o:{}:", hex(&writer)).into_bytes(),
-                ],
-            )
+            .native_eval(c, EVAL_GC, &collect)
             .await
-            .map_err(|e| fault(e, false))?;
-        if reply.as_slice() != [b"ok".to_vec()] {
+            .map_err(|e| fault(&e, false))?;
+        let reply = reply.answer().map_err(|e| fault(&e, false))?;
+        if reply.as_slice() != [b"ok".as_slice()] {
             return Err(Failure::Corrupt);
         }
         Ok(())
@@ -367,80 +439,96 @@ impl OwnBackend {
         &self,
         candidate: &PreparedCandidate<Own>,
         info: BackendInfo,
-    ) -> Result<zeroize::Zeroizing<Vec<Vec<u8>>>, Failure> {
+    ) -> Result<Args, Failure> {
         let source = candidate.candidate();
         source.validate().map_err(|_| Failure::Refused)?;
-        let base = prefix(info);
+        let base = Prefix(info.dataset.0);
         let id = source.id;
-        let bounds = guard(source.time);
-        let mut args = zeroize::Zeroizing::new(vec![
-            persistent(info),
-            base.as_bytes().to_vec(),
-            info.dataset.0.to_vec(),
-            format!("{base}o:{}:{}", hex(&id.writer), hex(&id.operation)).into_bytes(),
-            candidate.fingerprint().to_vec(),
-            id.execution_epoch.to_le_bytes().to_vec(),
-            id.writer_epoch.to_le_bytes().to_vec(),
-            record(&base, control::NAMESPACE.0, control::DATASET_KEY).into_bytes(),
-            record(&base, control::NAMESPACE.0, &control::writer_key(id.writer)).into_bytes(),
-            bounds[0].clone(),
-            bounds[1].clone(),
-            if control::initialization(source, info.dataset) {
-                b"1".to_vec()
-            } else {
-                b"0".to_vec()
-            },
-            source.result.expose_own(&self.0.owner).clone(),
-            record_prefix(&base, control::NAMESPACE.0).into_bytes(),
-            record_prefix(&base, control::GENERATION_NAMESPACE.0).into_bytes(),
-            source.predicates.len().to_string().into_bytes(),
-        ]);
+        let mut args = Args::new();
+        args.bulk(&persisted(info));
+        args.bulk_fmt(format_args!("{base}"));
+        args.bulk(&info.dataset.0);
+        args.bulk_fmt(format_args!(
+            "{base}o:{}:{}",
+            Hex(&id.writer),
+            Hex(&id.operation)
+        ));
+        args.bulk(candidate.fingerprint().as_slice());
+        args.bulk(&id.execution_epoch.to_le_bytes());
+        args.bulk(&id.writer_epoch.to_le_bytes());
+        args.bulk_fmt(format_args!(
+            "{base}r:{}:{}",
+            Hex(&control::NAMESPACE.0),
+            Hex(control::DATASET_KEY)
+        ));
+        args.bulk_fmt(format_args!(
+            "{base}r:{}:{}",
+            Hex(&control::NAMESPACE.0),
+            Hex(&control::writer_key(id.writer))
+        ));
+        guard(&mut args, source.time);
+        args.bulk(if control::initialization(source, info.dataset) {
+            b"1"
+        } else {
+            b"0"
+        });
+        args.bulk(source.result.expose_own(&self.0.owner));
+        args.bulk_fmt(format_args!("{base}r:{}:", Hex(&control::NAMESPACE.0)));
+        args.bulk_fmt(format_args!(
+            "{base}r:{}:",
+            Hex(&control::GENERATION_NAMESPACE.0)
+        ));
+        args.arg(source.predicates.len());
         for item in &source.predicates {
-            args.push(record(&base, item.address.namespace, &item.address.key).into_bytes());
-            args.push(match &item.expected {
-                ExpectedValue::Absent => vec![0],
-                ExpectedValue::Exact(v) => {
-                    let mut value = vec![1];
-                    value.extend_from_slice(v.expose_own(&self.0.owner));
-                    value
-                }
-            });
+            args.bulk_fmt(format_args!(
+                "{base}r:{}:{}",
+                Hex(&item.address.namespace),
+                Hex(&item.address.key)
+            ));
+            match &item.expected {
+                ExpectedValue::Absent => args.bulk(&[0]),
+                ExpectedValue::Exact(v) => args.bulk_parts(&[&[1], v.expose_own(&self.0.owner)]),
+            }
         }
-        args.push(source.mutations.len().to_string().into_bytes());
+        args.arg(source.mutations.len());
         for item in &source.mutations {
-            let (kind, key, value, namespace) = match item {
-                Mutation::Put { address, value } => (
-                    b"put".to_vec(),
-                    record(&base, address.namespace, &address.key),
-                    value.expose_own(&self.0.owner).clone(),
-                    address.namespace,
-                ),
-                Mutation::Delete(address) => (
-                    b"delete".to_vec(),
-                    record(&base, address.namespace, &address.key),
-                    Vec::new(),
-                    address.namespace,
-                ),
+            match item {
+                Mutation::Put { address, value } => {
+                    args.bulk(b"put");
+                    args.bulk_fmt(format_args!(
+                        "{base}r:{}:{}",
+                        Hex(&address.namespace),
+                        Hex(&address.key)
+                    ));
+                    args.bulk(value.expose_own(&self.0.owner));
+                    args.bulk_fmt(format_args!("{}", Hex(&address.namespace)));
+                }
+                Mutation::Delete(address) => {
+                    args.bulk(b"delete");
+                    args.bulk_fmt(format_args!(
+                        "{base}r:{}:{}",
+                        Hex(&address.namespace),
+                        Hex(&address.key)
+                    ));
+                    args.bulk(b"");
+                    args.bulk_fmt(format_args!("{}", Hex(&address.namespace)));
+                }
                 Mutation::DeleteRange {
                     namespace,
                     prefix: raw,
                     exact_key_length,
                 } => {
-                    let before = record_prefix(&base, namespace.0);
                     let bytes = usize::try_from(*exact_key_length)
                         .ok()
                         .and_then(|n| n.checked_mul(2))
-                        .and_then(|n| n.checked_add(before.len()))
+                        .and_then(|n| n.checked_add(RECORD_PREFIX_LEN))
                         .ok_or(Failure::Refused)?;
-                    (
-                        b"range".to_vec(),
-                        format!("{before}{}", hex(raw)),
-                        bytes.to_string().into_bytes(),
-                        namespace.0,
-                    )
+                    args.bulk(b"range");
+                    args.bulk_fmt(format_args!("{base}r:{}:{}", Hex(&namespace.0), Hex(raw)));
+                    args.arg(bytes);
+                    args.bulk_fmt(format_args!("{}", Hex(&namespace.0)));
                 }
-            };
-            args.extend([kind, key.into_bytes(), value, hex(&namespace).into_bytes()]);
+            }
         }
         Ok(args)
     }
@@ -481,7 +569,12 @@ impl Backend for OwnBackend {
         let transport = ValkeyStore::from_settings_lent(&bytes, secrets)?;
         fn id() -> Result<[u8; 16], String> {
             let mut value = [0; 16];
-            getrandom::fill(&mut value).map_err(|_| "OS identity allocation failed")?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: a backend draws its three identities once, as it opens"
+            )]
+            let drawn = getrandom::fill(&mut value);
+            drawn.map_err(|_| "OS identity allocation failed")?;
             if value == [0; 16] {
                 return Err("OS identity allocation returned zero".into());
             }
@@ -501,7 +594,7 @@ impl Backend for OwnBackend {
             proposed,
             budget,
             local,
-            horizons: Mutex::new(HashMap::new()),
+            horizons: Mutex::new(HashMap::default()),
             bootstrap: Mutex::new(bootstrap::Session::default()),
             bootstrap_channels: busbar_contract::abi::sdk::store::wire::Channels::new(2),
         })))
@@ -526,27 +619,30 @@ impl Backend for OwnBackend {
             Ok(v) => v,
             Err(e) => return Step::Ready(Err(e)),
         };
-        let base = prefix(info);
-        let bounds = guard(request.time);
-        let mut args = vec![persistent(info), bounds[0].clone(), bounds[1].clone()];
-        args.extend(
-            request
-                .addresses
-                .iter()
-                .map(|a| record(&base, a.namespace, &a.key).into_bytes()),
-        );
+        let base = Prefix(info.dataset.0);
+        let mut args = Args::new();
+        args.bulk(&persisted(info));
+        guard(&mut args, request.time);
+        for a in &request.addresses {
+            args.bulk_fmt(format_args!(
+                "{base}r:{}:{}",
+                Hex(&a.namespace),
+                Hex(&a.key)
+            ));
+        }
         let count = request.addresses.len();
         operation!(self, op, me, c, {
-            let rows = me
-                .native_eval(&mut c, READ, &args)
+            let reply = me
+                .native_eval(&mut c, EVAL_READ, &args)
                 .await
-                .map_err(|e| fault(e, false))?;
+                .map_err(|e| fault(&e, false))?;
+            let rows = reply.answer().map_err(|e| fault(&e, false))?;
             match rows.as_slice() {
                 [tag, time] if tag == b"time" => Ok(ReadResult::TimeGuardFailed {
                     observed_at: me.observation(time)?,
                 }),
                 [tag, time, bytes] if tag == b"values" => {
-                    let mut input = bytes.as_slice();
+                    let mut input: &[u8] = bytes;
                     let mut values = Vec::new();
                     values
                         .try_reserve_exact(count)
@@ -580,45 +676,38 @@ impl Backend for OwnBackend {
         if request.max_items == 0 || request.max_bytes == 0 {
             return Step::Ready(Err(Failure::Refused));
         }
-        let base = prefix(info);
+        let base = Prefix(info.dataset.0);
         let ns = request.namespace.0;
-        let args = vec![
-            persistent(info),
-            base.as_bytes().to_vec(),
-            record(&base, control::GENERATION_NAMESPACE.0, &ns).into_bytes(),
-            request
-                .generation
-                .map(|v| v.to_le_bytes().to_vec())
-                .unwrap_or_default(),
-            if request.allow_change {
-                b"1".to_vec()
-            } else {
-                b"0".to_vec()
-            },
-            request
-                .after
-                .as_ref()
-                .map(|v| hex(v).into_bytes())
-                .unwrap_or_default(),
-            request.max_items.to_string().into_bytes(),
-            request.max_bytes.to_string().into_bytes(),
-            record_prefix(&base, ns).into_bytes(),
-            hex(&request.prefix).into_bytes(),
-            if request.after.is_some() {
-                b"1".to_vec()
-            } else {
-                b"0".to_vec()
-            },
-        ];
+        let mut args = Args::new();
+        args.bulk(&persisted(info));
+        args.bulk_fmt(format_args!("{base}"));
+        args.bulk_fmt(format_args!(
+            "{base}r:{}:{}",
+            Hex(&control::GENERATION_NAMESPACE.0),
+            Hex(&ns)
+        ));
+        let generation = request.generation.map(u64::to_le_bytes);
+        args.bulk(generation.as_ref().map_or(&[][..], |v| &v[..]));
+        args.bulk(if request.allow_change { b"1" } else { b"0" });
+        match &request.after {
+            Some(after) => args.bulk_fmt(format_args!("{}", Hex(after))),
+            None => args.bulk(b""),
+        }
+        args.arg(request.max_items);
+        args.arg(request.max_bytes);
+        args.bulk_fmt(format_args!("{base}r:{}:", Hex(&ns)));
+        args.bulk_fmt(format_args!("{}", Hex(&request.prefix)));
+        args.bulk(if request.after.is_some() { b"1" } else { b"0" });
         operation!(self, op, me, c, {
-            let response = me
-                .native_eval(&mut c, SCAN, &args)
+            let reply = me
+                .native_eval(&mut c, EVAL_SCAN, &args)
                 .await
-                .map_err(|e| fault(e, false))?;
+                .map_err(|e| fault(&e, false))?;
             let _ = &me;
+            let response = reply.answer().map_err(|e| fault(&e, false))?;
             match response.as_slice() {
                 [tag, generation, bytes, next, more] if tag == b"page" => {
-                    let mut input = bytes.as_slice();
+                    let mut input: &[u8] = bytes;
                     let mut rows = Vec::new();
                     while !input.is_empty() {
                         let key = owned(framed(&mut input)?)?;
@@ -626,9 +715,9 @@ impl Backend for OwnBackend {
                         rows.try_reserve(1).map_err(|_| Failure::Overloaded)?;
                         rows.push((Address { namespace: ns, key }, value));
                     }
-                    let next = match more.as_slice() {
+                    let next = match *more {
                         b"0" if next.is_empty() => None,
-                        b"1" => Some(next.clone()),
+                        b"1" => Some(owned(next)?),
                         _ => return Err(Failure::Corrupt),
                     };
                     Ok(Page {
@@ -668,13 +757,19 @@ impl Backend for OwnBackend {
         }
         operation!(self, op, me, c, {
             let response = me
-                .native_eval(&mut c, COMMIT, &args)
+            let reply = me
+                .native_eval(&mut c, EVAL_COMMIT, &args)
                 .await
-                .map_err(|e| fault(e, true))?;
+                .map_err(|e| fault(&e, true))?;
+            let response = reply.answer().map_err(|e| fault(&e, true))?;
             // A maintenance failure cannot erase the definitive publication answer.
-            for writer in maintain {
-                if me.maintain(&mut c, writer).await.is_err() {
-                    break;
+            if me.info().durability == Durability::Local {
+                // One clock reading serves every writer this commit maintains.
+                let now = Instant::now();
+                for writer in maintain {
+                    if me.maintain(&mut c, writer, now).await.is_err() {
+                        break;
+                    }
                 }
             }
             match response.as_slice() {
@@ -690,7 +785,7 @@ impl Backend for OwnBackend {
                 }),
                 [tag, time] => {
                     let observed_at = me.observation(time)?;
-                    let decision = match tag.as_slice() {
+                    let decision = match *tag {
                         b"opconflict" => Decision::OpIdConflict,
                         b"expired" => Decision::ExpiredUnknown,
                         b"time" => Decision::TimeGuardFailed { observed_at },
@@ -715,12 +810,16 @@ impl Backend for OwnBackend {
             Ok(v) => v,
             Err(e) => return Step::Ready(Err(e)),
         };
-        let args = vec![persistent(info), Vec::new(), Vec::new()];
+        let mut args = Args::new();
+        args.bulk(&persisted(info));
+        args.bulk(b"");
+        args.bulk(b"");
         operation!(self, op, me, c, {
-            let response = me
-                .native_eval(&mut c, READ, &args)
+            let reply = me
+                .native_eval(&mut c, EVAL_READ, &args)
                 .await
-                .map_err(|e| fault(e, false))?;
+                .map_err(|e| fault(&e, false))?;
+            let response = reply.answer().map_err(|e| fault(&e, false))?;
             match response.as_slice() {
                 [tag, time, bytes] if tag == b"values" && bytes.is_empty() => me.observation(time),
                 _ => Err(Failure::Corrupt),

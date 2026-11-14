@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 use super::*;
+use crate::hex;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
@@ -293,7 +294,10 @@ fn bootstrap(backend: &OwnBackend) -> PreparedCandidate<Own> {
     prepare(c)
 }
 fn apply(server: &mut Server, backend: &OwnBackend, c: &PreparedCandidate<Own>) -> Vec<Vec<u8>> {
-    server.eval(COMMIT, &backend.commit_args(c, backend.info()).unwrap())
+    server.eval(
+        COMMIT,
+        &backend.commit_args(c, backend.info()).unwrap().bulks(),
+    )
 }
 fn at(key: &[u8]) -> Address {
     Address {
@@ -499,7 +503,7 @@ fn v4_real_server_atomic_receipts_fences_ranges_scans_and_bootstrap() {
     );
     s.del(&record(&base, control::NAMESPACE.0, control::DATASET_KEY));
     let reinit = bootstrap(&b);
-    let mut args = b.commit_args(&reinit, info).unwrap();
+    let mut args = b.commit_args(&reinit, info).unwrap().bulks();
     args[3] = format!("{base}o:new:root").into_bytes();
     assert_eq!(s.eval(COMMIT, &args)[0], b"expired");
 }
@@ -727,13 +731,13 @@ fn v4_real_server_lost_reply_replays_after_expiry_and_preparation_error_publishe
         before: Some(seconds + 2),
     });
     let c = prepare(c);
-    let args = b.commit_args(&c, info).unwrap();
+    let args = b.commit_args(&c, info).unwrap().bulks();
     let mut command = redis::cmd("EVAL");
     command
         .arg(format!("{COMMON}\n{COMMIT}"))
         .arg(1)
         .arg(META)
-        .arg(&*args);
+        .arg(&args);
     let client = redis::Client::open(format!("redis://127.0.0.1:{}", s.port)).unwrap();
     let mut dropped = client.get_connection().unwrap();
     dropped
@@ -778,12 +782,12 @@ fn v4_real_server_lost_reply_replays_after_expiry_and_preparation_error_publishe
             put(b"wrong type", b"never"),
         ],
     ));
-    let args = b.commit_args(&request, info).unwrap();
+    let args = b.commit_args(&request, info).unwrap().bulks();
     let refused: redis::RedisResult<redis::Value> = redis::cmd("EVAL")
         .arg(format!("{COMMON}\n{COMMIT}"))
         .arg(1)
         .arg(META)
-        .arg(&*args)
+        .arg(&args)
         .query(&mut s.conn);
     assert!(refused.unwrap_err().to_string().contains("V4_CORRUPT"));
     assert_eq!(s.get(&record(&base, [7; 16], b"first prepared")), None);

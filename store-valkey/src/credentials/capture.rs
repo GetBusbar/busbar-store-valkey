@@ -9,12 +9,16 @@ fn hex(c: u8) -> Option<u8> {
     }
 }
 
+/// Form decoding: `+` is a space, then percent-decoding, read in one pass.
 fn decode_form(s: &str) -> Bytes {
-    let spaced = Zeroizing::new(s.replace('+', " "));
-    decode(&spaced)
+    decode_with(s, true)
 }
 
 fn decode(s: &str) -> Bytes {
+    decode_with(s, false)
+}
+
+fn decode_with(s: &str, plus_is_space: bool) -> Bytes {
     let b = s.as_bytes();
     let mut out = Zeroizing::new(Vec::with_capacity(b.len()));
     let mut i = 0;
@@ -26,13 +30,21 @@ fn decode(s: &str) -> Bytes {
                 continue;
             }
         }
-        out.push(b[i]);
+        out.push(if plus_is_space && b[i] == b'+' {
+            b' '
+        } else {
+            b[i]
+        });
         i += 1;
     }
     out
 }
 
 fn remember(echoes: &mut Vec<Cred>, raw: &str, decoded: &Bytes) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: a settings URL's raw password spelling is captured once, as the settings parse"
+    )]
     echoes.push(Cred::captured(Zeroizing::new(raw.as_bytes().to_vec())));
     echoes.push(Cred::captured(decoded.clone()));
 }
@@ -58,8 +70,9 @@ fn lossy(bytes: &[u8]) -> Bytes {
             Err(e) => {
                 out.extend_from_slice(&rest[..e.valid_up_to()]);
                 out.extend_from_slice("\u{fffd}".as_bytes());
-                rest = &rest
-                    [e.valid_up_to() + e.error_len().unwrap_or(rest.len() - e.valid_up_to())..];
+                rest = &rest[e.valid_up_to()
+                    + e.error_len()
+                        .unwrap_or_else(|| rest.len() - e.valid_up_to())..];
             }
         }
     }
@@ -68,6 +81,7 @@ fn lossy(bytes: &[u8]) -> Bytes {
 
 pub(super) fn valkey(text: &str) -> CredUrl {
     let text = normalized(text);
+    // busbar:expect(bp::fresh_buffer, reason = "config: a settings URL's password spellings are captured once, as the settings parse")
     let mut echoes = Vec::new();
     let mut found = None;
     let mut error = None;
@@ -94,11 +108,16 @@ pub(super) fn valkey(text: &str) -> CredUrl {
     }
     let rest = &text[colon + 1..];
     if !supported || (!rest.starts_with("//") && (!unix || !rest.starts_with('/'))) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "config: an unsupported settings URL keeps only its scheme, named once as the settings parse"
+        )]
         let mut out = captured(format!("{scheme}:"), None, echoes);
         out.parsing_error = error;
         return out;
     }
     let mut ambiguous = false;
+    // busbar:expect(bp::fresh_buffer, reason = "config: a settings URL's public spelling is written once, as the settings parse")
     let mut public = String::with_capacity(text.len());
     public.push_str(scheme);
     public.push(':');

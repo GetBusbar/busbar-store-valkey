@@ -71,6 +71,7 @@ impl Prepared {
         }
         let reader = super::descriptor(source.header().physical)?;
         decode::verify_inventory(&layout, source, index_limit, anchor)?;
+        // busbar:expect(bp::fresh_buffer, reason = "boot: a migration indexes its source rows once, as it prepares")
         let mut entries = Vec::new();
         entries
             .try_reserve_exact(row_count)
@@ -82,12 +83,11 @@ impl Prepared {
                 .tables
                 .get(original.table as usize)
                 .ok_or(l::Error::Corrupt)?;
-            let columns = table.columns.iter().map(String::as_str).collect::<Vec<_>>();
             let classified = group::classify(
                 layout.profile,
                 layout.source_db,
                 &table.name,
-                &columns,
+                &table.columns,
                 original.native_key.expose_own(&Own::here()),
                 Row::decode(original.value.expose_own(&Own::here()))
                     .map_err(|_| l::Error::Corrupt)?,
@@ -142,6 +142,7 @@ impl Prepared {
                 return Err(l::Error::Bounds);
             }
         }
+        // busbar:expect(bp::fresh_buffer, reason = "boot: a migration reads one native group's rows once, as it materializes the group")
         let mut originals = Vec::new();
         originals
             .try_reserve_exact(end - start)
@@ -150,6 +151,10 @@ impl Prepared {
             let original = source.read_row(entry.ordinal)?;
             originals.push(original);
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a migration decodes one native group's cells once, as it materializes the group"
+        )]
         let cells = originals
             .iter()
             .map(|row| {
@@ -177,6 +182,7 @@ impl Prepared {
             .len()
             .checked_add(originals.len())
             .ok_or(l::Error::Bounds)?;
+        // busbar:expect(bp::fresh_buffer, reason = "boot: a migration encodes one native group's chunks once, as it materializes the group")
         let mut chunks = Vec::new();
         chunks
             .try_reserve_exact(total)
@@ -184,6 +190,10 @@ impl Prepared {
         // An atomic fact or evidence record has stable framing independent of page size.
         // Cached output means the normal sequence parses a complete native group once.
         for fact in facts {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: each migration chunk owns its group's digest, once per chunk"
+            )]
             let chunk = SourceChunk {
                 reader: self.reader,
                 family,
@@ -207,6 +217,10 @@ impl Prepared {
                 native_key: original.native_key,
                 value_digest: archive::digest(original.value.expose_own(&Own::here())),
             };
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "boot: each migration chunk owns its group's digest, once per chunk"
+            )]
             let chunk = SourceChunk::<Own> {
                 reader: self.reader,
                 family,
@@ -286,6 +300,7 @@ impl Prepared {
             None
         };
         let next = next.map(|(start, sequence)| {
+            // busbar:expect(bp::fresh_buffer, reason = "boot: a migration page owns its resume cursor")
             let mut value = Vec::with_capacity(48);
             value.extend_from_slice(&self.reader.decoder_digest());
             value.extend_from_slice(&(start as u64).to_le_bytes());
@@ -298,7 +313,11 @@ impl Prepared {
         coverage.update(&(start as u64).to_le_bytes());
         coverage.update(&(sequence as u64).to_le_bytes());
         coverage.update(encoded.expose_own(&Own::here()));
-        Ok(l::SourcePage {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "boot: a migration page owns its group's digest"
+        )]
+        let page = l::SourcePage {
             snapshot,
             family: l::INTERPRETED_SOURCE,
             rows: vec![l::SourceRow {
@@ -309,6 +328,7 @@ impl Prepared {
             next,
             source_digest: self.source_digest,
             coverage_digest: coverage.finish(),
-        })
+        };
+        Ok(page)
     }
 }
