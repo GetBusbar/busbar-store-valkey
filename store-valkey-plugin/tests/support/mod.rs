@@ -243,8 +243,7 @@ pub async fn bootstrap(backend: &dyn p::PersistenceBackend) {
         result: Secret::new(vec![]),
     };
     assert!(matches!(
-        backend
-            .commit_for_test(p::PreparedCandidate::new(candidate).unwrap())
+        commit(backend, p::PreparedCandidate::new(candidate).unwrap())
             .await
             .unwrap(),
         p::Decision::Applied(_)

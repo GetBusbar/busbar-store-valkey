@@ -1,10 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 use super::*;
-use std::process::{Command, Stdio};
-#[path = "../../../test-support/server.rs"]
-mod server;
-use server::{server_socket_path, Server};
+use busbar_contract::abi::sdk::store::v4::backend::CommitSlot;
+use busbar_contract::abi::sdk::store::v4::conformance as cases;
+use busbar_contract::abi::sdk::store::v4::slot::{SlotRow, Verdict};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::Instant;
+
+struct Server {
+    child: Child,
+    path: PathBuf,
+    socket: PathBuf,
+    _socket_directory: std::fs::File,
+    conn: redis::Connection,
+    port: u16,
+}
+
+fn server_socket_path(directory: &std::path::Path) -> (PathBuf, std::fs::File) {
+    // Keep the socket in the assigned fixture directory while avoiding Linux's
+    // 108-byte sockaddr_un limit under long CI roots. The parent retains this
+    // close-on-exec directory fd across server restarts; children do not inherit it.
+    let handle = std::fs::File::open(directory).unwrap();
+    #[cfg(target_os = "linux")]
+    let socket = {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!(
+            "/proc/{}/fd/{}/v.sock",
+            std::process::id(),
+            handle.as_raw_fd()
+        ))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let socket = directory.join("v.sock");
+    (socket, handle)
+}
 
 #[cfg(unix)]
 #[test]
@@ -200,10 +230,33 @@ fn slot_for(backend: &OwnBackend, c: &PreparedCandidate<Own>) -> CommitSlot {
     .unwrap()
 }
 fn apply(server: &mut Server, backend: &OwnBackend, c: &PreparedCandidate<Own>) -> Vec<Vec<u8>> {
+    apply_at(server, backend, c, slot_for(backend, c))
+}
+fn apply_at(
+    server: &mut Server,
+    backend: &OwnBackend,
+    c: &PreparedCandidate<Own>,
+    slot: CommitSlot,
+) -> Vec<Vec<u8>> {
     server.eval(
         COMMIT,
-        &backend.commit_args(c, backend.info()).unwrap().bulks(),
+        &backend.commit_args(c, backend.info(), slot).unwrap(),
     )
+}
+/// The writer's slot-row hash (STORE-TRANSACTIONS §2.6 valkey).
+fn slot_hash(base: &str, writer: [u8; 16]) -> String {
+    format!("{base}s:{}", hex(&writer))
+}
+/// The key a host-side caller sends: self-fenced when the candidate proves it,
+/// otherwise the op's own slot at seq 1 (the same rule as [`slot_for`]).
+fn host_key(c: &p::PreparedCandidate) -> p::CommitKey {
+    match p::SelfFenced::check(c) {
+        Ok(proof) => p::CommitKey::self_fenced(&proof),
+        Err(_) => {
+            let op = c.candidate().id.operation;
+            cases::slot(u32::from(u16::from_le_bytes([op[0], op[1]])), 1)
+        }
+    }
 }
 fn at(key: &[u8]) -> Address {
     Address {
@@ -475,10 +528,19 @@ fn v4_real_server_atomic_slot_rows_fences_ranges_scans_and_bootstrap() {
     );
     assert_eq!(row(&mut s, 10), None, "a FENCED send records nothing");
     s.del(&record(&base, control::NAMESPACE.0, control::DATASET_KEY));
-    let reinit = bootstrap(&b);
-    let mut args = b.commit_args(&reinit, info).unwrap().bulks();
-    args[3] = format!("{base}o:new:root").into_bytes();
-    assert_eq!(s.eval(COMMIT, &args)[0], b"expired");
+    // Slot rows alone keep the dataset non-empty: a re-initialization is FENCED.
+    assert_eq!(apply(&mut s, &b, &bootstrap(&b))[0], b"fenced");
+}
+/// The recorded answer of `c`'s latest send on slot 771 (its seq-2 row).
+fn answer_at(s: &mut Server, b: &OwnBackend, c: &PreparedCandidate<Own>) -> Vec<Vec<u8>> {
+    let raw: Vec<u8> = redis::cmd("HGET")
+        .arg(slot_hash(&prefix(b.info()), c.candidate().id.writer))
+        .arg("771")
+        .query(&mut s.conn)
+        .unwrap();
+    let row = SlotRow::decode_packed(&raw).unwrap();
+    assert_eq!(row.verdict, Verdict::Applied);
+    vec![b"applied".to_vec(), row.observed.to_le_bytes().to_vec()]
 }
 
 #[test]
@@ -675,11 +737,13 @@ fn v4_real_server_door_uses_host_connections_and_returns_persistent_metadata() {
         let values=[control::Dataset{id:info.dataset,writer_epoch:1}.encode().unwrap().to_vec(),control::Writer{retired_through:0,admitted_through:1}.encode().unwrap().to_vec()];
         let id=AttemptId{dataset:info.dataset,writer:[2;16],operation:[1;16],writer_epoch:1,execution_epoch:1};
         let initial=p::Candidate{id,codec:p::CANDIDATE_VERSION,predicates:addresses.iter().map(|a|Predicate{address:a.clone(),expected:ExpectedValue::Absent}).collect(),mutations:addresses.into_iter().zip(values).map(|(address,value)|Mutation::Put{address,value:Secret::new(value)}).collect(),time:None,result:Secret::new(Vec::new())};
-        assert!(matches!(store.commit_for_test(PreparedCandidate::new(initial).unwrap()).await.unwrap(),Decision::Applied(_)));
+        let initial=PreparedCandidate::new(initial).unwrap();let key=host_key(&initial);
+        assert!(key.is_self_fenced());
+        assert!(matches!(store.commit(initial,key).await.unwrap(),Decision::Applied(_)));
         let c=p::Candidate{id:AttemptId{operation:[3;16],..id},codec:p::CANDIDATE_VERSION,predicates:Vec::new(),mutations:vec![Mutation::Put{address:at(b"host"),value:Secret::new(b"through connector".to_vec())}],time:None,result:Secret::new(b"result".to_vec())};
         let c=PreparedCandidate::new(c).unwrap();
-        assert!(matches!(store.commit_for_test(c.clone()).await.unwrap(),Decision::Applied(_)));
-        assert!(matches!(store.commit_for_test(c).await.unwrap(),Decision::Applied(_)));
+        assert!(matches!(store.commit(c.clone(),host_key(&c)).await.unwrap(),Decision::Applied(_)));
+        assert!(matches!(store.commit(c.clone(),host_key(&c)).await.unwrap(),Decision::Applied(_)));
         let read=store.read(Arc::new(p::Read{dataset:info.dataset,addresses:vec![at(b"host"),at(b"absent")],time:None})).await.unwrap();
         assert!(matches!(read,ReadResult::Values{values,..} if values.len()==2 && values[0].is_some() && values[1].is_none()));
         let scan=store.scan(Arc::new(p::Scan{dataset:info.dataset,namespace:NamespaceId([7;16]),prefix:Vec::new(),after:None,generation:None,allow_change:false,max_items:10,max_bytes:1024})).await.unwrap();
@@ -983,7 +1047,7 @@ fn v4_real_server_lost_reply_replays_slot_row_after_expiry_and_preparation_error
         before: Some(seconds + 2),
     });
     let c = prepare(c);
-    let args = b.commit_args(&c, info).unwrap().bulks();
+    let args = b.commit_args(&c, info, slot_for(&b, &c)).unwrap();
     let mut command = redis::cmd("EVAL");
     command
         .arg(format!("{COMMON}\n{COMMIT}"))
@@ -1043,7 +1107,9 @@ fn v4_real_server_lost_reply_replays_slot_row_after_expiry_and_preparation_error
             put(b"wrong type", b"never"),
         ],
     ));
-    let args = b.commit_args(&request, info).unwrap().bulks();
+    let args = b
+        .commit_args(&request, info, slot_for(&b, &request))
+        .unwrap();
     let refused: redis::RedisResult<redis::Value> = redis::cmd("EVAL")
         .arg(format!("{COMMON}\n{COMMIT}"))
         .arg(1)
@@ -1347,7 +1413,8 @@ fn native_bootstrap_lifecycle(resume: bool, large: bool, broad: bool) {
                 Mutation::Put{address:writer,value:Secret::new(control::Writer{retired_through:0,admitted_through:1}.encode().unwrap().to_vec())}],
             time:None,result:Secret::new(Vec::new()),
         }).unwrap();
-        let initial_result=target.commit_for_test(initial).await.unwrap();
+        let key=host_key(&initial);
+        let initial_result=target.commit(initial,key).await.unwrap();
         assert!(matches!(initial_result,Decision::Applied(_)),"native initialization decision: {initial_result:?}");
         // The store only compares and writes (decision 185): the host decided this
         // Finish. An undecodable marker whose digest matches still publishes.
@@ -1661,7 +1728,7 @@ async fn native_checkpoint(
     let fingerprint = candidate.fingerprint();
     let key = host_key(&candidate);
     assert!(matches!(
-        backend.commit_for_test(candidate).await.unwrap(),
+        backend.commit(candidate, key).await.unwrap(),
         Decision::Applied(_)
     ));
     p::lifecycle::FinishDecision {
@@ -1945,15 +2012,418 @@ fn assert_native_unrelated_writes(conn: &mut redis::Connection) {
     }
 }
 
-/// Ladder S22 pin: the v4 key spelling is lower-case hex of each binary component.
-#[test]
-fn v4_key_spelling_is_lower_case_hex() {
-    assert_eq!(
-        record("p:", [0xab; 16], b"\0\xffZ"),
-        format!("p:r:{}:00ff5a", "ab".repeat(16))
-    );
-    assert_eq!(
-        record_prefix("p:", [0x0f; 16]),
-        format!("p:r:{}:", "0f".repeat(16))
-    );
+/// The argument builders as they were before commands were encoded in place: the oracle the
+/// encoded commands must match byte for byte.
+mod encoded_oracle {
+    use super::*;
+    use crate::resp::encode;
+
+    const OLD_GUARD: &str = "local raw=redis.call('GET',KEYS[2]); if not raw then return redis.error_reply('V4_SOURCE_CHANGED') end local c=cjson.decode(raw); local token=ARGV[#ARGV]; table.remove(ARGV); if c.stage<4 or #c.token~=32 or string.char(unpack(c.token))~=token then return redis.error_reply('V4_SOURCE_CHANGED') end\n";
+
+    /// What each `EVALSHA` is the SHA of: the very body the old `EVAL` sent, plain and guarded.
+    #[test]
+    fn script_bodies_are_the_old_eval_sources() {
+        for (script, source) in [
+            (&CONNECT_SCRIPT, CONNECT),
+            (&READ_SCRIPT, READ),
+            (&SCAN_SCRIPT, SCAN),
+            (&COMMIT_SCRIPT, COMMIT),
+            (&GC_SCRIPT, GC),
+        ] {
+            assert_eq!(script.plain, format!("{COMMON}\n{source}"));
+            assert_eq!(script.guarded, format!("{OLD_GUARD}{COMMON}\n{source}"));
+        }
+    }
+
+    /// The SHA slot sits where [`sha_at`] says, plain and guarded, so the loaded SHA lands on it.
+    #[test]
+    fn sha_slot_is_where_it_is_filled() {
+        let b = backend();
+        let args = eval_args(&READ_SCRIPT, |e| {
+            e.arg(&b.derived().persistent);
+            e.arg(b"");
+            e.arg(b"");
+        });
+        let at = sha_at(args.argc + 4);
+        assert_eq!(
+            &args.bytes[at - 5..at + SHA_LEN + 2],
+            b"$40\r\n0000000000000000000000000000000000000000\r\n"
+        );
+        let guarded = args.guarded([1; 16], b"t");
+        let at = sha_at(args.argc + 6);
+        assert_eq!(
+            &guarded[at - 5..at + SHA_LEN + 2],
+            b"$40\r\n0000000000000000000000000000000000000000\r\n"
+        );
+    }
+
+    fn guard(time: Option<TimeGuard>) -> [Vec<u8>; 2] {
+        [
+            time.and_then(|v| v.not_before)
+                .map(|v| v.to_le_bytes().to_vec())
+                .unwrap_or_default(),
+            time.and_then(|v| v.before)
+                .map(|v| v.to_le_bytes().to_vec())
+                .unwrap_or_default(),
+        ]
+    }
+    /// `cmd("EVALSHA").arg(SHA_SLOT).arg(1).arg(META).arg(args)`, encoded (the SHA is filled when
+    /// sent; [`script_bodies_are_the_old_eval_sources`] pins what it is the SHA of).
+    fn evalsha(args: &[Vec<u8>]) -> Vec<u8> {
+        let mut all = vec![
+            b"EVALSHA".to_vec(),
+            SHA_SLOT.to_vec(),
+            b"1".to_vec(),
+            META.as_bytes().to_vec(),
+        ];
+        all.extend_from_slice(args);
+        let mut out = Vec::new();
+        encode(&all, &mut out);
+        out
+    }
+    fn guarded(id: [u8; 16], args: &[Vec<u8>], token: &[u8]) -> Vec<u8> {
+        let mut all = vec![
+            b"EVALSHA".to_vec(),
+            SHA_SLOT.to_vec(),
+            b"2".to_vec(),
+            format!("busbar:v4:bootstrap:target:{}", hex(&id)).into_bytes(),
+            b"busbar:v4:bootstrap".to_vec(),
+        ];
+        all.extend_from_slice(args);
+        all.push(token.to_vec());
+        let mut out = Vec::new();
+        encode(&all, &mut out);
+        out
+    }
+    fn commit_args(
+        b: &OwnBackend,
+        candidate: &PreparedCandidate<Own>,
+        info: BackendInfo,
+    ) -> Result<Vec<Vec<u8>>, Failure> {
+        let source = candidate.candidate();
+        source.validate().map_err(|_| Failure::Refused)?;
+        let base = prefix(info);
+        let id = source.id;
+        let bounds = guard(source.time);
+        let mut args = vec![
+            persistent(info),
+            base.as_bytes().to_vec(),
+            info.dataset.0.to_vec(),
+            format!("{base}o:{}:{}", hex(&id.writer), hex(&id.operation)).into_bytes(),
+            candidate.fingerprint().to_vec(),
+            id.execution_epoch.to_le_bytes().to_vec(),
+            id.writer_epoch.to_le_bytes().to_vec(),
+            record(&base, control::NAMESPACE.0, control::DATASET_KEY).into_bytes(),
+            record(&base, control::NAMESPACE.0, &control::writer_key(id.writer)).into_bytes(),
+            bounds[0].clone(),
+            bounds[1].clone(),
+            if control::initialization(source, info.dataset) {
+                b"1".to_vec()
+            } else {
+                b"0".to_vec()
+            },
+            source.result.expose_own(&b.0.owner).clone(),
+            record_prefix(&base, control::NAMESPACE.0).into_bytes(),
+            record_prefix(&base, control::GENERATION_NAMESPACE.0).into_bytes(),
+            record_prefix(&base, control::IMPORT_NAMESPACE.0).into_bytes(),
+            source.predicates.len().to_string().into_bytes(),
+        ];
+        for item in &source.predicates {
+            args.push(record(&base, item.address.namespace, &item.address.key).into_bytes());
+            args.push(match &item.expected {
+                ExpectedValue::Absent => vec![0],
+                ExpectedValue::Exact(v) => {
+                    let mut value = vec![1];
+                    value.extend_from_slice(v.expose_own(&b.0.owner));
+                    value
+                }
+            });
+        }
+        args.push(source.mutations.len().to_string().into_bytes());
+        for item in &source.mutations {
+            let (kind, key, value, namespace) = match item {
+                Mutation::Put { address, value } => (
+                    b"put".to_vec(),
+                    record(&base, address.namespace, &address.key),
+                    value.expose_own(&b.0.owner).clone(),
+                    address.namespace,
+                ),
+                Mutation::Delete(address) => (
+                    b"delete".to_vec(),
+                    record(&base, address.namespace, &address.key),
+                    Vec::new(),
+                    address.namespace,
+                ),
+                Mutation::DeleteRange {
+                    namespace,
+                    prefix: raw,
+                    exact_key_length,
+                } => {
+                    let before = record_prefix(&base, namespace.0);
+                    let bytes = usize::try_from(*exact_key_length)
+                        .ok()
+                        .and_then(|n| n.checked_mul(2))
+                        .and_then(|n| n.checked_add(before.len()))
+                        .ok_or(Failure::Refused)?;
+                    (
+                        b"range".to_vec(),
+                        format!("{before}{}", hex(raw)),
+                        bytes.to_string().into_bytes(),
+                        namespace.0,
+                    )
+                }
+            };
+            args.extend([kind, key.into_bytes(), value, hex(&namespace).into_bytes()]);
+        }
+        Ok(args)
+    }
+    fn read_args(info: BackendInfo, request: &p::Read) -> Vec<Vec<u8>> {
+        let base = prefix(info);
+        let bounds = guard(request.time);
+        let mut args = vec![persistent(info), bounds[0].clone(), bounds[1].clone()];
+        args.extend(
+            request
+                .addresses
+                .iter()
+                .map(|a| record(&base, a.namespace, &a.key).into_bytes()),
+        );
+        args
+    }
+    fn scan_args(info: BackendInfo, request: &p::Scan) -> Vec<Vec<u8>> {
+        let base = prefix(info);
+        let ns = request.namespace.0;
+        vec![
+            persistent(info),
+            base.as_bytes().to_vec(),
+            record(&base, control::GENERATION_NAMESPACE.0, &ns).into_bytes(),
+            request
+                .generation
+                .map(|v| v.to_le_bytes().to_vec())
+                .unwrap_or_default(),
+            if request.allow_change {
+                b"1".to_vec()
+            } else {
+                b"0".to_vec()
+            },
+            request
+                .after
+                .as_ref()
+                .map(|v| hex(v).into_bytes())
+                .unwrap_or_default(),
+            request.max_items.to_string().into_bytes(),
+            request.max_bytes.to_string().into_bytes(),
+            record_prefix(&base, ns).into_bytes(),
+            hex(&request.prefix).into_bytes(),
+            if request.after.is_some() {
+                b"1".to_vec()
+            } else {
+                b"0".to_vec()
+            },
+        ]
+    }
+
+    fn times() -> [Option<TimeGuard>; 4] {
+        [
+            None,
+            Some(TimeGuard {
+                not_before: Some(7),
+                before: None,
+            }),
+            Some(TimeGuard {
+                not_before: None,
+                before: Some(u64::MAX),
+            }),
+            Some(TimeGuard {
+                not_before: Some(0),
+                before: Some(1 << 40),
+            }),
+        ]
+    }
+
+    fn candidates(b: &OwnBackend) -> Vec<PreparedCandidate<Own>> {
+        let mut all = vec![bootstrap(b)];
+        let ranges = [2_u64, 3, 5, 1 << 20];
+        for (n, time) in times().into_iter().enumerate() {
+            let mut c = candidate(
+                b,
+                40 + n as u8,
+                vec![
+                    put(b"a\0", b"secret"),
+                    put(b"", b""),
+                    put(&[0xff; 300], &[7; 1000]),
+                    Mutation::Delete(at(b"gone")),
+                    Mutation::DeleteRange {
+                        namespace: NamespaceId([9; 16]),
+                        prefix: b"p\x01".to_vec(),
+                        exact_key_length: ranges[n],
+                    },
+                    Mutation::DeleteRange {
+                        namespace: NamespaceId([3; 16]),
+                        prefix: Vec::new(),
+                        exact_key_length: 0,
+                    },
+                ],
+            );
+            c.time = time;
+            c.result = Secret::held(vec![n as u8; n * 3]);
+            c.predicates = vec![
+                Predicate {
+                    address: at(b"x"),
+                    expected: ExpectedValue::Absent,
+                },
+                Predicate {
+                    address: at(&[0; 17]),
+                    expected: ExpectedValue::Exact(Secret::held(b"exact".to_vec())),
+                },
+                Predicate {
+                    address: at(b"empty"),
+                    expected: ExpectedValue::Exact(Secret::held(Vec::new())),
+                },
+            ];
+            all.push(PreparedCandidate::new(c).expect("a valid candidate"));
+        }
+        // A range length whose physical byte count overflows is refused by both.
+        let huge = candidate(
+            b,
+            60,
+            vec![Mutation::DeleteRange {
+                namespace: NamespaceId([9; 16]),
+                prefix: Vec::new(),
+                exact_key_length: u64::MAX,
+            }],
+        );
+        all.extend(PreparedCandidate::new(huge).ok());
+        all
+    }
+
+    #[test]
+    fn encoded_commit_is_the_old_eval_byte_for_byte() {
+        let b = backend();
+        let other = backend().info();
+        let mut checked = 0;
+        let mut refused = 0;
+        for prepared in candidates(&b) {
+            for info in [b.info(), other] {
+                let old = commit_args(&b, &prepared, info);
+                let new = b.commit_eval(&prepared, info);
+                match (old, new) {
+                    (Ok(old), Ok(new)) => {
+                        assert_eq!(*new.bytes, evalsha(&old));
+                        assert_eq!(new.bytes.capacity(), new.bytes.len());
+                        // Everything before the ARGV is the public command head.
+                        assert!(new.bytes[..new.argv_at]
+                            .ends_with(b"\r\n$18\r\nbusbar:v4:metadata\r\n"));
+                        assert_eq!(
+                            new.argv_at
+                                + old
+                                    .iter()
+                                    .map(|a| a.len().to_string().len() + a.len() + 5)
+                                    .sum::<usize>(),
+                            new.bytes.len()
+                        );
+                        assert_eq!(new.argv_strings(), old);
+                        let token = [0xa5; 32];
+                        assert_eq!(
+                            *new.guarded([4; 16], &token),
+                            guarded([4; 16], &old, &token)
+                        );
+                        checked += 1;
+                    }
+                    (old, new) => {
+                        assert_eq!(old.err(), new.err());
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 10);
+        eprintln!("refused by both: {refused}");
+    }
+
+    #[test]
+    fn encoded_read_scan_and_clock_are_the_old_eval_byte_for_byte() {
+        let b = backend();
+        let info = b.info();
+        for time in times() {
+            for addresses in [
+                vec![],
+                vec![at(b"k")],
+                (0..40_u32).map(|i| at(&i.to_be_bytes())).collect(),
+                vec![Address {
+                    namespace: control::GENERATION_NAMESPACE.0,
+                    key: vec![7; 16],
+                }],
+            ] {
+                let request = p::Read {
+                    dataset: info.dataset,
+                    addresses,
+                    time,
+                };
+                let new = b.read_eval(&request);
+                let old = read_args(info, &request);
+                assert_eq!(*new.bytes, evalsha(&old));
+                assert_eq!(new.argv_strings(), old);
+                assert_eq!(*new.guarded([1; 16], b"t"), guarded([1; 16], &old, b"t"));
+            }
+        }
+        for after in [None, Some(Vec::new()), Some(b"a\0\xff".to_vec())] {
+            for (generation, allow_change) in [(None, false), (Some(9), true), (Some(0), false)] {
+                for (max_items, max_bytes) in [(1, 1), (100, 1 << 20), (usize::MAX, usize::MAX)] {
+                    let request = p::Scan {
+                        dataset: info.dataset,
+                        namespace: NamespaceId([7; 16]),
+                        prefix: b"pre\0".to_vec(),
+                        after: after.clone(),
+                        generation,
+                        allow_change,
+                        max_items,
+                        max_bytes,
+                    };
+                    let new = b.scan_eval(&request);
+                    let old = scan_args(info, &request);
+                    assert_eq!(*new.bytes, evalsha(&old));
+                    assert_eq!(new.argv_strings(), old);
+                }
+            }
+        }
+        let clock = eval_args(&READ_SCRIPT, |e| {
+            e.arg(&b.derived().persistent);
+            e.arg(b"");
+            e.arg(b"");
+        });
+        assert_eq!(
+            *clock.bytes,
+            evalsha(&[persistent(info), Vec::new(), Vec::new()])
+        );
+        let base = prefix(info);
+        let connect = eval_args(&CONNECT_SCRIPT, |e| {
+            e.arg(&persistent(info));
+            e.arg(base.as_bytes());
+        });
+        assert_eq!(
+            *connect.bytes,
+            evalsha(&[persistent(info), base.as_bytes().to_vec()])
+        );
+        let writer = [2; 16];
+        let address = record(&base, control::NAMESPACE.0, &control::writer_key(writer));
+        let gc = b.gc_eval(writer, 5);
+        assert_eq!(
+            *b.writer_read_eval(writer).bytes,
+            evalsha(&[
+                persistent(info),
+                Vec::new(),
+                Vec::new(),
+                address.as_bytes().to_vec()
+            ])
+        );
+        assert_eq!(
+            *gc.bytes,
+            evalsha(&[
+                persistent(info),
+                address.into_bytes(),
+                5_u64.to_le_bytes().to_vec(),
+                format!("{base}o:{}:", hex(&writer)).into_bytes(),
+            ])
+        );
+    }
 }

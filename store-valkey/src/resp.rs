@@ -571,158 +571,57 @@ fn walk(buf: &[u8], at: usize, depth: usize) -> RedisResult<Option<(Value, usize
     }
 }
 
-/// Room ahead of a command's arguments for its array header: `*`, any `usize` and CRLF.
-const HEADER: usize = 1 + 20 + 2;
-
-/// A command's arguments, encoded as RESP2 bulk strings as they are written, behind room for the
-/// array header: from its first argument to the wire, a command is this one buffer. It wipes its
-/// bytes when dropped and whenever it outgrows an allocation, as arguments may carry secrets.
-pub struct Args {
-    /// `HEADER` bytes of room (the header right-aligned in it), then the encoded arguments.
-    buf: Vec<u8>,
-    /// Where the array header starts.
-    start: usize,
-    /// Bulk strings written.
-    count: usize,
+/// The number of decimal digits in `n`.
+fn decimal_len(mut n: u64) -> usize {
+    let mut len = 1;
+    while n >= 10 {
+        n /= 10;
+        len += 1;
+    }
+    len
 }
 
-impl Args {
-    pub(crate) fn new() -> Self {
-        let mut args = Self {
-            buf: Vec::new(),
-            start: HEADER,
-            count: 0,
-        };
-        args.reserve(HEADER + 64);
-        args.buf.resize(HEADER, 0);
-        args.seal();
-        args
-    }
-
-    /// Room for `more` bytes, moving to a larger allocation (and wiping the old one) when needed.
-    fn reserve(&mut self, more: usize) {
-        if self.buf.capacity() - self.buf.len() >= more {
-            return;
+/// Append `n` in decimal, as `n.to_string()` spells it, without a heap string.
+fn push_decimal(out: &mut Vec<u8>, mut n: u64) {
+    let mut digits = [0_u8; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
         }
-        let want = self
-            .buf
-            .len()
-            .saturating_add(more)
-            .max(self.buf.capacity().saturating_mul(2));
-        // Growing in place would retire the old allocation without wiping the arguments in it.
-        let mut old = std::mem::replace(&mut self.buf, Vec::with_capacity(want));
-        self.buf.extend_from_slice(&old);
-        zeroize::Zeroize::zeroize(&mut old);
     }
-
-    /// Write the array header for the arguments so far, right-aligned in the room.
-    fn seal(&mut self) {
-        let count = Decimal::new(self.count);
-        let digits = count.as_bytes();
-        self.start = HEADER - (1 + digits.len() + 2);
-        self.buf[self.start] = b'*';
-        self.buf[self.start + 1..HEADER - 2].copy_from_slice(digits);
-        self.buf[HEADER - 2..HEADER].copy_from_slice(b"\r\n");
-    }
-
-    /// One bulk string: `bytes`.
-    pub fn bulk(&mut self, bytes: &[u8]) {
-        let len = Decimal::new(bytes.len());
-        self.reserve(1 + len.as_bytes().len() + 2 + bytes.len() + 2);
-        self.buf.push(b'$');
-        self.buf.extend_from_slice(len.as_bytes());
-        self.buf.extend_from_slice(b"\r\n");
-        self.buf.extend_from_slice(bytes);
-        self.buf.extend_from_slice(b"\r\n");
-        self.count += 1;
-        self.seal();
-    }
-
-    /// One bulk string: `text` as it displays, written in place (measured first, so the length
-    /// prefix is exact and nothing is formatted into a String).
-    pub fn bulk_fmt(&mut self, text: fmt::Arguments<'_>) {
-        struct Measure(usize);
-        impl fmt::Write for Measure {
-            fn write_str(&mut self, s: &str) -> fmt::Result {
-                self.0 += s.len();
-                Ok(())
-            }
-        }
-        struct Append<'a>(&'a mut Vec<u8>);
-        impl fmt::Write for Append<'_> {
-            fn write_str(&mut self, s: &str) -> fmt::Result {
-                self.0.extend_from_slice(s.as_bytes());
-                Ok(())
-            }
-        }
-        let mut measure = Measure(0);
-        // Neither writer fails; a Display impl that errs leaves its bulk short and the server refuses it.
-        let _ = fmt::write(&mut measure, text);
-        let len = Decimal::new(measure.0);
-        self.reserve(1 + len.as_bytes().len() + 2 + measure.0 + 2);
-        self.buf.push(b'$');
-        self.buf.extend_from_slice(len.as_bytes());
-        self.buf.extend_from_slice(b"\r\n");
-        let _ = fmt::write(&mut Append(&mut self.buf), text);
-        self.buf.extend_from_slice(b"\r\n");
-        self.count += 1;
-        self.seal();
-    }
-
-    /// One bulk string: `parts`, one after another.
-    pub fn bulk_parts(&mut self, parts: &[&[u8]]) {
-        let total = parts.iter().map(|part| part.len()).sum::<usize>();
-        let len = Decimal::new(total);
-        self.reserve(1 + len.as_bytes().len() + 2 + total + 2);
-        self.buf.push(b'$');
-        self.buf.extend_from_slice(len.as_bytes());
-        self.buf.extend_from_slice(b"\r\n");
-        for part in parts {
-            self.buf.extend_from_slice(part);
-        }
-        self.buf.extend_from_slice(b"\r\n");
-        self.count += 1;
-        self.seal();
-    }
-
-    /// Append an argument.
-    pub fn arg<T: ToArgs>(&mut self, a: T) -> &mut Self {
-        a.write_args(self);
-        self
-    }
-
-    /// The bulk strings written, each as its own bytes: for tests that drive a script directly.
-    #[cfg(test)]
-    pub(crate) fn bulks(&self) -> Vec<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut at = HEADER;
-        while at < self.buf.len() {
-            let (len, next) = line(&self.buf, at + 1).expect("an encoded bulk header");
-            let len: usize = std::str::from_utf8(len).unwrap().parse().unwrap();
-            out.push(self.buf[next..next + len].to_vec());
-            at = next + len + 2;
-        }
-        out
-    }
-
-    /// Append arguments already encoded in `other`, as they are.
-    fn append(&mut self, other: &Args) {
-        let body = &other.buf[HEADER..];
-        self.reserve(body.len());
-        self.buf.extend_from_slice(body);
-        self.count += other.count;
-        self.seal();
-    }
-
-    /// The whole command: its array header, then its bulk strings.
-    fn encoded(&self) -> &[u8] {
-        &self.buf[self.start..]
-    }
+    out.extend_from_slice(&digits[at..]);
 }
 
-impl Drop for Args {
-    fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.buf);
+/// The encoded size of one bulk string of `len` payload bytes: `$L\r\n{data}\r\n`.
+fn bulk_len(len: usize) -> usize {
+    1 + decimal_len(len as u64) + 2 + len + 2
+}
+
+/// The encoded size of an array header of `count` items: `*N\r\n`.
+fn header_len(count: usize) -> usize {
+    1 + decimal_len(count as u64) + 2
+}
+
+/// The exact encoded size of one RESP2 command, for pre-allocation.
+fn encode_len(args: &[Vec<u8>]) -> usize {
+    header_len(args.len()) + args.iter().map(|a| bulk_len(a.len())).sum::<usize>()
+}
+
+/// Encode one command (an array of bulk strings) onto `out`.
+pub fn encode(args: &[Vec<u8>], out: &mut Vec<u8>) {
+    out.push(b'*');
+    push_decimal(out, args.len() as u64);
+    out.extend_from_slice(b"\r\n");
+    for a in args {
+        out.push(b'$');
+        push_decimal(out, a.len() as u64);
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(a);
+        out.extend_from_slice(b"\r\n");
     }
 }
 
@@ -1271,7 +1170,11 @@ impl Conn {
         for c in cmds {
             encode(c.as_ref(), &mut out);
         }
-        self.wire.write_all(&out).await.map_err(|e| {
+        self.send_encoded(&out).await
+    }
+
+    async fn send_encoded(&mut self, bytes: &[u8]) -> RedisResult<()> {
+        self.wire.write_all(bytes).await.map_err(|e| {
             self.wire.discard();
             RedisError::io(&e)
         })

@@ -30,7 +30,11 @@ fn decode_with(s: &str, plus_is_space: bool) -> Bytes {
                 continue;
             }
         }
-        busbar_contract::secure::append(&mut out, &[b[i]]);
+        out.push(if plus_is_space && b[i] == b'+' {
+            b' '
+        } else {
+            b[i]
+        });
         i += 1;
     }
     out
@@ -64,10 +68,11 @@ fn lossy(bytes: &[u8]) -> Bytes {
                 break;
             }
             Err(e) => {
-                busbar_contract::secure::append(&mut out, &rest[..e.valid_up_to()]);
-                busbar_contract::secure::append(&mut out, "\u{fffd}".as_bytes());
-                rest = &rest
-                    [e.valid_up_to() + e.error_len().unwrap_or(rest.len() - e.valid_up_to())..];
+                out.extend_from_slice(&rest[..e.valid_up_to()]);
+                out.extend_from_slice("\u{fffd}".as_bytes());
+                rest = &rest[e.valid_up_to()
+                    + e.error_len()
+                        .unwrap_or_else(|| rest.len() - e.valid_up_to())..];
             }
         }
     }

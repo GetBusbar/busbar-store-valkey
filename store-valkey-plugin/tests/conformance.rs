@@ -305,23 +305,20 @@ fn linked_and_dropped_preserve_every_primitive_operation() {
                 }],
             );
             assert!(matches!(
-                backend.commit_for_test(candidate.clone()).await.unwrap(),
+                commit(&backend, candidate.clone()).await.unwrap(),
                 p::Decision::Applied(_)
             ));
             assert!(matches!(
-                backend.commit_for_test(candidate).await.unwrap(),
+                commit(&backend, candidate).await.unwrap(),
                 p::Decision::Applied(_)
             ));
             assert!(matches!(
-                backend
-                    .commit_for_test(prepared(
-                        info,
-                        2,
-                        vec![],
-                        vec![p::Mutation::Delete(address.clone())]
-                    ))
-                    .await
-                    .unwrap(),
+                commit(
+                    &backend,
+                    prepared(info, 2, vec![], vec![p::Mutation::Delete(address.clone())])
+                )
+                .await
+                .unwrap(),
                 p::Decision::OpIdConflict
             ));
             let scan = |generation| p::Scan {
@@ -338,8 +335,9 @@ fn linked_and_dropped_preserve_every_primitive_operation() {
             assert_eq!(page.rows.len(), 1);
             assert_eq!(page.rows[0].0, address);
             assert!(matches!(
-                backend
-                    .commit_for_test(prepared(
+                commit(
+                    &backend,
+                    prepared(
                         info,
                         3,
                         vec![p::Predicate {
@@ -354,8 +352,9 @@ fn linked_and_dropped_preserve_every_primitive_operation() {
                 p::Decision::ConditionConflict
             ));
             assert!(matches!(
-                backend
-                    .commit_for_test(prepared(
+                commit(
+                    &backend,
+                    prepared(
                         info,
                         4,
                         vec![],

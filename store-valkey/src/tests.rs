@@ -173,7 +173,8 @@ fn unix_socket_urls_parse_as_the_upstream_driver_read_them() {
 }
 #[test]
 fn debug_output_redacts_the_url_password() {
-    let url = "rediss://user:s3cr3t@host:6379/0";
+    let password = test_secret("debug");
+    let url = format!("redis://user:{password}@host:6379/0");
     let store =
         crate::ValkeyStore::from_settings(format!(r#"{{"url":"{url}"}}"#).as_bytes()).unwrap();
     let t = parse_url(&url).unwrap();

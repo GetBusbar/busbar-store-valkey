@@ -1463,11 +1463,33 @@ impl OwnBackend {
     }
 }
 
-const TARGET_META: &str = "busbar:v4:bootstrap:target:";
-/// Whether any client in a `CLIENT LIST` reply satisfies `matches`. Every line is read, and each
-/// must name exactly one id.
-fn any_native_client(bytes: &[u8], matches: impl Fn(u64) -> bool) -> Result<bool, l::Error> {
-    let mut found = false;
+impl EvalArgs {
+    /// The same ARGV behind the native guard: `EVALSHA <sha of guard+script> 2 <target meta>
+    /// <journal> <ARGV...> <token>`, its SHA slot at [`sha_at`]`(argc + 6)`, filled when sent.
+    pub(super) fn guarded(&self, id: [u8; 16], token: &[u8]) -> Zeroizing<Vec<u8>> {
+        let meta = target_meta(id);
+        let Ok((guarded, _)) = crate::resp::command(|e| -> Result<(), std::convert::Infallible> {
+            e.arg(b"EVALSHA");
+            e.arg(&SHA_SLOT);
+            e.arg(b"2");
+            e.arg(meta.as_bytes());
+            e.arg(JOURNAL.as_bytes());
+            e.splice(self.argv(), self.argc);
+            e.arg(token);
+            Ok(())
+        });
+        guarded
+    }
+}
+
+fn target_meta(id: [u8; 16]) -> String {
+    format!("busbar:v4:bootstrap:target:{}", hex(&id))
+}
+struct NativeClient {
+    id: u64,
+}
+fn native_clients(bytes: &[u8]) -> Result<Vec<NativeClient>, l::Error> {
+    let mut clients = Vec::new();
     for line in bytes.split(|v| *v == b'\n').filter(|v| !v.is_empty()) {
         let mut id = None;
         for field in line.split(|v| *v == b' ') {
@@ -1496,9 +1518,9 @@ impl OwnBackend {
     pub(super) async fn native_eval<R>(
         &self,
         c: &mut Conn,
-        script: Script,
-        args: &Args,
-        read: impl FnOnce(&[&[u8]]) -> R,
+        script: &Script,
+        args: &mut EvalArgs,
+        answer: impl FnOnce(&[&[u8]]) -> R,
     ) -> Result<R, crate::resp::RedisError> {
         let binding = {
             let state = self
@@ -1513,20 +1535,14 @@ impl OwnBackend {
                 .map(|control| (control.id, control.token))
         };
         let Some((id, token)) = binding else {
-            return super::eval_in_place(c, script, args, read).await;
+            return args.run(c, answer).await;
         };
         self.authorize_target(c, id, token)
             .await
             .map_err(|_| crate::resp::RedisError::refused("V4_SOURCE_CHANGED"))?;
-        let mut command = cmd("EVAL");
-        command
-            .arg(script.guarded)
-            .arg(2)
-            .arg_fmt(format_args!("{TARGET_META}{}", Hex(&id)))
-            .arg(JOURNAL)
-            .arg(args)
-            .arg(token.as_slice());
-        c.query_in_place(&command, read).await
+        let mut guarded = args.guarded(id, &token);
+        let at = sha_at(args.argc + 6);
+        run_script(c, script, true, &mut guarded, at, answer).await
     }
     async fn authorize_target(
         &self,
@@ -1611,25 +1627,70 @@ impl OwnBackend {
         {
             return Err(l::Error::Refused);
         }
-        let base = Prefix(info.dataset.0);
-        let attempt = receipt.attempt;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: an upgrade's completion names its receipt key once, for its check and its publication"
-        )]
-        let receipt_key = format!(
-            "{base}o:{}:{}",
-            Hex(&attempt.writer),
-            Hex(&attempt.operation)
-        );
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: an upgrade's completion names its checkpoint key once, for its check and its publication"
-        )]
-        let checkpoint_key = format!(
-            "{base}r:{}:{}",
-            Hex(&receipt.checkpoint_address.namespace),
-            Hex(&receipt.checkpoint_address.key)
+        let (filled, stage) = match decision.phase {
+            l::CompletionPhase::Activation => (control.recovery, 4),
+            l::CompletionPhase::Complete => (control.completed, 5),
+        };
+        let next = if filled != [0; 32] {
+            // Step 1: the slot is written once. An equal digest is the replay of a
+            // published Finish: success, no write and no precondition.
+            if filled != decision.phase_digest {
+                return Err(l::Error::Refused);
+            }
+            control.clone()
+        } else {
+            // Step 2: an empty slot. Complete needs the Activation slot filled
+            // (stage 5); Activation needs the converted, unpublished target (stage 4).
+            if control.stage != stage
+                || (decision.phase == l::CompletionPhase::Complete && control.recovery == [0; 32])
+            {
+                return Err(l::Error::Refused);
+            }
+            self.publish_finish(c, &control, info, &decision).await?
+        };
+        let snapshot = self
+            .0
+            .bootstrap
+            .lock()
+            .map_err(|_| l::Error::Corrupt)?
+            .snapshot
+            .clone();
+        if decision.phase == l::CompletionPhase::Complete {
+            if let Some(snapshot) = snapshot {
+                snapshot.retire_worker()?;
+            }
+        }
+        // Step 3: replies come from the stored slots; Complete never moves RecoveryReady.
+        let recovery = l::RecoveryReady {
+            upgrade: next.id,
+            target: info.dataset,
+            activation_receipt_digest: next.recovery,
+            selector_digest: archive::digest(&next.target),
+        };
+        Ok(match decision.phase {
+            l::CompletionPhase::Activation => l::Response::RecoveryReady(recovery),
+            l::CompletionPhase::Complete => l::Response::ServingReady(l::ServingReady {
+                recovery,
+                completed_checkpoint_digest: decision.checkpoint_value_digest,
+            }),
+        })
+    }
+    /// The precondition and the write of an empty Finish slot, as one atomic step: the
+    /// stored checkpoint and marker bytes must hash to the supplied digests (Lua has no
+    /// SHA-256, so they are hashed here), and FINISH republishes only if those exact
+    /// bytes and the control record are still current.
+    async fn publish_finish(
+        &self,
+        c: &mut Conn,
+        control: &Control,
+        info: BackendInfo,
+        decision: &l::FinishDecision,
+    ) -> Result<Control, l::Error> {
+        let base = prefix(info);
+        let checkpoint_key = record(
+            &base,
+            decision.checkpoint_address.namespace,
+            &decision.checkpoint_address.key,
         );
         let marker_address = l::completion_marker_address(control.id);
         let marker_key = record(&base, marker_address.namespace, &marker_address.key);

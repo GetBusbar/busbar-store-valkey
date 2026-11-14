@@ -102,8 +102,28 @@ const KEPT_CONNECTIONS: usize = 8;
 /// key or field name (hex contains no separator character).
 pub(crate) use hex::encode as hex;
 
-/// Percent-decode public URL components (the upstream driver's username reading): a `%` not
-/// followed by two hex digits stays literal; bytes that are not UTF-8 refuse.
+/// The store's one monotonic clock. Request-path code reads it once per op and passes the
+/// reading down; the fleet check counts every read.
+pub(crate) fn now() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
+/// [`hex`] as it displays: the same lower-case digits, written where they are used.
+#[derive(Clone, Copy)]
+pub(crate) struct Hex<'a>(pub(crate) &'a [u8]);
+
+impl std::fmt::Display for Hex<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        for b in self.0 {
+            f.write_char(char::from(HEX_DIGITS[usize::from(b >> 4)]))?;
+            f.write_char(char::from(HEX_DIGITS[usize::from(b & 15)]))?;
+        }
+        Ok(())
+    }
+}
+
+/// Percent-decode public URL components (the upstream driver's username reading).
 fn percent_decode_utf8(s: &str) -> Option<String> {
     percent_encoding::percent_decode_str(s)
         .decode_utf8()
