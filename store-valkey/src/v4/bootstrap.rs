@@ -1421,6 +1421,25 @@ impl OwnBackend {
     }
 }
 
+impl EvalArgs {
+    /// The same ARGV behind the native guard: `EVALSHA <sha of guard+script> 2 <target meta>
+    /// <journal> <ARGV...> <token>`, its SHA slot at [`sha_at`]`(argc + 6)`, filled when sent.
+    pub(super) fn guarded(&self, id: [u8; 16], token: &[u8]) -> Zeroizing<Vec<u8>> {
+        let meta = target_meta(id);
+        let Ok((guarded, _)) = crate::resp::command(|e| -> Result<(), std::convert::Infallible> {
+            e.arg(b"EVALSHA");
+            e.arg(&SHA_SLOT);
+            e.arg(b"2");
+            e.arg(meta.as_bytes());
+            e.arg(JOURNAL.as_bytes());
+            e.splice(self.argv(), self.argc);
+            e.arg(token);
+            Ok(())
+        });
+        guarded
+    }
+}
+
 fn target_meta(id: [u8; 16]) -> String {
     format!("busbar:v4:bootstrap:target:{}", hex(&id))
 }
@@ -1457,12 +1476,13 @@ fn native_clients(bytes: &[u8]) -> Result<Vec<NativeClient>, l::Error> {
 impl OwnBackend {
     /// Target requests retain the native owner token and use their inactive
     /// metadata address. The existing primitive publication remains one MSET.
-    pub(super) async fn native_eval(
+    pub(super) async fn native_eval<R>(
         &self,
         c: &mut Conn,
-        script: &Lua,
-        args: &[Vec<u8>],
-    ) -> Result<Zeroizing<Vec<Vec<u8>>>, crate::resp::RedisError> {
+        script: &Script,
+        args: &mut EvalArgs,
+        answer: impl FnOnce(&[&[u8]]) -> R,
+    ) -> Result<R, crate::resp::RedisError> {
         let binding = {
             let state = self
                 .0
@@ -1476,23 +1496,14 @@ impl OwnBackend {
                 .map(|control| (control.id, control.token))
         };
         let Some((id, token)) = binding else {
-            return super::eval(c, &script.plain, args).await;
+            return args.run(c, answer).await;
         };
         self.authorize_target(c, id, token)
             .await
             .map_err(|_| crate::resp::RedisError::refused("V4_SOURCE_CHANGED"))?;
-        let meta = target_meta(id);
-        script
-            .guarded
-            .run(c, |command| {
-                command
-                    .arg(2)
-                    .arg(&meta)
-                    .arg(JOURNAL)
-                    .arg(args)
-                    .arg(token.as_slice());
-            })
-            .await
+        let mut guarded = args.guarded(id, &token);
+        let at = sha_at(args.argc + 6);
+        run_script(c, script, true, &mut guarded, at, answer).await
     }
     async fn authorize_target(
         &self,

@@ -4,7 +4,7 @@
 //! Normal primitive backend. Legacy decoding and migration are independent.
 //! Every candidate publishes exactly one native MSET after read-only preparation.
 
-use crate::resp::{cmd, Conn, Value};
+use crate::resp::{cmd, Conn, Encoder, Part, Value};
 use crate::{hex, ValkeyStore};
 use busbar_contract::abi::sdk::conn::Host;
 use busbar_contract::abi::sdk::store::v4::retirement::Horizon;
@@ -24,105 +24,191 @@ mod bootstrap;
 
 busbar_contract::own_seal!(Own);
 const META: &str = "busbar:v4:metadata";
+#[cfg(test)]
 const COMMON: &str = include_str!("common.lua");
+#[cfg(test)]
 const CONNECT: &str = include_str!("connect.lua");
+#[cfg(test)]
 const READ: &str = include_str!("read.lua");
+#[cfg(test)]
 const SCAN: &str = include_str!("scan.lua");
+#[cfg(test)]
 const COMMIT: &str = include_str!("commit.lua");
+#[cfg(test)]
 const GC: &str = include_str!("gc.lua");
-/// The upgrade guard a per-op script runs behind while a native upgrade holds its target: it
-/// checks the target's owner token, which travels as the last ARGV and is popped here.
-const GUARD: &str = "local raw=redis.call('GET',KEYS[2]); if not raw then return redis.error_reply('V4_SOURCE_CHANGED') end local c=cjson.decode(raw); local token=ARGV[#ARGV]; table.remove(ARGV); if c.stage<4 or #c.token~=32 or string.char(unpack(c.token))~=token then return redis.error_reply('V4_SOURCE_CHANGED') end\n";
+
+/// One v4 script's whole source, spelled at compile time: `<common>\n<script>`, and the same behind
+/// the native bootstrap guard ([`OwnBackend::native_eval`]). Each form is sent to the server once
+/// per process with `SCRIPT LOAD` (again only after a `NOSCRIPT`), and every op sends `EVALSHA` of
+/// the SHA1 the server returned (WASTE-STORES W17).
+struct Script {
+    plain: &'static str,
+    guarded: &'static str,
+    plain_sha: OnceLock<[u8; SHA_LEN]>,
+    guarded_sha: OnceLock<[u8; SHA_LEN]>,
+}
+/// A script SHA1 in hex, as `SCRIPT LOAD` answers it and `EVALSHA` takes it.
+const SHA_LEN: usize = 40;
+/// The SHA slot of a command encoded before the SHA is known; [`run_script`] fills it.
+const SHA_SLOT: [u8; SHA_LEN] = [b'0'; SHA_LEN];
 /// A script could not be loaded (or the server lost it twice in one op): nothing ran.
 const SCRIPT_UNAVAILABLE: &str = "V4_SCRIPT_UNAVAILABLE";
-
-/// A per-op script. Its body is sent once per process with `SCRIPT LOAD` (again only after the
-/// server answers `NOSCRIPT`), and every op sends `EVALSHA` of the SHA1 the server returned.
-struct Script {
-    guarded: bool,
-    source: &'static str,
-    sha: OnceLock<String>,
-}
 impl Script {
-    const fn new(source: &'static str, guarded: bool) -> Self {
-        Self {
-            guarded,
-            source,
-            sha: OnceLock::new(),
-        }
-    }
-    async fn load(&self, c: &mut Conn) -> Result<&str, crate::resp::RedisError> {
-        let body = if self.guarded {
-            format!("{GUARD}{COMMON}\n{}", self.source)
+    /// This form's SHA: the one this process already loaded, or a `SCRIPT LOAD` of the body when
+    /// none is kept yet or on `reload` (the server answered `NOSCRIPT`). The answer must be 40 hex
+    /// digits and, once kept, never changes: it is the SHA1 of a constant body.
+    async fn sha(
+        &self,
+        c: &mut Conn,
+        guarded: bool,
+        reload: bool,
+    ) -> Result<[u8; SHA_LEN], crate::resp::RedisError> {
+        let (body, kept) = if guarded {
+            (self.guarded, &self.guarded_sha)
         } else {
-            format!("{COMMON}\n{}", self.source)
+            (self.plain, &self.plain_sha)
         };
+        if let (false, Some(sha)) = (reload, kept.get()) {
+            return Ok(*sha);
+        }
         let unavailable = || crate::resp::RedisError::refused(SCRIPT_UNAVAILABLE);
-        let sha: String = cmd("SCRIPT")
+        let answer: Vec<u8> = cmd("SCRIPT")
             .arg("LOAD")
-            .arg(body.as_str())
+            .arg(body)
             .query(c)
             .await
             .map_err(|_| unavailable())?;
-        if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let sha: [u8; SHA_LEN] = answer.as_slice().try_into().map_err(|_| unavailable())?;
+        if !sha.iter().all(u8::is_ascii_hexdigit) || *kept.get_or_init(|| sha) != sha {
             return Err(unavailable());
         }
-        let kept = self.sha.get_or_init(|| sha.clone());
-        if *kept != sha {
-            return Err(unavailable());
-        }
-        Ok(kept)
+        Ok(sha)
     }
-    /// `EVALSHA <sha>` followed by what `tail` appends. A `NOSCRIPT` answer means nothing ran:
-    /// load once and retry once; a second `NOSCRIPT` is [`SCRIPT_UNAVAILABLE`].
-    async fn run(
-        &self,
-        c: &mut Conn,
-        tail: impl Fn(&mut crate::resp::Cmd),
-    ) -> Result<zeroize::Zeroizing<Vec<Vec<u8>>>, crate::resp::RedisError> {
-        let mut loaded = false;
-        let mut sha = match self.sha.get() {
-            Some(sha) => sha.as_str(),
-            None => {
-                loaded = true;
-                self.load(c).await?
-            }
-        };
-        loop {
-            let mut command = cmd("EVALSHA");
-            command.arg(sha);
-            tail(&mut command);
-            match command.query(c).await {
-                Err(e) if e.to_string().starts_with("NOSCRIPT") => {
-                    if loaded {
-                        return Err(crate::resp::RedisError::refused(SCRIPT_UNAVAILABLE));
-                    }
-                    loaded = true;
-                    sha = self.load(c).await?;
+}
+/// Send `command`, an `EVALSHA` of `script`'s plain or guarded form whose SHA slot starts at
+/// `sha_at`, with the slot filled from [`Script::sha`]. A `NOSCRIPT` answer means nothing ran: load
+/// once more and retry once; a second `NOSCRIPT` is [`SCRIPT_UNAVAILABLE`].
+async fn run_script<R>(
+    c: &mut Conn,
+    script: &Script,
+    guarded: bool,
+    command: &mut [u8],
+    sha_at: usize,
+    answer: impl FnOnce(&[&[u8]]) -> R,
+) -> Result<R, crate::resp::RedisError> {
+    let unavailable = || crate::resp::RedisError::refused(SCRIPT_UNAVAILABLE);
+    let mut answer = Some(answer);
+    let mut reload = false;
+    loop {
+        let sha = script.sha(c, guarded, reload).await?;
+        command
+            .get_mut(sha_at..sha_at + SHA_LEN)
+            .ok_or_else(unavailable)?
+            .copy_from_slice(&sha);
+        match c
+            .query_encoded(command, |rows| answer.take().map(|f| f(rows)))
+            .await
+        {
+            Err(e) if e.to_string().starts_with("NOSCRIPT") => {
+                if reload {
+                    return Err(unavailable());
                 }
-                answer => return answer.map(zeroize::Zeroizing::new),
+                reload = true;
             }
+            Err(e) => return Err(e),
+            Ok(Some(r)) => return Ok(r),
+            Ok(None) => return Err(unavailable()),
         }
     }
 }
-/// One per-op script in its two process-wide forms: plain, and behind the upgrade guard.
-struct Lua {
-    plain: Script,
-    guarded: Script,
+/// Where the SHA of an `EVALSHA` encoded by [`crate::resp::command`] with `count` strings starts:
+/// after the array header, the `EVALSHA` string and the SHA string's own `$40\r\n` header.
+fn sha_at(count: usize) -> usize {
+    crate::resp::offset_after(count, &["EVALSHA".len()]) + "$40\r\n".len()
 }
-impl Lua {
-    const fn new(source: &'static str) -> Self {
-        Self {
-            plain: Script::new(source, false),
-            guarded: Script::new(source, true),
+/// The guard a target request runs behind while a native bootstrap owns the dataset.
+macro_rules! native_guard {
+    () => {
+        "local raw=redis.call('GET',KEYS[2]); if not raw then return redis.error_reply('V4_SOURCE_CHANGED') end local c=cjson.decode(raw); local token=ARGV[#ARGV]; table.remove(ARGV); if c.stage<4 or #c.token~=32 or string.char(unpack(c.token))~=token then return redis.error_reply('V4_SOURCE_CHANGED') end\n"
+    };
+}
+macro_rules! script {
+    ($file:literal) => {
+        Script {
+            plain: concat!(include_str!("common.lua"), "\n", include_str!($file)),
+            guarded: concat!(
+                native_guard!(),
+                include_str!("common.lua"),
+                "\n",
+                include_str!($file)
+            ),
+            plain_sha: OnceLock::new(),
+            guarded_sha: OnceLock::new(),
+        }
+    };
+}
+static CONNECT_SCRIPT: Script = script!("connect.lua");
+static READ_SCRIPT: Script = script!("read.lua");
+static SCAN_SCRIPT: Script = script!("scan.lua");
+static COMMIT_SCRIPT: Script = script!("commit.lua");
+static GC_SCRIPT: Script = script!("gc.lua");
+
+/// One v4 `EVALSHA <sha> 1 <META> <ARGV...>`, encoded once in one exactly-sized buffer; its
+/// ARGV stay addressable for the guarded form. Only the ARGV can carry values, so only they are
+/// wiped when it drops: the public command head before them is not. The buffer never grows, so no
+/// unwiped copy of the ARGV is ever retired.
+struct EvalArgs {
+    bytes: Vec<u8>,
+    /// Where the first ARGV string starts in `bytes`.
+    argv_at: usize,
+    /// How many ARGV strings follow.
+    argc: usize,
+    /// The script whose SHA fills the slot when it is sent.
+    script: &'static Script,
+}
+impl EvalArgs {
+    fn new<E>(
+        script: &'static Script,
+        argv: impl Fn(&mut Encoder<'_>) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let (mut wiping, count) = crate::resp::command(|e| {
+            e.arg(b"EVALSHA");
+            e.arg(&SHA_SLOT);
+            e.arg(b"1");
+            e.arg(META.as_bytes());
+            argv(e)
+        })?;
+        // Moved out whole (the wiping owner is left empty): this owner wipes the ARGV.
+        let bytes = std::mem::take(&mut *wiping);
+        let argv_at = crate::resp::offset_after(count, &["EVALSHA".len(), SHA_LEN, 1, META.len()]);
+        Ok(Self {
+            bytes,
+            argv_at,
+            argc: count - 4,
+            script,
+        })
+    }
+    fn argv(&self) -> &[u8] {
+        &self.bytes[self.argv_at..]
+    }
+    /// Send it: `EVALSHA` of the plain script, its SHA filled in ([`run_script`]).
+    async fn run<R>(
+        &mut self,
+        c: &mut Conn,
+        answer: impl FnOnce(&[&[u8]]) -> R,
+    ) -> Result<R, crate::resp::RedisError> {
+        let at = sha_at(self.argc + 4);
+        run_script(c, self.script, false, &mut self.bytes, at, answer).await
+    }
+}
+impl Drop for EvalArgs {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(argv) = self.bytes.get_mut(self.argv_at..) {
+            argv.zeroize();
         }
     }
 }
-static CONNECT_LUA: Script = Script::new(CONNECT, false);
-static READ_LUA: Lua = Lua::new(READ);
-static SCAN_LUA: Lua = Lua::new(SCAN);
-static COMMIT_LUA: Lua = Lua::new(COMMIT);
-static GC_LUA: Lua = Lua::new(GC);
 
 /// This type and its owner seal stay private to the primitive door.
 #[derive(Clone)]
@@ -131,6 +217,8 @@ struct State {
     transport: ValkeyStore,
     owner: Own,
     info: OnceLock<BackendInfo>,
+    /// What every op's arguments repeat, derived once from `info`.
+    derived: OnceLock<Derived>,
     proposed: BackendInfo,
     budget: usize,
     local: bool,
@@ -214,6 +302,7 @@ fn prefix(info: BackendInfo) -> String {
 fn record(prefix: &str, namespace: [u8; 16], key: &[u8]) -> String {
     format!("{prefix}r:{}:{}", hex(&namespace), hex(key))
 }
+#[cfg(test)]
 fn record_prefix(prefix: &str, namespace: [u8; 16]) -> String {
     format!("{prefix}r:{}:", hex(&namespace))
 }
@@ -225,26 +314,45 @@ fn persistent(info: BackendInfo) -> Vec<u8> {
     .expect("valid connected metadata")
     .to_vec()
 }
-fn guard(time: Option<TimeGuard>) -> [Vec<u8>; 2] {
-    [
-        time.and_then(|v| v.not_before)
-            .map(|v| v.to_le_bytes().to_vec())
-            .unwrap_or_default(),
-        time.and_then(|v| v.before)
-            .map(|v| v.to_le_bytes().to_vec())
-            .unwrap_or_default(),
-    ]
+/// The opened dataset's physical key prefix and persistent metadata, which every op's arguments
+/// repeat: spelled once, not per op.
+struct Derived {
+    prefix: Box<[u8]>,
+    persistent: Box<[u8]>,
 }
-async fn eval(
-    c: &mut Conn,
-    script: &Script,
-    args: &[Vec<u8>],
-) -> Result<zeroize::Zeroizing<Vec<Vec<u8>>>, crate::resp::RedisError> {
-    script
-        .run(c, |command| {
-            command.arg(1).arg(META).arg(args);
-        })
-        .await
+impl Derived {
+    fn of(info: BackendInfo) -> Self {
+        Self {
+            prefix: prefix(info).into_bytes().into_boxed_slice(),
+            persistent: persistent(info).into_boxed_slice(),
+        }
+    }
+}
+/// A time guard's bound as its argument: its little-endian bytes, or empty when unbounded.
+fn bound(value: Option<u64>) -> ([u8; 8], usize) {
+    match value {
+        Some(v) => (v.to_le_bytes(), 8),
+        None => ([0; 8], 0),
+    }
+}
+/// `record(prefix, namespace, key)`, written as one argument.
+fn record_arg(e: &mut Encoder<'_>, prefix: &[u8], namespace: &[u8; 16], key: &[u8]) {
+    e.bulk(&[
+        Part::Raw(prefix),
+        Part::Raw(b"r:"),
+        Part::Hex(namespace),
+        Part::Raw(b":"),
+        Part::Hex(key),
+    ]);
+}
+/// `record_prefix(prefix, namespace)`, written as one argument.
+fn record_prefix_arg(e: &mut Encoder<'_>, prefix: &[u8], namespace: &[u8; 16]) {
+    e.bulk(&[
+        Part::Raw(prefix),
+        Part::Raw(b"r:"),
+        Part::Hex(namespace),
+        Part::Raw(b":"),
+    ]);
 }
 fn fault(error: crate::resp::RedisError, commit: bool) -> Failure {
     // Only these deliberate script errors precede the publication instruction.
@@ -253,7 +361,7 @@ fn fault(error: crate::resp::RedisError, commit: bool) -> Failure {
         Failure::Corrupt
     } else if text.contains("V4_RESOURCE") {
         Failure::Refused
-    } else if text.contains(SCRIPT_UNAVAILABLE) || text.starts_with("NOSCRIPT") {
+    } else if text.contains(SCRIPT_UNAVAILABLE) {
         // The script never ran, so even a commit had no effect.
         Failure::Unavailable
     } else if commit {
@@ -366,18 +474,22 @@ impl OwnBackend {
         if self.0.local && !durable {
             return Err("local durability requires healthy AOF with appendfsync always and no fsync suppression".into());
         }
-        let args = vec![
-            persistent(self.0.proposed),
-            prefix(self.0.proposed).into_bytes(),
-        ];
-        let answer = eval(c, &CONNECT_LUA, &args)
+        let (persistent, prefix) = (persistent(self.0.proposed), prefix(self.0.proposed));
+        let mut args = eval_args(&CONNECT_SCRIPT, |e| {
+            e.arg(&persistent);
+            e.arg(prefix.as_bytes());
+        });
+        let decoded = args
+            .run(c, |rows| match rows {
+                [tag, bytes] if *tag == b"metadata" => Some(metadata::decode(bytes)),
+                _ => None,
+            })
             .await
             .map_err(|_| "v4 metadata initialization failed; reopen to inspect persistent state")?;
-        let bytes = match answer.as_slice() {
-            [tag, bytes] if tag == b"metadata" => bytes,
-            _ => return Err("v4 refuses existing legacy or incomplete namespace".into()),
+        let Some(decoded) = decoded else {
+            return Err("v4 refuses existing legacy or incomplete namespace".into());
         };
-        let mut info = metadata::decode(bytes).map_err(|_| "malformed v4 metadata")?;
+        let mut info = decoded.map_err(|_| "malformed v4 metadata")?;
         if info.physical_version != 1 || info.durability != Durability::Ephemeral {
             return Err("unsupported persistent v4 physical metadata".into());
         }
@@ -396,34 +508,28 @@ impl OwnBackend {
         if self.info().durability != Durability::Local {
             return Ok(());
         }
-        let info = self.info();
-        let base = prefix(info);
-        let address = record(&base, control::NAMESPACE.0, &control::writer_key(writer));
-        let observed = self
-            .native_eval(
-                c,
-                &READ_LUA,
-                &[
-                    persistent(info),
-                    Vec::new(),
-                    Vec::new(),
-                    address.as_bytes().to_vec(),
-                ],
-            )
+        let mut read = self.writer_read_eval(writer);
+        let state = self
+            .native_eval(c, &READ_SCRIPT, &mut read, |rows| {
+                let encoded = match rows {
+                    [tag, _, bytes] if *tag == b"values" => *bytes,
+                    _ => return Err(Failure::Corrupt),
+                };
+                let mut input = encoded;
+                if take(&mut input, 1)? != [1] {
+                    return Ok(None);
+                }
+                let state = control::Writer::decode(framed(&mut input)?).ok_or(Failure::Corrupt)?;
+                if !input.is_empty() {
+                    return Err(Failure::Corrupt);
+                }
+                Ok(Some(state))
+            })
             .await
-            .map_err(|e| fault(e, false))?;
-        let encoded = match observed.as_slice() {
-            [tag, _, bytes] if tag == b"values" => bytes,
-            _ => return Err(Failure::Corrupt),
-        };
-        let mut input = encoded.as_slice();
-        if take(&mut input, 1)? != [1] {
+            .map_err(|e| fault(e, false))??;
+        let Some(state) = state else {
             return Ok(());
-        }
-        let state = control::Writer::decode(framed(&mut input)?).ok_or(Failure::Corrupt)?;
-        if !input.is_empty() {
-            return Err(Failure::Corrupt);
-        }
+        };
         let floor = {
             let mut horizons = self.0.horizons.lock().map_err(|_| Failure::Corrupt)?;
             let now = Instant::now();
@@ -438,105 +544,200 @@ impl OwnBackend {
         if floor == 0 {
             return Ok(());
         }
-        let reply = self
+        let mut gc = self.gc_eval(writer, floor);
+        let ok = self
             .native_eval(
                 c,
-                &GC_LUA,
-                &[
-                    persistent(info),
-                    address.into_bytes(),
-                    floor.to_le_bytes().to_vec(),
-                    format!("{base}o:{}:", hex(&writer)).into_bytes(),
-                ],
+                &GC_SCRIPT,
+                &mut gc,
+                |rows| matches!(rows, [ok] if *ok == b"ok"),
             )
             .await
             .map_err(|e| fault(e, false))?;
-        if reply.as_slice() != [b"ok".to_vec()] {
+        if !ok {
             return Err(Failure::Corrupt);
         }
         Ok(())
     }
-    fn commit_args(
+    /// The read of `writer`'s control record.
+    fn writer_read_eval(&self, writer: [u8; 16]) -> EvalArgs {
+        let d = self.derived();
+        let key = control::writer_key(writer);
+        eval_args(&READ_SCRIPT, |e| {
+            e.arg(&d.persistent);
+            e.arg(b"");
+            e.arg(b"");
+            record_arg(e, &d.prefix, &control::NAMESPACE.0, &key);
+        })
+    }
+    /// The collection of `writer`'s receipts retired through `floor`.
+    fn gc_eval(&self, writer: [u8; 16], floor: u64) -> EvalArgs {
+        let d = self.derived();
+        let key = control::writer_key(writer);
+        eval_args(&GC_SCRIPT, |e| {
+            e.arg(&d.persistent);
+            record_arg(e, &d.prefix, &control::NAMESPACE.0, &key);
+            e.arg(&floor.to_le_bytes());
+            e.bulk(&[
+                Part::Raw(&d.prefix),
+                Part::Raw(b"o:"),
+                Part::Hex(&writer),
+                Part::Raw(b":"),
+            ]);
+        })
+    }
+    /// What every op's arguments repeat; the metadata is set (every caller checked it).
+    fn derived(&self) -> &Derived {
+        self.0.derived.get_or_init(|| Derived::of(self.info()))
+    }
+    fn commit_eval(
         &self,
         candidate: &PreparedCandidate<Own>,
         info: BackendInfo,
-    ) -> Result<zeroize::Zeroizing<Vec<Vec<u8>>>, Failure> {
+    ) -> Result<EvalArgs, Failure> {
         let source = candidate.candidate();
         source.validate().map_err(|_| Failure::Refused)?;
-        let base = prefix(info);
+        let derived;
+        let d = if self.0.info.get() == Some(&info) {
+            self.derived()
+        } else {
+            derived = Derived::of(info);
+            &derived
+        };
+        let base = &*d.prefix;
         let id = source.id;
-        let bounds = guard(source.time);
-        let mut args = zeroize::Zeroizing::new(vec![
-            persistent(info),
-            base.as_bytes().to_vec(),
-            info.dataset.0.to_vec(),
-            format!("{base}o:{}:{}", hex(&id.writer), hex(&id.operation)).into_bytes(),
-            candidate.fingerprint().to_vec(),
-            id.execution_epoch.to_le_bytes().to_vec(),
-            id.writer_epoch.to_le_bytes().to_vec(),
-            record(&base, control::NAMESPACE.0, control::DATASET_KEY).into_bytes(),
-            record(&base, control::NAMESPACE.0, &control::writer_key(id.writer)).into_bytes(),
-            bounds[0].clone(),
-            bounds[1].clone(),
-            if control::initialization(source, info.dataset) {
-                b"1".to_vec()
-            } else {
-                b"0".to_vec()
-            },
-            source.result.expose_own(&self.0.owner).clone(),
-            record_prefix(&base, control::NAMESPACE.0).into_bytes(),
-            record_prefix(&base, control::GENERATION_NAMESPACE.0).into_bytes(),
-            source.predicates.len().to_string().into_bytes(),
-        ]);
-        for item in &source.predicates {
-            args.push(record(&base, item.address.namespace, &item.address.key).into_bytes());
-            args.push(match &item.expected {
-                ExpectedValue::Absent => vec![0],
-                ExpectedValue::Exact(v) => {
-                    let mut value = vec![1];
-                    value.extend_from_slice(v.expose_own(&self.0.owner));
-                    value
+        let (not_before, not_before_len) = bound(source.time.and_then(|v| v.not_before));
+        let (before, before_len) = bound(source.time.and_then(|v| v.before));
+        let initialization: &[u8] = if control::initialization(source, info.dataset) {
+            b"1"
+        } else {
+            b"0"
+        };
+        let writer_key = control::writer_key(id.writer);
+        let fingerprint = candidate.fingerprint();
+        let owner = &self.0.owner;
+        EvalArgs::new(&COMMIT_SCRIPT, |e| {
+            e.arg(&d.persistent);
+            e.arg(base);
+            e.arg(&info.dataset.0);
+            e.bulk(&[
+                Part::Raw(base),
+                Part::Raw(b"o:"),
+                Part::Hex(&id.writer),
+                Part::Raw(b":"),
+                Part::Hex(&id.operation),
+            ]);
+            e.arg(&fingerprint);
+            e.arg(&id.execution_epoch.to_le_bytes());
+            e.arg(&id.writer_epoch.to_le_bytes());
+            record_arg(e, base, &control::NAMESPACE.0, control::DATASET_KEY);
+            record_arg(e, base, &control::NAMESPACE.0, &writer_key);
+            e.arg(&not_before[..not_before_len]);
+            e.arg(&before[..before_len]);
+            e.arg(initialization);
+            e.arg(source.result.expose_own(owner));
+            record_prefix_arg(e, base, &control::NAMESPACE.0);
+            record_prefix_arg(e, base, &control::GENERATION_NAMESPACE.0);
+            e.bulk(&[Part::Dec(source.predicates.len() as u64)]);
+            for item in &source.predicates {
+                record_arg(e, base, &item.address.namespace, &item.address.key);
+                match &item.expected {
+                    ExpectedValue::Absent => e.arg(&[0]),
+                    ExpectedValue::Exact(v) => {
+                        e.bulk(&[Part::Raw(&[1]), Part::Raw(v.expose_own(owner))]);
+                    }
                 }
-            });
-        }
-        args.push(source.mutations.len().to_string().into_bytes());
-        for item in &source.mutations {
-            let (kind, key, value, namespace) = match item {
-                Mutation::Put { address, value } => (
-                    b"put".to_vec(),
-                    record(&base, address.namespace, &address.key),
-                    value.expose_own(&self.0.owner).clone(),
-                    address.namespace,
-                ),
-                Mutation::Delete(address) => (
-                    b"delete".to_vec(),
-                    record(&base, address.namespace, &address.key),
-                    Vec::new(),
-                    address.namespace,
-                ),
-                Mutation::DeleteRange {
-                    namespace,
-                    prefix: raw,
-                    exact_key_length,
-                } => {
-                    let before = record_prefix(&base, namespace.0);
-                    let bytes = usize::try_from(*exact_key_length)
-                        .ok()
-                        .and_then(|n| n.checked_mul(2))
-                        .and_then(|n| n.checked_add(before.len()))
-                        .ok_or(Failure::Refused)?;
-                    (
-                        b"range".to_vec(),
-                        format!("{before}{}", hex(raw)),
-                        bytes.to_string().into_bytes(),
-                        namespace.0,
-                    )
-                }
-            };
-            args.extend([kind, key.into_bytes(), value, hex(&namespace).into_bytes()]);
-        }
-        Ok(args)
+            }
+            e.bulk(&[Part::Dec(source.mutations.len() as u64)]);
+            for item in &source.mutations {
+                let namespace = match item {
+                    Mutation::Put { address, value } => {
+                        e.arg(b"put");
+                        record_arg(e, base, &address.namespace, &address.key);
+                        e.arg(value.expose_own(owner));
+                        &address.namespace
+                    }
+                    Mutation::Delete(address) => {
+                        e.arg(b"delete");
+                        record_arg(e, base, &address.namespace, &address.key);
+                        e.arg(b"");
+                        &address.namespace
+                    }
+                    Mutation::DeleteRange {
+                        namespace,
+                        prefix: raw,
+                        exact_key_length,
+                    } => {
+                        // `record_prefix(base, namespace)`: the base, `r:`, 32 hex digits, `:`.
+                        let before = base.len() + 2 + 32 + 1;
+                        let bytes = usize::try_from(*exact_key_length)
+                            .ok()
+                            .and_then(|n| n.checked_mul(2))
+                            .and_then(|n| n.checked_add(before))
+                            .ok_or(Failure::Refused)?;
+                        e.arg(b"range");
+                        e.bulk(&[
+                            Part::Raw(base),
+                            Part::Raw(b"r:"),
+                            Part::Hex(&namespace.0),
+                            Part::Raw(b":"),
+                            Part::Hex(raw),
+                        ]);
+                        e.bulk(&[Part::Dec(bytes as u64)]);
+                        &namespace.0
+                    }
+                };
+                e.bulk(&[Part::Hex(namespace)]);
+            }
+            Ok(())
+        })
     }
+    fn read_eval(&self, request: &p::Read) -> EvalArgs {
+        let d = self.derived();
+        let (not_before, not_before_len) = bound(request.time.and_then(|v| v.not_before));
+        let (before, before_len) = bound(request.time.and_then(|v| v.before));
+        eval_args(&READ_SCRIPT, |e| {
+            e.arg(&d.persistent);
+            e.arg(&not_before[..not_before_len]);
+            e.arg(&before[..before_len]);
+            for a in &request.addresses {
+                record_arg(e, &d.prefix, &a.namespace, &a.key);
+            }
+        })
+    }
+    fn scan_eval(&self, request: &p::Scan) -> EvalArgs {
+        let d = self.derived();
+        let ns = &request.namespace.0;
+        let generation = request.generation.map(u64::to_le_bytes);
+        let flag = |on: bool| -> &'static [u8] {
+            if on {
+                b"1"
+            } else {
+                b"0"
+            }
+        };
+        eval_args(&SCAN_SCRIPT, |e| {
+            e.arg(&d.persistent);
+            e.arg(&d.prefix);
+            record_arg(e, &d.prefix, &control::GENERATION_NAMESPACE.0, ns);
+            e.arg(generation.as_ref().map_or(&[][..], |g| &g[..]));
+            e.arg(flag(request.allow_change));
+            e.bulk(&[Part::Hex(request.after.as_deref().unwrap_or_default())]);
+            e.bulk(&[Part::Dec(request.max_items as u64)]);
+            e.bulk(&[Part::Dec(request.max_bytes as u64)]);
+            record_prefix_arg(e, &d.prefix, ns);
+            e.bulk(&[Part::Hex(&request.prefix)]);
+            e.arg(flag(request.after.is_some()));
+        })
+    }
+}
+/// [`EvalArgs::new`] for ARGV that cannot fail.
+fn eval_args(script: &'static Script, argv: impl Fn(&mut Encoder<'_>)) -> EvalArgs {
+    let Ok(args) = EvalArgs::new(script, |e| -> Result<(), std::convert::Infallible> {
+        argv(e);
+        Ok(())
+    });
+    args
 }
 impl Backend for OwnBackend {
     fn connect_prepared(
@@ -591,6 +792,7 @@ impl Backend for OwnBackend {
             transport,
             owner: Own::here(),
             info: OnceLock::new(),
+            derived: OnceLock::new(),
             proposed,
             budget,
             local,
@@ -615,31 +817,18 @@ impl Backend for OwnBackend {
         *self.0.info.get().expect("metadata requested after connect")
     }
     fn read(&self, op: &mut Op<'_>, request: &p::Read) -> Step<Result<ReadResult<Own>, Failure>> {
-        let info = match self.checked_info(request.dataset) {
-            Ok(v) => v,
-            Err(e) => return Step::Ready(Err(e)),
-        };
-        let base = prefix(info);
-        let bounds = guard(request.time);
-        let mut args = vec![persistent(info), bounds[0].clone(), bounds[1].clone()];
-        args.extend(
-            request
-                .addresses
-                .iter()
-                .map(|a| record(&base, a.namespace, &a.key).into_bytes()),
-        );
+        if let Err(e) = self.checked_info(request.dataset) {
+            return Step::Ready(Err(e));
+        }
+        let mut args = self.read_eval(request);
         let count = request.addresses.len();
         operation!(self, op, me, c, {
-            let rows = me
-                .native_eval(&mut c, &READ_LUA, &args)
-                .await
-                .map_err(|e| fault(e, false))?;
-            match rows.as_slice() {
-                [tag, time] if tag == b"time" => Ok(ReadResult::TimeGuardFailed {
+            me.native_eval(&mut c, &READ_SCRIPT, &mut args, |rows| match rows {
+                [tag, time] if *tag == b"time" => Ok(ReadResult::TimeGuardFailed {
                     observed_at: me.observation(time)?,
                 }),
-                [tag, time, bytes] if tag == b"values" => {
-                    let mut input = bytes.as_slice();
+                [tag, time, bytes] if *tag == b"values" => {
+                    let mut input = *bytes;
                     let mut values = Vec::new();
                     values
                         .try_reserve_exact(count)
@@ -660,58 +849,26 @@ impl Backend for OwnBackend {
                         values,
                     })
                 }
-                [tag] if tag == b"corrupt" => Err(Failure::Corrupt),
+                [tag] if *tag == b"corrupt" => Err(Failure::Corrupt),
                 _ => Err(Failure::Corrupt),
-            }
+            })
+            .await
+            .map_err(|e| fault(e, false))?
         })
     }
     fn scan(&self, op: &mut Op<'_>, request: &p::Scan) -> Step<Result<Page<Own>, Failure>> {
-        let info = match self.checked_info(request.dataset) {
-            Ok(v) => v,
-            Err(e) => return Step::Ready(Err(e)),
-        };
+        if let Err(e) = self.checked_info(request.dataset) {
+            return Step::Ready(Err(e));
+        }
         if request.max_items == 0 || request.max_bytes == 0 {
             return Step::Ready(Err(Failure::Refused));
         }
-        let base = prefix(info);
         let ns = request.namespace.0;
-        let args = vec![
-            persistent(info),
-            base.as_bytes().to_vec(),
-            record(&base, control::GENERATION_NAMESPACE.0, &ns).into_bytes(),
-            request
-                .generation
-                .map(|v| v.to_le_bytes().to_vec())
-                .unwrap_or_default(),
-            if request.allow_change {
-                b"1".to_vec()
-            } else {
-                b"0".to_vec()
-            },
-            request
-                .after
-                .as_ref()
-                .map(|v| hex(v).into_bytes())
-                .unwrap_or_default(),
-            request.max_items.to_string().into_bytes(),
-            request.max_bytes.to_string().into_bytes(),
-            record_prefix(&base, ns).into_bytes(),
-            hex(&request.prefix).into_bytes(),
-            if request.after.is_some() {
-                b"1".to_vec()
-            } else {
-                b"0".to_vec()
-            },
-        ];
+        let mut args = self.scan_eval(request);
         operation!(self, op, me, c, {
-            let response = me
-                .native_eval(&mut c, &SCAN_LUA, &args)
-                .await
-                .map_err(|e| fault(e, false))?;
-            let _ = &me;
-            match response.as_slice() {
-                [tag, generation, bytes, next, more] if tag == b"page" => {
-                    let mut input = bytes.as_slice();
+            me.native_eval(&mut c, &SCAN_SCRIPT, &mut args, |rows| match rows {
+                [tag, generation, bytes, next, more] if *tag == b"page" => {
+                    let mut input = *bytes;
                     let mut rows = Vec::new();
                     while !input.is_empty() {
                         let key = owned(framed(&mut input)?)?;
@@ -719,9 +876,9 @@ impl Backend for OwnBackend {
                         rows.try_reserve(1).map_err(|_| Failure::Overloaded)?;
                         rows.push((Address { namespace: ns, key }, value));
                     }
-                    let next = match more.as_slice() {
+                    let next = match *more {
                         b"0" if next.is_empty() => None,
-                        b"1" => Some(next.clone()),
+                        b"1" => Some(owned(next)?),
                         _ => return Err(Failure::Corrupt),
                     };
                     Ok(Page {
@@ -730,10 +887,12 @@ impl Backend for OwnBackend {
                         next,
                     })
                 }
-                [tag] if tag == b"stale" => Err(Failure::StaleScan),
-                [tag] if tag == b"refused" => Err(Failure::Refused),
+                [tag] if *tag == b"stale" => Err(Failure::StaleScan),
+                [tag] if *tag == b"refused" => Err(Failure::Refused),
                 _ => Err(Failure::Corrupt),
-            }
+            })
+            .await
+            .map_err(|e| fault(e, false))?
         })
     }
     fn commit(
@@ -745,23 +904,56 @@ impl Backend for OwnBackend {
             Ok(v) => v,
             Err(e) => return Step::Ready(Err(e)),
         };
-        let args = match self.commit_args(request, info) {
+        let mut args = match self.commit_eval(request, info) {
             Ok(v) => v,
             Err(e) => return Step::Ready(Err(e)),
         };
-        let mut maintain = vec![request.candidate().id.writer];
-        for mutation in &request.candidate().mutations {
-            if let Mutation::Put { address, .. } = mutation {
-                if address.namespace == control::NAMESPACE.0 {
-                    if let Some(control::Key::Writer(writer)) = control::Key::decode(&address.key) {
-                        maintain.push(writer)
+        // Only a locally durable store maintains retirement ([`OwnBackend::maintain`] does
+        // nothing for any other), so no other store collects the writers.
+        let mut maintain = Vec::new();
+        if info.durability == Durability::Local {
+            maintain.push(request.candidate().id.writer);
+            for mutation in &request.candidate().mutations {
+                if let Mutation::Put { address, .. } = mutation {
+                    if address.namespace == control::NAMESPACE.0 {
+                        if let Some(control::Key::Writer(writer)) =
+                            control::Key::decode(&address.key)
+                        {
+                            maintain.push(writer)
+                        }
                     }
                 }
             }
         }
         operation!(self, op, me, c, {
             let response = me
-                .native_eval(&mut c, &COMMIT_LUA, &args)
+                .native_eval(&mut c, &COMMIT_SCRIPT, &mut args, |rows| match rows {
+                    [tag] if *tag == b"refused" => Err(Failure::Refused),
+                    [tag] if *tag == b"corrupt" => Err(Failure::Corrupt),
+                    [tag, time, result] if *tag == b"applied" => Ok(Committed {
+                        // The server confirmed the commit landed. A garbled timestamp
+                        // must not surface as Corrupt (which implies data damage).
+                        observed_at: me.observation(time).map_err(|_| Failure::Unknown)?,
+                        decision: Decision::Applied(Secret::held(
+                            owned(result).map_err(|_| Failure::Unknown)?,
+                        )),
+                    }),
+                    [tag, time] => {
+                        let observed_at = me.observation(time)?;
+                        let decision = match *tag {
+                            b"opconflict" => Decision::OpIdConflict,
+                            b"expired" => Decision::ExpiredUnknown,
+                            b"time" => Decision::TimeGuardFailed { observed_at },
+                            b"condition" => Decision::ConditionConflict,
+                            _ => return Err(Failure::Unknown),
+                        };
+                        Ok(Committed {
+                            observed_at,
+                            decision,
+                        })
+                    }
+                    _ => Err(Failure::Unknown),
+                })
                 .await
                 .map_err(|e| fault(e, true))?;
             // A maintenance failure cannot erase the definitive publication answer.
@@ -770,33 +962,7 @@ impl Backend for OwnBackend {
                     break;
                 }
             }
-            match response.as_slice() {
-                [tag] if tag == b"refused" => Err(Failure::Refused),
-                [tag] if tag == b"corrupt" => Err(Failure::Corrupt),
-                [tag, time, result] if tag == b"applied" => Ok(Committed {
-                    // The server confirmed the commit landed. A garbled timestamp
-                    // must not surface as Corrupt (which implies data damage).
-                    observed_at: me.observation(time).map_err(|_| Failure::Unknown)?,
-                    decision: Decision::Applied(Secret::held(
-                        owned(result).map_err(|_| Failure::Unknown)?,
-                    )),
-                }),
-                [tag, time] => {
-                    let observed_at = me.observation(time)?;
-                    let decision = match tag.as_slice() {
-                        b"opconflict" => Decision::OpIdConflict,
-                        b"expired" => Decision::ExpiredUnknown,
-                        b"time" => Decision::TimeGuardFailed { observed_at },
-                        b"condition" => Decision::ConditionConflict,
-                        _ => return Err(Failure::Unknown),
-                    };
-                    Ok(Committed {
-                        observed_at,
-                        decision,
-                    })
-                }
-                _ => Err(Failure::Unknown),
-            }
+            response
         })
     }
     fn clock(
@@ -804,21 +970,54 @@ impl Backend for OwnBackend {
         op: &mut Op<'_>,
         dataset: DatasetId,
     ) -> Step<Result<ClockObservation, Failure>> {
-        let info = match self.checked_info(dataset) {
-            Ok(v) => v,
-            Err(e) => return Step::Ready(Err(e)),
-        };
-        let args = vec![persistent(info), Vec::new(), Vec::new()];
+        if let Err(e) = self.checked_info(dataset) {
+            return Step::Ready(Err(e));
+        }
+        let d = self.derived();
+        let mut args = eval_args(&READ_SCRIPT, |e| {
+            e.arg(&d.persistent);
+            e.arg(b"");
+            e.arg(b"");
+        });
         operation!(self, op, me, c, {
-            let response = me
-                .native_eval(&mut c, &READ_LUA, &args)
-                .await
-                .map_err(|e| fault(e, false))?;
-            match response.as_slice() {
-                [tag, time, bytes] if tag == b"values" && bytes.is_empty() => me.observation(time),
+            me.native_eval(&mut c, &READ_SCRIPT, &mut args, |rows| match rows {
+                [tag, time, bytes] if *tag == b"values" && bytes.is_empty() => me.observation(time),
                 _ => Err(Failure::Corrupt),
-            }
+            })
+            .await
+            .map_err(|e| fault(e, false))?
         })
+    }
+}
+
+#[cfg(test)]
+impl OwnBackend {
+    /// The commit's ARGV as separate strings, read back from the encoded command.
+    fn commit_args(
+        &self,
+        candidate: &PreparedCandidate<Own>,
+        info: BackendInfo,
+    ) -> Result<zeroize::Zeroizing<Vec<Vec<u8>>>, Failure> {
+        Ok(zeroize::Zeroizing::new(
+            self.commit_eval(candidate, info)?.argv_strings(),
+        ))
+    }
+}
+#[cfg(test)]
+impl EvalArgs {
+    /// Every ARGV string, read back from the encoded command.
+    fn argv_strings(&self) -> Vec<Vec<u8>> {
+        match crate::resp::tests::parse(&self.bytes) {
+            Ok(Some((Value::Array(items), n))) if n == self.bytes.len() => items
+                .into_iter()
+                .skip(4)
+                .map(|item| match item {
+                    Value::Data(bytes) => bytes,
+                    other => panic!("an encoded argument is a {}", other.shape()),
+                })
+                .collect(),
+            _ => panic!("an encoded command parses whole"),
+        }
     }
 }
 
