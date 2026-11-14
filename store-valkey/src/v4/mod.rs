@@ -457,88 +457,93 @@ impl OwnBackend {
         source.validate().map_err(|_| Failure::Refused)?;
         let base = Prefix(info.dataset.0);
         let id = source.id;
-        let bounds = guard(source.time);
-        let mut args = zeroize::Zeroizing::new(vec![
-            persistent(info),
-            base.as_bytes().to_vec(),
-            info.dataset.0.to_vec(),
-            format!("{base}o:{}:{}", hex(&id.writer), hex(&id.operation)).into_bytes(),
-            candidate.fingerprint().to_vec(),
-            id.execution_epoch.to_le_bytes().to_vec(),
-            id.writer_epoch.to_le_bytes().to_vec(),
-            record(&base, control::NAMESPACE.0, control::DATASET_KEY).into_bytes(),
-            record(&base, control::NAMESPACE.0, &control::writer_key(id.writer)).into_bytes(),
-            bounds[0].clone(),
-            bounds[1].clone(),
-            if control::initialization(source, info.dataset) {
-                b"1".to_vec()
-            } else {
-                b"0".to_vec()
-            },
-            source.result.expose_own(&self.0.owner).clone(),
-            record_prefix(&base, control::NAMESPACE.0).into_bytes(),
-            record_prefix(&base, control::GENERATION_NAMESPACE.0).into_bytes(),
+        let (not_before, not_before_len) = bound(source.time.and_then(|v| v.not_before));
+        let (before, before_len) = bound(source.time.and_then(|v| v.before));
+        let initialization: &[u8] = if control::initialization(source, info.dataset) {
+            b"1"
+        } else {
+            b"0"
+        };
+        let writer_key = control::writer_key(id.writer);
+        let fingerprint = candidate.fingerprint();
+        let owner = &self.0.owner;
+        EvalArgs::new(&COMMIT_SCRIPT, |e| {
+            e.arg(&d.persistent);
+            e.arg(base);
+            e.arg(&info.dataset.0);
+            e.bulk(&[
+                Part::Raw(base),
+                Part::Raw(b"o:"),
+                Part::Hex(&id.writer),
+                Part::Raw(b":"),
+                Part::Hex(&id.operation),
+            ]);
+            e.arg(&fingerprint);
+            e.arg(&id.execution_epoch.to_le_bytes());
+            e.arg(&id.writer_epoch.to_le_bytes());
+            record_arg(e, base, &control::NAMESPACE.0, control::DATASET_KEY);
+            record_arg(e, base, &control::NAMESPACE.0, &writer_key);
+            e.arg(&not_before[..not_before_len]);
+            e.arg(&before[..before_len]);
+            e.arg(initialization);
+            e.arg(source.result.expose_own(owner));
+            record_prefix_arg(e, base, &control::NAMESPACE.0);
+            record_prefix_arg(e, base, &control::GENERATION_NAMESPACE.0);
             // Initialize's emptiness proof counts every record `control::counts_toward_empty` counts.
-            record_prefix(&base, control::IMPORT_NAMESPACE.0).into_bytes(),
-            source.predicates.len().to_string().into_bytes(),
-        ]);
-        for item in &source.predicates {
-            busbar_contract::secure::push(
-                &mut args,
-                record(&base, item.address.namespace, &item.address.key).into_bytes(),
-            );
-            busbar_contract::secure::push(
-                &mut args,
+            record_prefix_arg(e, base, &control::IMPORT_NAMESPACE.0);
+            e.bulk(&[Part::Dec(source.predicates.len() as u64)]);
+            for item in &source.predicates {
+                record_arg(e, base, &item.address.namespace, &item.address.key);
                 match &item.expected {
-                    ExpectedValue::Absent => vec![0],
-                    ExpectedValue::Exact(v) => [&[1_u8][..], v.expose_own(&self.0.owner)].concat(),
-                },
-            );
-        }
-        busbar_contract::secure::push(&mut args, source.mutations.len().to_string().into_bytes());
-        for item in &source.mutations {
-            match item {
-                Mutation::Put { address, value } => {
-                    args.bulk(b"put");
-                    args.bulk_fmt(format_args!(
-                        "{base}r:{}:{}",
-                        Hex(&address.namespace),
-                        Hex(&address.key)
-                    ));
-                    args.bulk(value.expose_own(&self.0.owner));
-                    args.bulk_fmt(format_args!("{}", Hex(&address.namespace)));
+                    ExpectedValue::Absent => e.arg(&[0]),
+                    ExpectedValue::Exact(v) => {
+                        e.bulk(&[Part::Raw(&[1]), Part::Raw(v.expose_own(owner))]);
+                    }
                 }
-                Mutation::Delete(address) => {
-                    args.bulk(b"delete");
-                    args.bulk_fmt(format_args!(
-                        "{base}r:{}:{}",
-                        Hex(&address.namespace),
-                        Hex(&address.key)
-                    ));
-                    args.bulk(b"");
-                    args.bulk_fmt(format_args!("{}", Hex(&address.namespace)));
-                }
-                Mutation::DeleteRange {
-                    namespace,
-                    prefix: raw,
-                    exact_key_length,
-                } => {
-                    let bytes = usize::try_from(*exact_key_length)
-                        .ok()
-                        .and_then(|n| n.checked_mul(2))
-                        .and_then(|n| n.checked_add(RECORD_PREFIX_LEN))
-                        .ok_or(Failure::Refused)?;
-                    args.bulk(b"range");
-                    args.bulk_fmt(format_args!("{base}r:{}:{}", Hex(&namespace.0), Hex(raw)));
-                    args.arg(bytes);
-                    args.bulk_fmt(format_args!("{}", Hex(&namespace.0)));
-                }
-            };
-            for arg in [kind, key.into_bytes(), value, hex(&namespace).into_bytes()] {
-                busbar_contract::secure::push(&mut args, arg);
             }
-        }
-        Ok(args)
+            e.bulk(&[Part::Dec(source.mutations.len() as u64)]);
+            for item in &source.mutations {
+                let namespace = match item {
+                    Mutation::Put { address, value } => {
+                        e.arg(b"put");
+                        record_arg(e, base, &address.namespace, &address.key);
+                        e.arg(value.expose_own(owner));
+                        &address.namespace
+                    }
+                    Mutation::Delete(address) => {
+                        e.arg(b"delete");
+                        record_arg(e, base, &address.namespace, &address.key);
+                        e.arg(b"");
+                        &address.namespace
+                    }
+                    Mutation::DeleteRange {
+                        namespace,
+                        prefix: raw,
+                        exact_key_length,
+                    } => {
+                        // `record_prefix(base, namespace)`: the base, `r:`, 32 hex digits, `:`.
+                        let before = base.len() + 2 + 32 + 1;
+                        let bytes = usize::try_from(*exact_key_length)
+                            .ok()
+                            .and_then(|n| n.checked_mul(2))
+                            .and_then(|n| n.checked_add(before))
+                            .ok_or(Failure::Refused)?;
+                        e.arg(b"range");
+                        e.bulk(&[
+                            Part::Raw(base),
+                            Part::Raw(b"r:"),
+                            Part::Hex(&namespace.0),
+                            Part::Raw(b":"),
+                            Part::Hex(raw),
+                        ]);
+                        e.bulk(&[Part::Dec(bytes as u64)]);
+                        &namespace.0
+                    }
+                };
+                e.bulk(&[Part::Hex(namespace)]);
+            }
+            Ok(())
+        })
     }
     fn read_eval(&self, request: &p::Read) -> EvalArgs {
         let d = self.derived();
