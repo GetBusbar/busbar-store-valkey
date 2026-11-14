@@ -21,12 +21,12 @@ fn decode(s: &str) -> Bytes {
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
             if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                out.push(h << 4 | l);
+                busbar_contract::secure::append(&mut out, &[h << 4 | l]);
                 i += 3;
                 continue;
             }
         }
-        out.push(b[i]);
+        busbar_contract::secure::append(&mut out, &[b[i]]);
         i += 1;
     }
     out
@@ -40,7 +40,7 @@ fn normalized(text: &str) -> Zeroizing<String> {
     let mut out = Zeroizing::new(String::with_capacity(text.len()));
     for c in text.trim_matches(|c: char| c <= '\u{20}').chars() {
         if !matches!(c, '\t' | '\n' | '\r') {
-            out.push(c);
+            busbar_contract::secure::append_str(&mut out, c.encode_utf8(&mut [0; 4]));
         }
     }
     out
@@ -52,12 +52,12 @@ fn lossy(bytes: &[u8]) -> Bytes {
     while !rest.is_empty() {
         match core::str::from_utf8(rest) {
             Ok(_) => {
-                out.extend_from_slice(rest);
+                busbar_contract::secure::append(&mut out, rest);
                 break;
             }
             Err(e) => {
-                out.extend_from_slice(&rest[..e.valid_up_to()]);
-                out.extend_from_slice("\u{fffd}".as_bytes());
+                busbar_contract::secure::append(&mut out, &rest[..e.valid_up_to()]);
+                busbar_contract::secure::append(&mut out, "\u{fffd}".as_bytes());
                 rest = &rest
                     [e.valid_up_to() + e.error_len().unwrap_or(rest.len() - e.valid_up_to())..];
             }
