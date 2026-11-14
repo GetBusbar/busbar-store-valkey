@@ -1,38 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 use super::*;
-use crate::hex;
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::time::Instant;
-
-struct Server {
-    child: Child,
-    path: PathBuf,
-    socket: PathBuf,
-    _socket_directory: std::fs::File,
-    conn: redis::Connection,
-    port: u16,
-}
-
-fn server_socket_path(directory: &std::path::Path) -> (PathBuf, std::fs::File) {
-    // Keep the socket in the assigned fixture directory while avoiding Linux's
-    // 108-byte sockaddr_un limit under long CI roots. The parent retains this
-    // close-on-exec directory fd across server restarts; children do not inherit it.
-    let handle = std::fs::File::open(directory).unwrap();
-    #[cfg(target_os = "linux")]
-    let socket = {
-        use std::os::fd::AsRawFd;
-        PathBuf::from(format!(
-            "/proc/{}/fd/{}/v.sock",
-            std::process::id(),
-            handle.as_raw_fd()
-        ))
-    };
-    #[cfg(not(target_os = "linux"))]
-    let socket = directory.join("v.sock");
-    (socket, handle)
-}
+use std::process::{Command, Stdio};
+#[path = "../../../test-support/server.rs"]
+mod server;
+use server::{server_socket_path, Server};
 
 #[cfg(unix)]
 #[test]
@@ -67,71 +39,6 @@ fn server_socket_alias_preserves_assigned_directory_and_rebinds() {
 }
 
 impl Server {
-    fn start() -> Self {
-        let root = std::env::var_os("BUSBAR_V4_TEST_TMP")
-            .expect("set BUSBAR_V4_TEST_TMP to a disposable task directory");
-        let mut random = [0; 8];
-        getrandom::fill(&mut random).unwrap();
-        let path = PathBuf::from(root).join(format!("server-{}", hex(&random)));
-        std::fs::create_dir_all(&path).unwrap();
-        let configuration = path.join("valkey.conf");
-        std::fs::write(&configuration, b"enable-debug-command yes\n").unwrap();
-        let (socket, socket_directory) = server_socket_path(&path);
-        let binary =
-            std::env::var_os("BUSBAR_VALKEY_SERVER").unwrap_or_else(|| "valkey-server".into());
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut child = Command::new(binary)
-            .arg(&configuration)
-            .args([
-                "--port",
-                &port.to_string(),
-                "--save",
-                "",
-                "--appendonly",
-                "no",
-                "--unixsocket",
-            ])
-            .arg(&socket)
-            .arg("--dir")
-            .arg(&path)
-            .stdout(Stdio::from(
-                std::fs::File::create(path.join("server.log")).unwrap(),
-            ))
-            .stderr(Stdio::from(
-                std::fs::File::options()
-                    .append(true)
-                    .open(path.join("server.log"))
-                    .unwrap(),
-            ))
-            .spawn()
-            .expect("disposable Valkey server");
-        let client = redis::Client::open(format!("redis+unix://{}", socket.display())).unwrap();
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        let conn = loop {
-            match client.get_connection() {
-                Ok(c) => break c,
-                Err(_) if Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(10))
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = std::fs::remove_dir_all(&path);
-                    panic!("disposable server: {e}");
-                }
-            }
-        };
-        Self {
-            child,
-            path,
-            socket,
-            _socket_directory: socket_directory,
-            conn,
-            port,
-        }
-    }
     fn disconnect_admin(&mut self) {
         let id: u64 = redis::cmd("CLIENT")
             .arg("ID")
@@ -200,20 +107,6 @@ impl Server {
     }
     fn del(&mut self, key: &str) {
         let _: () = redis::cmd("DEL").arg(key).query(&mut self.conn).unwrap();
-    }
-}
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if std::thread::panicking() {
-            eprintln!(
-                "failed native server evidence retained: {}",
-                self.path.display()
-            );
-        } else {
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
     }
 }
 fn backend() -> OwnBackend {

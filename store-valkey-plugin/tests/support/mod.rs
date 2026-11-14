@@ -11,6 +11,8 @@ use std::{
 };
 #[path = "../../../test-support/database.rs"]
 pub mod database;
+#[path = "../../../test-support/server.rs"]
+pub mod server;
 #[path = "../../../test-support/valkey_io.rs"]
 pub mod valkey_io;
 pub fn valkey_url() -> Option<String> {
