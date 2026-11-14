@@ -36,7 +36,7 @@ fn load_and_exercise_valkey_plugin_persists_to_real_valkey_across_reopen() {
             }],
         );
         assert!(matches!(
-            commit(&backend, candidate.clone()).await.unwrap(),
+            backend.commit_for_test(candidate.clone()).await.unwrap(),
             p::Decision::Applied(_)
         ));
         drop(backend);
@@ -46,7 +46,7 @@ fn load_and_exercise_valkey_plugin_persists_to_real_valkey_across_reopen() {
             matches!(linked.read(Arc::new(p::Read{dataset:info.dataset,addresses:vec![address.clone()],time:None})).await.unwrap(),p::ReadResult::Values{values,..} if values==vec![Some(Secret::new(vec![0,255,7]))])
         );
         assert!(matches!(
-            commit(&linked, candidate).await.unwrap(),
+            linked.commit_for_test(candidate).await.unwrap(),
             p::Decision::Applied(_)
         ));
         let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -551,4 +551,25 @@ fn admin_api_installs_the_valkey_plugin_and_writes_land_in_real_valkey() {
         "credential public identity must be persisted independently of plugin process"
     );
     let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Core's `PersistenceBackend::commit` takes a `CommitKey` (LINT-RULES R9): a test that drives
+/// the loaded backend directly commits with the dev-only test key.
+trait CommitForTest {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision>;
+}
+
+impl<T: busbar_contract::persistence::PersistenceBackend + ?Sized> CommitForTest for T {
+    fn commit_for_test(
+        &self,
+        candidate: busbar_contract::persistence::PreparedCandidate,
+    ) -> busbar_contract::persistence::Call<'_, busbar_contract::persistence::Decision> {
+        self.commit(
+            candidate,
+            busbar_contract::persistence::CommitKey::for_tests(),
+        )
+    }
 }
