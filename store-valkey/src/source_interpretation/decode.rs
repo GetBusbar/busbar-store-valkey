@@ -1212,9 +1212,10 @@ impl SecondaryCensus {
     }
     fn finish(mut self) -> Result<(), busbar_contract::persistence::lifecycle::Error> {
         let seal = Own::here();
-        // Rows of one key are counted, not ordered, so an unstable sort reads them the same.
-        self.observations
-            .sort_by(|a, b| a.key.expose_own(&seal).cmp(b.key.expose_own(&seal)));
+        // Rows of one key are counted, not ordered; the sort runs once, as the migration finishes.
+        crate::setup::sort_by(&mut self.observations, |a, b| {
+            a.key.expose_own(&seal).cmp(b.key.expose_own(&seal))
+        });
         let mut key = None;
         let mut actual = 0u64;
         let mut declared = None;

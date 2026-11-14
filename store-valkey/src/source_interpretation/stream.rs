@@ -99,7 +99,9 @@ impl Prepared {
                 ordinal,
             });
         }
-        entries.sort_by_key(|entry| (tag(entry.family), entry.group, entry.ordinal));
+        crate::setup::sort_by_key(&mut entries, |entry| {
+            (tag(entry.family), entry.group, entry.ordinal)
+        });
         Ok(Self {
             entries,
             layout,

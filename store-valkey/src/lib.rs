@@ -664,6 +664,8 @@ fn json_type(v: &serde_json::Value) -> &'static str {
 #[cfg(test)]
 mod tests;
 
+mod setup;
+
 // busbar:request-path
 #[cfg_attr(
     not(test),
