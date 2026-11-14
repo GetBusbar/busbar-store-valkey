@@ -619,7 +619,7 @@ pub fn complete_group<'a>(
 }
 
 pub const NATIVE_COLUMNS: &[&str] = &["db", "kind", "absolute_expiry", "key", "position", "value"];
-pub const IMPORTER_OWNER: [u8; 16] = *b"legacy.valkey.v1";
+pub(crate) const IMPORTER_OWNER: [u8; 16] = *b"legacy.valkey.v1";
 pub enum NativeEvidence {
     Exporter {
         engine_version: u32,
