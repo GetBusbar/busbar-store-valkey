@@ -243,12 +243,16 @@ fn length(t: &[u8]) -> RedisResult<Option<i64>> {
 /// measured once, each element looked at once, not again from byte 0 at every fill. Valid only
 /// while the buffer it measures only grows; start afresh ([`Frame::default`]) after a reply is
 /// drained.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Frame {
     /// Offset of the next element to measure.
     at: usize,
-    /// Elements still to come in each array being walked, outermost first.
-    open: Vec<u64>,
+    /// Elements still to come in each array being walked, outermost first (`depth` of them):
+    /// inline, so measuring a reply allocates nothing. The root and every array a reply may nest
+    /// ([`MAX_REPLY_DEPTH`]) fit: a push past the depth limit is refused before it happens.
+    open: [u64; MAX_REPLY_DEPTH + 2],
+    /// How many entries of `open` are in use.
+    depth: usize,
     /// Whether the root counter has been initialized.
     started: bool,
     /// Already searched prefix of an incomplete header.
@@ -259,7 +263,30 @@ struct Frame {
     max_bytes: Option<usize>,
 }
 
+impl Default for Frame {
+    fn default() -> Self {
+        Self {
+            at: 0,
+            open: [0; MAX_REPLY_DEPTH + 2],
+            depth: 0,
+            started: false,
+            searched: 0,
+            elements: 0,
+            max_bytes: None,
+        }
+    }
+}
+
 impl Frame {
+    fn push(&mut self, n: u64) {
+        self.open[self.depth] = n;
+        self.depth += 1;
+    }
+
+    fn top(&mut self) -> Option<&mut u64> {
+        self.depth.checked_sub(1).map(|i| &mut self.open[i])
+    }
+
     /// Measure on from where the last call stopped: the length of the whole reply at the front of
     /// `buf`, or `None` while `buf` does not hold it yet. Allocates and copies nothing.
     ///
@@ -268,11 +295,11 @@ impl Frame {
     fn measure(&mut self, buf: &[u8]) -> RedisResult<Option<usize>> {
         if !self.started {
             self.started = true;
-            self.open.push(1);
+            self.push(1);
         }
-        while let Some(&left) = self.open.last() {
+        while let Some(&mut left) = self.top() {
             if left == 0 {
-                self.open.pop();
+                self.depth -= 1;
                 continue;
             }
             let Some(&tag) = buf.get(self.at) else {
@@ -324,7 +351,7 @@ impl Frame {
                 b'*' => {
                     let n = length(text)?;
                     // The root is not an array: the depth is the arrays open above this one.
-                    if self.open.len() > MAX_REPLY_DEPTH {
+                    if self.depth > MAX_REPLY_DEPTH {
                         return Err(bad("arrays are nested too deeply"));
                     }
                     if let Some(n) = n.filter(|&n| n > 0) {
@@ -333,10 +360,10 @@ impl Frame {
                             return Err(bad("reply exceeds the array element limit"));
                         }
                         // This array is one of its parent's elements: counted before its items.
-                        if let Some(top) = self.open.last_mut() {
+                        if let Some(top) = self.top() {
                             *top -= 1;
                         }
-                        self.open.push(n.unsigned_abs());
+                        self.push(n.unsigned_abs());
                         self.at = next;
                         continue;
                     }
@@ -344,7 +371,7 @@ impl Frame {
                 }
                 _ => return Err(bad("an unknown reply type")),
             };
-            if let Some(top) = self.open.last_mut() {
+            if let Some(top) = self.top() {
                 *top -= 1;
             }
             self.at = after;
@@ -436,36 +463,195 @@ fn walk(buf: &[u8], at: usize, depth: usize) -> RedisResult<Option<(Value, usize
     }
 }
 
+/// The number of decimal digits in `n`.
+fn decimal_len(mut n: u64) -> usize {
+    let mut len = 1;
+    while n >= 10 {
+        n /= 10;
+        len += 1;
+    }
+    len
+}
+
+/// Append `n` in decimal, as `n.to_string()` spells it, without a heap string.
+fn push_decimal(out: &mut Vec<u8>, mut n: u64) {
+    let mut digits = [0_u8; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[at..]);
+}
+
+/// The encoded size of one bulk string of `len` payload bytes: `$L\r\n{data}\r\n`.
+fn bulk_len(len: usize) -> usize {
+    1 + decimal_len(len as u64) + 2 + len + 2
+}
+
+/// The encoded size of an array header of `count` items: `*N\r\n`.
+fn header_len(count: usize) -> usize {
+    1 + decimal_len(count as u64) + 2
+}
+
 /// The exact encoded size of one RESP2 command, for pre-allocation.
 fn encode_len(args: &[Vec<u8>]) -> usize {
-    fn decimal_len(mut n: usize) -> usize {
-        if n == 0 {
-            return 1;
-        }
-        let mut len = 0;
-        while n > 0 {
-            n /= 10;
-            len += 1;
-        }
-        len
-    }
-    // *N\r\n
-    let mut total = 1 + decimal_len(args.len()) + 2;
-    for a in args {
-        // $L\r\n{data}\r\n
-        total += 1 + decimal_len(a.len()) + 2 + a.len() + 2;
-    }
-    total
+    header_len(args.len()) + args.iter().map(|a| bulk_len(a.len())).sum::<usize>()
 }
 
 /// Encode one command (an array of bulk strings) onto `out`.
 pub fn encode(args: &[Vec<u8>], out: &mut Vec<u8>) {
-    out.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
+    out.push(b'*');
+    push_decimal(out, args.len() as u64);
+    out.extend_from_slice(b"\r\n");
     for a in args {
-        out.extend_from_slice(format!("${}\r\n", a.len()).as_bytes());
+        out.push(b'$');
+        push_decimal(out, a.len() as u64);
+        out.extend_from_slice(b"\r\n");
         out.extend_from_slice(a);
         out.extend_from_slice(b"\r\n");
     }
+}
+
+/// One piece of a bulk string an [`Encoder`] writes: bytes as they are, their lower-case hex
+/// ([`crate::hex`]'s spelling), or a number in decimal.
+#[derive(Clone, Copy)]
+pub(crate) enum Part<'a> {
+    Raw(&'a [u8]),
+    Hex(&'a [u8]),
+    Dec(u64),
+}
+
+impl Part<'_> {
+    fn len(self) -> usize {
+        match self {
+            Part::Raw(b) => b.len(),
+            Part::Hex(b) => b.len() * 2,
+            Part::Dec(n) => decimal_len(n),
+        }
+    }
+
+    fn write(self, out: &mut Vec<u8>) {
+        match self {
+            Part::Raw(b) => out.extend_from_slice(b),
+            Part::Hex(b) => {
+                for &b in b {
+                    out.push(crate::HEX_DIGITS[usize::from(b >> 4)]);
+                    out.push(crate::HEX_DIGITS[usize::from(b & 15)]);
+                }
+            }
+            Part::Dec(n) => push_decimal(out, n),
+        }
+    }
+}
+
+/// Writes one command's bulk strings straight into its wire bytes. [`command`] runs the same
+/// writer twice: once only counting (no `out`), once into a buffer of exactly the counted size,
+/// so the command is built in one allocation that never grows (a growth would retire an
+/// unwiped copy of the arguments).
+pub(crate) struct Encoder<'o> {
+    out: Option<&'o mut Vec<u8>>,
+    args: usize,
+    bytes: usize,
+}
+
+impl Encoder<'_> {
+    /// One bulk string: the concatenation of `parts`.
+    pub(crate) fn bulk(&mut self, parts: &[Part<'_>]) {
+        let len: usize = parts.iter().map(|p| p.len()).sum();
+        self.args += 1;
+        self.bytes += bulk_len(len);
+        if let Some(out) = self.out.as_deref_mut() {
+            out.push(b'$');
+            push_decimal(out, len as u64);
+            out.extend_from_slice(b"\r\n");
+            for p in parts {
+                p.write(out);
+            }
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+
+    /// One bulk string of `bytes`.
+    pub(crate) fn arg(&mut self, bytes: &[u8]) {
+        self.bulk(&[Part::Raw(bytes)]);
+    }
+
+    /// `count` bulk strings already encoded as `encoded`.
+    pub(crate) fn splice(&mut self, encoded: &[u8], count: usize) {
+        self.args += count;
+        self.bytes += encoded.len();
+        if let Some(out) = self.out.as_deref_mut() {
+            out.extend_from_slice(encoded);
+        }
+    }
+}
+
+/// One command, as [`encode`] would frame the bulk strings `write` produces, built in ONE
+/// exactly-sized wiping allocation, and how many bulk strings it holds. `write` must produce the
+/// same strings each time it runs.
+///
+/// # Errors
+/// What `write` returns (checked on the counting pass, before anything is allocated).
+pub(crate) fn command<E>(
+    write: impl Fn(&mut Encoder<'_>) -> Result<(), E>,
+) -> Result<(zeroize::Zeroizing<Vec<u8>>, usize), E> {
+    let mut count = Encoder {
+        out: None,
+        args: 0,
+        bytes: 0,
+    };
+    write(&mut count)?;
+    let total = header_len(count.args) + count.bytes;
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(total));
+    out.push(b'*');
+    push_decimal(&mut out, count.args as u64);
+    out.extend_from_slice(b"\r\n");
+    write(&mut Encoder {
+        out: Some(&mut out),
+        args: 0,
+        bytes: 0,
+    })?;
+    debug_assert_eq!(out.len(), total);
+    debug_assert_eq!(out.capacity(), total);
+    Ok((out, count.args))
+}
+
+/// The size [`command`]'s framing gives the first `count` bulk strings of lengths `lens`, after
+/// the array header: where the next string starts.
+pub(crate) fn offset_after(count: usize, lens: &[usize]) -> usize {
+    header_len(count) + lens.iter().map(|&n| bulk_len(n)).sum::<usize>()
+}
+
+/// A whole reply that is a flat array of at most [`FLAT_MAX`] bulk strings (the shape every v4
+/// script answers), its strings borrowed from `reply`. Any other shape (an error, a nil, a
+/// nested or non-bulk item) is `None`, for the general conversion to read.
+const FLAT_MAX: usize = 8;
+fn flat_bulks(reply: &[u8]) -> Option<([&[u8]; FLAT_MAX], usize)> {
+    let (count, mut at) = line(reply, 1).filter(|_| reply.first() == Some(&b'*'))?;
+    let count: usize = std::str::from_utf8(count).ok()?.parse().ok()?;
+    if count > FLAT_MAX {
+        return None;
+    }
+    let mut items: [&[u8]; FLAT_MAX] = [&[]; FLAT_MAX];
+    for item in items.iter_mut().take(count) {
+        if reply.get(at) != Some(&b'$') {
+            return None;
+        }
+        let (len, next) = line(reply, at + 1)?;
+        let len: usize = std::str::from_utf8(len).ok()?.parse().ok()?;
+        let end = next.checked_add(len)?;
+        if reply.get(end..end.checked_add(2)?)? != b"\r\n" {
+            return None;
+        }
+        *item = &reply[next..end];
+        at = end + 2;
+    }
+    (at == reply.len()).then_some((items, count))
 }
 
 /// What a command argument writes: one or more bulk strings.
@@ -696,6 +882,17 @@ impl<A: FromValue, B: FromValue> FromValue for (A, B) {
     }
 }
 
+/// Consume the first `n` bytes of the input, wiping them. A reply that is the whole input (the
+/// usual case: one command, one reply) is cleared in place; [`Input::drain`] would first copy it
+/// into a fresh buffer only to wipe and free that copy.
+fn consume(input: &mut busbar_contract::abi::sdk::store::wire::Input, n: usize) {
+    if n == input.len() {
+        input.clear();
+    } else {
+        input.drain(..n);
+    }
+}
+
 /// ONE OP'S CONNECTION to the server, over its [`Wire`].
 #[derive(Debug)]
 pub struct Conn {
@@ -726,10 +923,84 @@ impl Conn {
         for c in cmds {
             encode(c.as_ref(), &mut out);
         }
-        self.wire.write_all(&out).await.map_err(|e| {
+        self.send_encoded(&out).await
+    }
+
+    async fn send_encoded(&mut self, bytes: &[u8]) -> RedisResult<()> {
+        self.wire.write_all(bytes).await.map_err(|e| {
             self.wire.discard();
             RedisError::io(&e)
         })
+    }
+
+    /// Run one command already encoded by [`command`] (never `WATCH`, `UNWATCH`, `EXEC` or
+    /// `DISCARD`) and hand its reply, read as a `Vec<Vec<u8>>`, to `answer`. A reply that is a
+    /// flat array of bulk strings is read IN PLACE: `answer` borrows its strings from the
+    /// connection's input, so none is copied out first. Every other reply converts exactly as
+    /// [`Cmd::query`] would convert it.
+    ///
+    /// # Errors
+    /// As [`Cmd::query`].
+    pub(crate) async fn query_encoded<R>(
+        &mut self,
+        command: &[u8],
+        answer: impl FnOnce(&[&[u8]]) -> R,
+    ) -> RedisResult<R> {
+        self.send_encoded(command).await?;
+        self.frame = Frame {
+            max_bytes: self.reply_budget,
+            ..Frame::default()
+        };
+        let mut answer = Some(answer);
+        loop {
+            let frame = &mut self.frame;
+            let got = self
+                .wire
+                .input(|i| -> RedisResult<Option<Result<R, Value>>> {
+                    let Some(n) = frame.measure(i)? else {
+                        return Ok(None);
+                    };
+                    if let Some((items, count)) = flat_bulks(&i[..n]) {
+                        let answer = answer.take().map(|f| f(&items[..count]));
+                        consume(i, n);
+                        return Ok(answer.map(Ok));
+                    }
+                    Ok(walk(i, 0, 0)?.map(|(v, n)| {
+                        consume(i, n);
+                        Err(v)
+                    }))
+                });
+            let got = match got {
+                Ok(got) => got,
+                Err(e) => {
+                    self.wire.discard();
+                    return Err(e);
+                }
+            };
+            match got {
+                Some(Ok(done)) => return Ok(done),
+                Some(Err(Value::Error(e))) => return Err(RedisError::server(e)),
+                Some(Err(v)) => {
+                    let rows = zeroize::Zeroizing::new(Vec::<Vec<u8>>::from_value(v)?);
+                    let items: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+                    return match answer.take() {
+                        Some(f) => Ok(f(&items)),
+                        None => Err(bad("a reply was answered twice")),
+                    };
+                }
+                None => {}
+            }
+            let n = self.wire.fill().await.map_err(|e| {
+                self.wire.discard();
+                RedisError::io(&e)
+            })?;
+            if n == 0 {
+                self.wire.discard();
+                return Err(RedisError {
+                    repr: Repr::Io("the server closed the connection".into()),
+                });
+            }
+        }
     }
 
     /// Authenticate with one owner-framed RESP command in SDK sealed custody. Neither the credential nor its
@@ -762,7 +1033,7 @@ impl Conn {
             let frame = &mut self.frame;
             let got = self.wire.input(|i| -> RedisResult<Option<Value>> {
                 Ok(parse_from(frame, i)?.map(|(v, n)| {
-                    i.drain(..n);
+                    consume(i, n);
                     v
                 }))
             });

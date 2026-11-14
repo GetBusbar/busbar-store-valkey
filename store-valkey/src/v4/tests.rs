@@ -1622,3 +1622,389 @@ fn assert_native_unrelated_writes(conn: &mut redis::Connection) {
         assert_eq!(retained, value);
     }
 }
+
+/// The argument builders as they were before commands were encoded in place: the oracle the
+/// encoded commands must match byte for byte.
+mod encoded_oracle {
+    use super::*;
+    use crate::resp::encode;
+
+    const OLD_GUARD: &str = "local raw=redis.call('GET',KEYS[2]); if not raw then return redis.error_reply('V4_SOURCE_CHANGED') end local c=cjson.decode(raw); local token=ARGV[#ARGV]; table.remove(ARGV); if c.stage<4 or #c.token~=32 or string.char(unpack(c.token))~=token then return redis.error_reply('V4_SOURCE_CHANGED') end\n";
+
+    fn guard(time: Option<TimeGuard>) -> [Vec<u8>; 2] {
+        [
+            time.and_then(|v| v.not_before)
+                .map(|v| v.to_le_bytes().to_vec())
+                .unwrap_or_default(),
+            time.and_then(|v| v.before)
+                .map(|v| v.to_le_bytes().to_vec())
+                .unwrap_or_default(),
+        ]
+    }
+    /// `cmd("EVAL").arg(format!("{COMMON}\n{source}")).arg(1).arg(META).arg(args)`, encoded.
+    fn eval(source: &str, args: &[Vec<u8>]) -> Vec<u8> {
+        let mut all = vec![
+            b"EVAL".to_vec(),
+            format!("{COMMON}\n{source}").into_bytes(),
+            b"1".to_vec(),
+            META.as_bytes().to_vec(),
+        ];
+        all.extend_from_slice(args);
+        let mut out = Vec::new();
+        encode(&all, &mut out);
+        out
+    }
+    fn guarded(source: &str, id: [u8; 16], args: &[Vec<u8>], token: &[u8]) -> Vec<u8> {
+        let mut all = vec![
+            b"EVAL".to_vec(),
+            format!("{OLD_GUARD}{COMMON}\n{source}").into_bytes(),
+            b"2".to_vec(),
+            format!("busbar:v4:bootstrap:target:{}", hex(&id)).into_bytes(),
+            b"busbar:v4:bootstrap".to_vec(),
+        ];
+        all.extend_from_slice(args);
+        all.push(token.to_vec());
+        let mut out = Vec::new();
+        encode(&all, &mut out);
+        out
+    }
+    fn commit_args(
+        b: &OwnBackend,
+        candidate: &PreparedCandidate<Own>,
+        info: BackendInfo,
+    ) -> Result<Vec<Vec<u8>>, Failure> {
+        let source = candidate.candidate();
+        source.validate().map_err(|_| Failure::Refused)?;
+        let base = prefix(info);
+        let id = source.id;
+        let bounds = guard(source.time);
+        let mut args = vec![
+            persistent(info),
+            base.as_bytes().to_vec(),
+            info.dataset.0.to_vec(),
+            format!("{base}o:{}:{}", hex(&id.writer), hex(&id.operation)).into_bytes(),
+            candidate.fingerprint().to_vec(),
+            id.execution_epoch.to_le_bytes().to_vec(),
+            id.writer_epoch.to_le_bytes().to_vec(),
+            record(&base, control::NAMESPACE.0, control::DATASET_KEY).into_bytes(),
+            record(&base, control::NAMESPACE.0, &control::writer_key(id.writer)).into_bytes(),
+            bounds[0].clone(),
+            bounds[1].clone(),
+            if control::initialization(source, info.dataset) {
+                b"1".to_vec()
+            } else {
+                b"0".to_vec()
+            },
+            source.result.expose_own(&b.0.owner).clone(),
+            record_prefix(&base, control::NAMESPACE.0).into_bytes(),
+            record_prefix(&base, control::GENERATION_NAMESPACE.0).into_bytes(),
+            source.predicates.len().to_string().into_bytes(),
+        ];
+        for item in &source.predicates {
+            args.push(record(&base, item.address.namespace, &item.address.key).into_bytes());
+            args.push(match &item.expected {
+                ExpectedValue::Absent => vec![0],
+                ExpectedValue::Exact(v) => {
+                    let mut value = vec![1];
+                    value.extend_from_slice(v.expose_own(&b.0.owner));
+                    value
+                }
+            });
+        }
+        args.push(source.mutations.len().to_string().into_bytes());
+        for item in &source.mutations {
+            let (kind, key, value, namespace) = match item {
+                Mutation::Put { address, value } => (
+                    b"put".to_vec(),
+                    record(&base, address.namespace, &address.key),
+                    value.expose_own(&b.0.owner).clone(),
+                    address.namespace,
+                ),
+                Mutation::Delete(address) => (
+                    b"delete".to_vec(),
+                    record(&base, address.namespace, &address.key),
+                    Vec::new(),
+                    address.namespace,
+                ),
+                Mutation::DeleteRange {
+                    namespace,
+                    prefix: raw,
+                    exact_key_length,
+                } => {
+                    let before = record_prefix(&base, namespace.0);
+                    let bytes = usize::try_from(*exact_key_length)
+                        .ok()
+                        .and_then(|n| n.checked_mul(2))
+                        .and_then(|n| n.checked_add(before.len()))
+                        .ok_or(Failure::Refused)?;
+                    (
+                        b"range".to_vec(),
+                        format!("{before}{}", hex(raw)),
+                        bytes.to_string().into_bytes(),
+                        namespace.0,
+                    )
+                }
+            };
+            args.extend([kind, key.into_bytes(), value, hex(&namespace).into_bytes()]);
+        }
+        Ok(args)
+    }
+    fn read_args(info: BackendInfo, request: &p::Read) -> Vec<Vec<u8>> {
+        let base = prefix(info);
+        let bounds = guard(request.time);
+        let mut args = vec![persistent(info), bounds[0].clone(), bounds[1].clone()];
+        args.extend(
+            request
+                .addresses
+                .iter()
+                .map(|a| record(&base, a.namespace, &a.key).into_bytes()),
+        );
+        args
+    }
+    fn scan_args(info: BackendInfo, request: &p::Scan) -> Vec<Vec<u8>> {
+        let base = prefix(info);
+        let ns = request.namespace.0;
+        vec![
+            persistent(info),
+            base.as_bytes().to_vec(),
+            record(&base, control::GENERATION_NAMESPACE.0, &ns).into_bytes(),
+            request
+                .generation
+                .map(|v| v.to_le_bytes().to_vec())
+                .unwrap_or_default(),
+            if request.allow_change {
+                b"1".to_vec()
+            } else {
+                b"0".to_vec()
+            },
+            request
+                .after
+                .as_ref()
+                .map(|v| hex(v).into_bytes())
+                .unwrap_or_default(),
+            request.max_items.to_string().into_bytes(),
+            request.max_bytes.to_string().into_bytes(),
+            record_prefix(&base, ns).into_bytes(),
+            hex(&request.prefix).into_bytes(),
+            if request.after.is_some() {
+                b"1".to_vec()
+            } else {
+                b"0".to_vec()
+            },
+        ]
+    }
+
+    fn times() -> [Option<TimeGuard>; 4] {
+        [
+            None,
+            Some(TimeGuard {
+                not_before: Some(7),
+                before: None,
+            }),
+            Some(TimeGuard {
+                not_before: None,
+                before: Some(u64::MAX),
+            }),
+            Some(TimeGuard {
+                not_before: Some(0),
+                before: Some(1 << 40),
+            }),
+        ]
+    }
+
+    fn candidates(b: &OwnBackend) -> Vec<PreparedCandidate<Own>> {
+        let mut all = vec![bootstrap(b)];
+        let ranges = [2_u64, 3, 5, 1 << 20];
+        for (n, time) in times().into_iter().enumerate() {
+            let mut c = candidate(
+                b,
+                40 + n as u8,
+                vec![
+                    put(b"a\0", b"secret"),
+                    put(b"", b""),
+                    put(&[0xff; 300], &[7; 1000]),
+                    Mutation::Delete(at(b"gone")),
+                    Mutation::DeleteRange {
+                        namespace: NamespaceId([9; 16]),
+                        prefix: b"p\x01".to_vec(),
+                        exact_key_length: ranges[n],
+                    },
+                    Mutation::DeleteRange {
+                        namespace: NamespaceId([3; 16]),
+                        prefix: Vec::new(),
+                        exact_key_length: 0,
+                    },
+                ],
+            );
+            c.time = time;
+            c.result = Secret::held(vec![n as u8; n * 3]);
+            c.predicates = vec![
+                Predicate {
+                    address: at(b"x"),
+                    expected: ExpectedValue::Absent,
+                },
+                Predicate {
+                    address: at(&[0; 17]),
+                    expected: ExpectedValue::Exact(Secret::held(b"exact".to_vec())),
+                },
+                Predicate {
+                    address: at(b"empty"),
+                    expected: ExpectedValue::Exact(Secret::held(Vec::new())),
+                },
+            ];
+            all.push(PreparedCandidate::new(c).expect("a valid candidate"));
+        }
+        // A range length whose physical byte count overflows is refused by both.
+        let huge = candidate(
+            b,
+            60,
+            vec![Mutation::DeleteRange {
+                namespace: NamespaceId([9; 16]),
+                prefix: Vec::new(),
+                exact_key_length: u64::MAX,
+            }],
+        );
+        all.extend(PreparedCandidate::new(huge).ok());
+        all
+    }
+
+    #[test]
+    fn encoded_commit_is_the_old_eval_byte_for_byte() {
+        let b = backend();
+        let other = backend().info();
+        let mut checked = 0;
+        let mut refused = 0;
+        for prepared in candidates(&b) {
+            for info in [b.info(), other] {
+                let old = commit_args(&b, &prepared, info);
+                let new = b.commit_eval(&prepared, info);
+                match (old, new) {
+                    (Ok(old), Ok(new)) => {
+                        assert_eq!(*new.bytes, eval(COMMIT, &old));
+                        assert_eq!(new.bytes.capacity(), new.bytes.len());
+                        // Everything before the ARGV is the public command head.
+                        assert!(new.bytes[..new.argv_at]
+                            .ends_with(b"\r\n$18\r\nbusbar:v4:metadata\r\n"));
+                        assert_eq!(
+                            new.argv_at
+                                + old
+                                    .iter()
+                                    .map(|a| a.len().to_string().len() + a.len() + 5)
+                                    .sum::<usize>(),
+                            new.bytes.len()
+                        );
+                        assert_eq!(new.argv_strings(), old);
+                        let token = [0xa5; 32];
+                        assert_eq!(
+                            *new.guarded(&COMMIT_SCRIPT, [4; 16], &token),
+                            guarded(COMMIT, [4; 16], &old, &token)
+                        );
+                        checked += 1;
+                    }
+                    (old, new) => {
+                        assert_eq!(old.err(), new.err());
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 10);
+        eprintln!("refused by both: {refused}");
+    }
+
+    #[test]
+    fn encoded_read_scan_and_clock_are_the_old_eval_byte_for_byte() {
+        let b = backend();
+        let info = b.info();
+        for time in times() {
+            for addresses in [
+                vec![],
+                vec![at(b"k")],
+                (0..40_u32).map(|i| at(&i.to_be_bytes())).collect(),
+                vec![Address {
+                    namespace: control::GENERATION_NAMESPACE.0,
+                    key: vec![7; 16],
+                }],
+            ] {
+                let request = p::Read {
+                    dataset: info.dataset,
+                    addresses,
+                    time,
+                };
+                let new = b.read_eval(&request);
+                let old = read_args(info, &request);
+                assert_eq!(*new.bytes, eval(READ, &old));
+                assert_eq!(new.argv_strings(), old);
+                assert_eq!(
+                    *new.guarded(&READ_SCRIPT, [1; 16], b"t"),
+                    guarded(READ, [1; 16], &old, b"t")
+                );
+            }
+        }
+        for after in [None, Some(Vec::new()), Some(b"a\0\xff".to_vec())] {
+            for (generation, allow_change) in [(None, false), (Some(9), true), (Some(0), false)] {
+                for (max_items, max_bytes) in [(1, 1), (100, 1 << 20), (usize::MAX, usize::MAX)] {
+                    let request = p::Scan {
+                        dataset: info.dataset,
+                        namespace: NamespaceId([7; 16]),
+                        prefix: b"pre\0".to_vec(),
+                        after: after.clone(),
+                        generation,
+                        allow_change,
+                        max_items,
+                        max_bytes,
+                    };
+                    let new = b.scan_eval(&request);
+                    let old = scan_args(info, &request);
+                    assert_eq!(*new.bytes, eval(SCAN, &old));
+                    assert_eq!(new.argv_strings(), old);
+                }
+            }
+        }
+        let clock = eval_args(&READ_SCRIPT, |e| {
+            e.arg(&b.derived().persistent);
+            e.arg(b"");
+            e.arg(b"");
+        });
+        assert_eq!(
+            *clock.bytes,
+            eval(READ, &[persistent(info), Vec::new(), Vec::new()])
+        );
+        let base = prefix(info);
+        let connect = eval_args(&CONNECT_SCRIPT, |e| {
+            e.arg(&persistent(info));
+            e.arg(base.as_bytes());
+        });
+        assert_eq!(
+            *connect.bytes,
+            eval(CONNECT, &[persistent(info), base.as_bytes().to_vec()])
+        );
+        let writer = [2; 16];
+        let address = record(&base, control::NAMESPACE.0, &control::writer_key(writer));
+        let gc = b.gc_eval(writer, 5);
+        assert_eq!(
+            *b.writer_read_eval(writer).bytes,
+            eval(
+                READ,
+                &[
+                    persistent(info),
+                    Vec::new(),
+                    Vec::new(),
+                    address.as_bytes().to_vec()
+                ]
+            )
+        );
+        assert_eq!(
+            *gc.bytes,
+            eval(
+                GC,
+                &[
+                    persistent(info),
+                    address.into_bytes(),
+                    5_u64.to_le_bytes().to_vec(),
+                    format!("{base}o:{}:", hex(&writer)).into_bytes(),
+                ]
+            )
+        );
+    }
+}
