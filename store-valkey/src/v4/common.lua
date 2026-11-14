@@ -55,9 +55,13 @@ local function keys(pattern)
     until cursor=='0'
     return out
 end
-local function empty(pattern)
+-- No key matches `pattern` except, when `kept` is given, keys that start with `kept`.
+local function empty(pattern,kept)
     local cursor='0'
-    repeat local page=redis.call('SCAN',cursor,'MATCH',pattern,'COUNT',1000); cursor=page[1]; if #page[2]>0 then return false end until cursor=='0'
+    repeat
+        local page=redis.call('SCAN',cursor,'MATCH',pattern,'COUNT',1000); cursor=page[1]
+        for _,k in ipairs(page[2]) do if not kept or string.sub(k,1,#kept)~=kept then return false end end
+    until cursor=='0'
     return true
 end
 local function now()

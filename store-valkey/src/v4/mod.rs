@@ -393,6 +393,8 @@ impl OwnBackend {
             source.result.expose_own(&self.0.owner).clone(),
             record_prefix(&base, control::NAMESPACE.0).into_bytes(),
             record_prefix(&base, control::GENERATION_NAMESPACE.0).into_bytes(),
+            // Initialize's emptiness proof counts every record `control::counts_toward_empty` counts.
+            record_prefix(&base, control::IMPORT_NAMESPACE.0).into_bytes(),
             source.predicates.len().to_string().into_bytes(),
         ]);
         for item in &source.predicates {
