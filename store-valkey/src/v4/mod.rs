@@ -7,18 +7,15 @@
 use crate::resp::{cmd, Conn, Value};
 use crate::{hex, ValkeyStore};
 use busbar_contract::abi::sdk::conn::Host;
-use busbar_contract::abi::sdk::store::v4::retirement::Horizon;
 use busbar_contract::abi::sdk::store::v4::{
-    backend::{Backend, Committed},
+    backend::{Backend, CommitSlot, Committed},
     metadata,
 };
 use busbar_contract::abi::sdk::store::wire::drive_kept;
 use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::{self as p, control, *};
 use busbar_contract::redacted::Secret;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
 
 mod bootstrap;
 
@@ -29,7 +26,10 @@ const CONNECT: &str = include_str!("connect.lua");
 const READ: &str = include_str!("read.lua");
 const SCAN: &str = include_str!("scan.lua");
 const COMMIT: &str = include_str!("commit.lua");
-const GC: &str = include_str!("gc.lua");
+// Slot rows replaced receipts (STORE-TRANSACTIONS §2.6); a receipt-era dataset is refused.
+use busbar_contract::abi::sdk::store::v4::slot::{
+    PHYSICAL_VERSION, RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION,
+};
 
 /// This type and its owner seal stay private to the primitive door.
 #[derive(Clone)]
@@ -41,7 +41,6 @@ struct State {
     proposed: BackendInfo,
     budget: usize,
     local: bool,
-    horizons: Mutex<HashMap<[u8; 16], Horizon>>,
     bootstrap: Mutex<bootstrap::Session>,
     bootstrap_channels: busbar_contract::abi::sdk::store::wire::Channels,
 }
@@ -285,7 +284,10 @@ impl OwnBackend {
             _ => return Err("v4 refuses existing legacy or incomplete namespace".into()),
         };
         let mut info = metadata::decode(bytes).map_err(|_| "malformed v4 metadata")?;
-        if info.physical_version != 1 || info.durability != Durability::Ephemeral {
+        if info.physical_version == RECEIPT_ERA_VERSION {
+            return Err(RECEIPT_ERA_REFUSAL.into());
+        }
+        if info.physical_version != PHYSICAL_VERSION || info.durability != Durability::Ephemeral {
             return Err("unsupported persistent v4 physical metadata".into());
         }
         info.durability = if self.0.local {
@@ -298,75 +300,11 @@ impl OwnBackend {
         }
         Ok(())
     }
-    async fn maintain(&self, c: &mut Conn, writer: [u8; 16]) -> Result<(), Failure> {
-        // An ephemeral acknowledgement does not establish a durable retirement.
-        if self.info().durability != Durability::Local {
-            return Ok(());
-        }
-        let info = self.info();
-        let base = prefix(info);
-        let address = record(&base, control::NAMESPACE.0, &control::writer_key(writer));
-        let observed = self
-            .native_eval(
-                c,
-                READ,
-                &[
-                    persistent(info),
-                    Vec::new(),
-                    Vec::new(),
-                    address.as_bytes().to_vec(),
-                ],
-            )
-            .await
-            .map_err(|e| fault(e, false))?;
-        let encoded = match observed.as_slice() {
-            [tag, _, bytes] if tag == b"values" => bytes,
-            _ => return Err(Failure::Corrupt),
-        };
-        let mut input = encoded.as_slice();
-        if take(&mut input, 1)? != [1] {
-            return Ok(());
-        }
-        let state = control::Writer::decode(framed(&mut input)?).ok_or(Failure::Corrupt)?;
-        if !input.is_empty() {
-            return Err(Failure::Corrupt);
-        }
-        let floor = {
-            let mut horizons = self.0.horizons.lock().map_err(|_| Failure::Corrupt)?;
-            let now = Instant::now();
-            if !horizons.contains_key(&writer) {
-                horizons.try_reserve(1).map_err(|_| Failure::Overloaded)?;
-            }
-            horizons
-                .entry(writer)
-                .or_insert_with(|| Horizon::new(state.retired_through, now))
-                .observe(state.retired_through, now)?
-        };
-        if floor == 0 {
-            return Ok(());
-        }
-        let reply = self
-            .native_eval(
-                c,
-                GC,
-                &[
-                    persistent(info),
-                    address.into_bytes(),
-                    floor.to_le_bytes().to_vec(),
-                    format!("{base}o:{}:", hex(&writer)).into_bytes(),
-                ],
-            )
-            .await
-            .map_err(|e| fault(e, false))?;
-        if reply.as_slice() != [b"ok".to_vec()] {
-            return Err(Failure::Corrupt);
-        }
-        Ok(())
-    }
     fn commit_args(
         &self,
         candidate: &PreparedCandidate<Own>,
         info: BackendInfo,
+        slot: CommitSlot,
     ) -> Result<zeroize::Zeroizing<Vec<Vec<u8>>>, Failure> {
         let source = candidate.candidate();
         source.validate().map_err(|_| Failure::Refused)?;
@@ -377,7 +315,7 @@ impl OwnBackend {
             persistent(info),
             base.as_bytes().to_vec(),
             info.dataset.0.to_vec(),
-            format!("{base}o:{}:{}", hex(&id.writer), hex(&id.operation)).into_bytes(),
+            format!("{base}s:{}", hex(&id.writer)).into_bytes(),
             candidate.fingerprint().to_vec(),
             id.execution_epoch.to_le_bytes().to_vec(),
             id.writer_epoch.to_le_bytes().to_vec(),
@@ -390,9 +328,13 @@ impl OwnBackend {
             } else {
                 b"0".to_vec()
             },
-            source.result.expose_own(&self.0.owner).clone(),
+            slot.slot()
+                .unwrap_or(p::SLOT_SELF_FENCED)
+                .to_string()
+                .into_bytes(),
             record_prefix(&base, control::NAMESPACE.0).into_bytes(),
             record_prefix(&base, control::GENERATION_NAMESPACE.0).into_bytes(),
+            slot.seq().to_le_bytes().to_vec(),
             source.predicates.len().to_string().into_bytes(),
         ]);
         for item in &source.predicates {
@@ -491,7 +433,7 @@ impl Backend for OwnBackend {
             dataset: DatasetId(id()?),
             atomic_domain: id()?,
             clock_authority: id()?,
-            physical_version: 1,
+            physical_version: PHYSICAL_VERSION,
             durability: Durability::Ephemeral,
         };
         Ok(Self(Arc::new(State {
@@ -501,7 +443,6 @@ impl Backend for OwnBackend {
             proposed,
             budget,
             local,
-            horizons: Mutex::new(HashMap::new()),
             bootstrap: Mutex::new(bootstrap::Session::default()),
             bootstrap_channels: busbar_contract::abi::sdk::store::wire::Channels::new(2),
         })))
@@ -647,52 +588,37 @@ impl Backend for OwnBackend {
         &self,
         op: &mut Op<'_>,
         request: &PreparedCandidate<Own>,
+        slot: CommitSlot,
     ) -> Step<Result<Committed<Own>, Failure>> {
         let info = match self.checked_info(request.candidate().id.dataset) {
             Ok(v) => v,
             Err(e) => return Step::Ready(Err(e)),
         };
-        let args = match self.commit_args(request, info) {
+        let args = match self.commit_args(request, info, slot) {
             Ok(v) => v,
             Err(e) => return Step::Ready(Err(e)),
         };
-        let mut maintain = vec![request.candidate().id.writer];
-        for mutation in &request.candidate().mutations {
-            if let Mutation::Put { address, .. } = mutation {
-                if address.namespace == control::NAMESPACE.0 {
-                    if let Some(control::Key::Writer(writer)) = control::Key::decode(&address.key) {
-                        maintain.push(writer)
-                    }
-                }
-            }
-        }
         operation!(self, op, me, c, {
             let response = me
                 .native_eval(&mut c, COMMIT, &args)
                 .await
                 .map_err(|e| fault(e, true))?;
-            // A maintenance failure cannot erase the definitive publication answer.
-            for writer in maintain {
-                if me.maintain(&mut c, writer).await.is_err() {
-                    break;
-                }
-            }
             match response.as_slice() {
                 [tag] if tag == b"refused" => Err(Failure::Refused),
                 [tag] if tag == b"corrupt" => Err(Failure::Corrupt),
-                [tag, time, result] if tag == b"applied" => Ok(Committed {
+                [tag, time] if tag == b"applied" => Ok(Committed {
                     // The server confirmed the commit landed. A garbled timestamp
                     // must not surface as Corrupt (which implies data damage).
                     observed_at: me.observation(time).map_err(|_| Failure::Unknown)?,
-                    decision: Decision::Applied(Secret::held(
-                        owned(result).map_err(|_| Failure::Unknown)?,
-                    )),
+                    // Results are never echoed; core holds its own candidate.
+                    decision: Decision::Applied(Secret::held(Vec::new())),
                 }),
                 [tag, time] => {
                     let observed_at = me.observation(time)?;
                     let decision = match tag.as_slice() {
                         b"opconflict" => Decision::OpIdConflict,
-                        b"expired" => Decision::ExpiredUnknown,
+                        b"fenced" => Decision::Fenced,
+                        b"stale" if slot.slot().is_some() => Decision::Stale,
                         b"time" => Decision::TimeGuardFailed { observed_at },
                         b"condition" => Decision::ConditionConflict,
                         _ => return Err(Failure::Unknown),

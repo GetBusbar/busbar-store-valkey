@@ -312,10 +312,9 @@ impl OwnBackend {
                     binding: Secret::held(state.token.to_vec()),
                 }))
             }
-            l::Request::Finish {
-                upgrade,
-                activation_receipt,
-            } => self.finish_native(c, &upgrade, activation_receipt).await,
+            l::Request::Finish { upgrade, decision } => {
+                self.finish_native(c, &upgrade, decision).await
+            }
         }
     }
     async fn facts(&self, c: &mut Conn, bounds: l::Bounds) -> Result<Facts, l::Error> {
@@ -521,7 +520,9 @@ impl OwnBackend {
             )?)
         } else if let Some(bytes) = metadata {
             let native = metadata::decode(bytes.as_bytes()).map_err(|_| l::Error::Corrupt)?;
-            if native.physical_version != 1 {
+            // A receipt-era (physical_version 1) dataset is refused like any other
+            // foreign layout; OPEN explains it (STORE-TRANSACTIONS §2.9).
+            if native.physical_version != PHYSICAL_VERSION {
                 return Err(l::Error::UnsupportedFormat);
             };
             facts.source.dataset = native.dataset;
@@ -1551,11 +1552,14 @@ impl OwnBackend {
             .control = Some(next);
         Ok(())
     }
+    /// Publish a host-verified Finish (STORE-TRANSACTIONS decision 185): a fixed
+    /// compare-and-write into the phase's write-once digest slot. The store never
+    /// decodes the marker or judges the proof; the host has already decided.
     async fn finish_native(
         &self,
         c: &mut Conn,
         reference: &l::UpgradeRef<Own>,
-        receipt: l::ActivationReceipt<Own>,
+        decision: l::FinishDecision,
     ) -> Result<l::Response<Own>, l::Error> {
         self.verify(c, reference).await?;
         let control = self
@@ -1567,76 +1571,108 @@ impl OwnBackend {
             .clone()
             .ok_or(l::Error::Refused)?;
         let info = control.info(self.0.local)?;
-        if receipt.attempt.dataset != info.dataset
-            || receipt.candidate_fingerprint == [0; 32]
-            || receipt.checkpoint_value_digest == [0; 32]
-            || receipt.checkpoint_address.namespace == control::GENERATION_NAMESPACE.0
+        // A zero digest is the empty slot; a generation record has no checkpoint key.
+        if decision.phase_digest == [0; 32]
+            || decision.checkpoint_address.namespace == control::GENERATION_NAMESPACE.0
         {
             return Err(l::Error::Refused);
         }
+        let (filled, stage) = match decision.phase {
+            l::CompletionPhase::Activation => (control.recovery, 4),
+            l::CompletionPhase::Complete => (control.completed, 5),
+        };
+        let next = if filled != [0; 32] {
+            // Step 1: the slot is written once. An equal digest is the replay of a
+            // published Finish: success, no write and no precondition.
+            if filled != decision.phase_digest {
+                return Err(l::Error::Refused);
+            }
+            control.clone()
+        } else {
+            // Step 2: an empty slot. Complete needs the Activation slot filled
+            // (stage 5); Activation needs the converted, unpublished target (stage 4).
+            if control.stage != stage
+                || (decision.phase == l::CompletionPhase::Complete && control.recovery == [0; 32])
+            {
+                return Err(l::Error::Refused);
+            }
+            self.publish_finish(c, &control, info, &decision).await?
+        };
+        let snapshot = self
+            .0
+            .bootstrap
+            .lock()
+            .map_err(|_| l::Error::Corrupt)?
+            .snapshot
+            .clone();
+        if decision.phase == l::CompletionPhase::Complete {
+            if let Some(snapshot) = snapshot {
+                snapshot.retire_worker()?;
+            }
+        }
+        // Step 3: replies come from the stored slots; Complete never moves RecoveryReady.
+        let recovery = l::RecoveryReady {
+            upgrade: next.id,
+            target: info.dataset,
+            activation_receipt_digest: next.recovery,
+            selector_digest: archive::digest(&next.target),
+        };
+        Ok(match decision.phase {
+            l::CompletionPhase::Activation => l::Response::RecoveryReady(recovery),
+            l::CompletionPhase::Complete => l::Response::ServingReady(l::ServingReady {
+                recovery,
+                completed_checkpoint_digest: decision.checkpoint_value_digest,
+            }),
+        })
+    }
+    /// The precondition and the write of an empty Finish slot, as one atomic step: the
+    /// stored checkpoint and marker bytes must hash to the supplied digests (Lua has no
+    /// SHA-256, so they are hashed here), and FINISH republishes only if those exact
+    /// bytes and the control record are still current.
+    async fn publish_finish(
+        &self,
+        c: &mut Conn,
+        control: &Control,
+        info: BackendInfo,
+        decision: &l::FinishDecision,
+    ) -> Result<Control, l::Error> {
         let base = prefix(info);
-        let attempt = receipt.attempt;
-        let receipt_key = format!(
-            "{base}o:{}:{}",
-            hex(&attempt.writer),
-            hex(&attempt.operation)
-        );
         let checkpoint_key = record(
             &base,
-            receipt.checkpoint_address.namespace,
-            &receipt.checkpoint_address.key,
+            decision.checkpoint_address.namespace,
+            &decision.checkpoint_address.key,
         );
-        let observed: Vec<Bytes> = cmd("MGET")
-            .arg(&receipt_key)
+        let marker_address = l::completion_marker_address(control.id);
+        let marker_key = record(&base, marker_address.namespace, &marker_address.key);
+        // Transport and transient server errors stay retriable.
+        let observed: Vec<Option<Bytes>> = cmd("MGET")
             .arg(&checkpoint_key)
+            .arg(&marker_key)
             .query(c)
             .await
-            .map_err(|error| {
-                if error.is_type_error() {
-                    // A Nil element means the receipt or checkpoint key is absent.
-                    l::Error::Refused
-                } else {
-                    // Transport errors and transient server errors are retriable.
-                    fail(error, line!())
-                }
-            })?;
-        let [native_receipt, checkpoint] = observed.as_slice() else {
+            .map_err(|error| fail(error, line!()))?;
+        let [checkpoint, marker] = observed.as_slice() else {
             return Err(l::Error::Corrupt);
         };
-        let original = native_receipt.as_bytes();
-        let checkpoint = checkpoint.as_bytes();
-        if original.len() < 52
-            || &original[..4] != b"BVR1"
-            || original[4..36] != receipt.candidate_fingerprint
-            || original[36..44] != attempt.execution_epoch.to_le_bytes()
-            || &original[52..] != receipt.original_result.expose_own(&Own::here())
-            || checkpoint.first() != Some(&1)
-            || archive::digest(&checkpoint[1..]) != receipt.checkpoint_value_digest
+        let checkpoint = checkpoint.as_ref().ok_or(l::Error::Refused)?.as_bytes();
+        let marker = marker.as_ref().ok_or(l::Error::Refused)?.as_bytes();
+        // Records are live-tagged (0x01 ‖ value); a tombstone is no value.
+        if checkpoint.first() != Some(&1)
+            || marker.first() != Some(&1)
+            || archive::digest(&checkpoint[1..]) != decision.checkpoint_value_digest
+            || archive::digest(&marker[1..]) != decision.marker_value_digest
         {
             return Err(l::Error::Refused);
         }
-        let activation = archive::digest(original);
         let mut next = control.clone();
-        match receipt.phase {
+        match decision.phase {
             l::CompletionPhase::Activation => {
-                if control.stage != 4 && control.stage != 5 {
-                    return Err(l::Error::Refused);
-                };
-                if control.stage == 5 && control.recovery != activation {
-                    return Err(l::Error::SourceChanged);
-                };
                 next.stage = 5;
-                next.recovery = activation;
+                next.recovery = decision.phase_digest;
             }
             l::CompletionPhase::Complete => {
-                if control.stage != 5 && control.stage != 6 {
-                    return Err(l::Error::Refused);
-                };
-                if control.stage == 6 && control.completed != activation {
-                    return Err(l::Error::SourceChanged);
-                };
                 next.stage = 6;
-                next.completed = activation;
+                next.completed = decision.phase_digest;
             }
         }
         let old = control.encoded()?;
@@ -1646,13 +1682,13 @@ impl OwnBackend {
             .arg(FINISH)
             .arg(4)
             .arg(JOURNAL)
-            .arg(receipt_key)
             .arg(checkpoint_key)
+            .arg(marker_key)
             .arg(META)
             .arg(&*old)
             .arg(&*new)
-            .arg(original)
             .arg(checkpoint)
+            .arg(marker)
             .arg(&control.target)
             .query(c)
             .await
@@ -1660,29 +1696,12 @@ impl OwnBackend {
         if ok != 1 {
             return Err(l::Error::SourceChanged);
         };
-        let snapshot = {
-            let mut state = self.0.bootstrap.lock().map_err(|_| l::Error::Corrupt)?;
-            state.control = Some(next.clone());
-            state.snapshot.clone()
-        };
-        if receipt.phase == l::CompletionPhase::Complete {
-            if let Some(snapshot) = snapshot {
-                snapshot.retire_worker()?;
-            }
-        }
-        let recovery = l::RecoveryReady {
-            upgrade: next.id,
-            target: info.dataset,
-            activation_receipt_digest: next.recovery,
-            selector_digest: archive::digest(&next.target),
-        };
-        Ok(match receipt.phase {
-            l::CompletionPhase::Activation => l::Response::RecoveryReady(recovery),
-            l::CompletionPhase::Complete => l::Response::ServingReady(l::ServingReady {
-                recovery,
-                completed_checkpoint_digest: receipt.checkpoint_value_digest,
-            }),
-        })
+        self.0
+            .bootstrap
+            .lock()
+            .map_err(|_| l::Error::Corrupt)?
+            .control = Some(next.clone());
+        Ok(next)
     }
 }
 
