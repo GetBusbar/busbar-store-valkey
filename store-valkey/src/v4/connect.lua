@@ -15,7 +15,11 @@ if existing then
     end
     local prefix='busbar:v4:{'..hex(string.sub(existing,9,24))..'}:'
     for _,k in ipairs(keys('busbar:*')) do
-        if k~=KEYS[1] and string.sub(k,1,#prefix+2)~=prefix..'r:' and string.sub(k,1,#prefix+2)~=prefix..'o:' then return {'refused'} end
+        -- Records and per-writer slot-row hashes are a current dataset's keys. Receipt
+        -- keys ('o:') are admitted here only so a receipt-era (physical_version 1)
+        -- dataset reaches the explained physical-version refusal.
+        local family=string.sub(k,1,#prefix+2)
+        if k~=KEYS[1] and family~=prefix..'r:' and family~=prefix..'s:' and family~=prefix..'o:' then return {'refused'} end
     end
     return {'metadata',existing}
 end

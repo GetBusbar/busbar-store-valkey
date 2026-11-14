@@ -7,18 +7,15 @@
 use crate::resp::{cmd, Conn, Encoder, Part, Value};
 use crate::{hex, ValkeyStore};
 use busbar_contract::abi::sdk::conn::Host;
-use busbar_contract::abi::sdk::store::v4::retirement::Horizon;
 use busbar_contract::abi::sdk::store::v4::{
-    backend::{Backend, Committed},
+    backend::{Backend, CommitSlot, Committed},
     metadata,
 };
 use busbar_contract::abi::sdk::store::wire::drive_kept;
 use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::{self as p, control, *};
 use busbar_contract::redacted::Secret;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
 
 mod bootstrap;
 
@@ -34,8 +31,10 @@ const READ: &str = include_str!("read.lua");
 const SCAN: &str = include_str!("scan.lua");
 #[cfg(test)]
 const COMMIT: &str = include_str!("commit.lua");
-#[cfg(test)]
-const GC: &str = include_str!("gc.lua");
+// Slot rows replaced receipts (STORE-TRANSACTIONS §2.6); a receipt-era dataset is refused.
+use busbar_contract::abi::sdk::store::v4::slot::{
+    PHYSICAL_VERSION, RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION,
+};
 
 /// One v4 script's whole `EVAL` source, spelled at compile time: `<common>\n<script>`, and the
 /// same behind the native bootstrap guard ([`OwnBackend::native_eval`]).
@@ -125,7 +124,6 @@ struct State {
     proposed: BackendInfo,
     budget: usize,
     local: bool,
-    horizons: Mutex<HashMap<[u8; 16], Horizon>>,
     bootstrap: Mutex<bootstrap::Session>,
     bootstrap_channels: busbar_contract::abi::sdk::store::wire::Channels,
 }
@@ -392,8 +390,11 @@ impl OwnBackend {
         let Some(decoded) = decoded else {
             return Err("v4 refuses existing legacy or incomplete namespace".into());
         };
-        let mut info = decoded.map_err(|_| "malformed v4 metadata")?;
-        if info.physical_version != 1 || info.durability != Durability::Ephemeral {
+        let mut info = metadata::decode(bytes).map_err(|_| "malformed v4 metadata")?;
+        if info.physical_version == RECEIPT_ERA_VERSION {
+            return Err(RECEIPT_ERA_REFUSAL.into());
+        }
+        if info.physical_version != PHYSICAL_VERSION || info.durability != Durability::Ephemeral {
             return Err("unsupported persistent v4 physical metadata".into());
         }
         info.durability = if self.0.local {
@@ -406,98 +407,12 @@ impl OwnBackend {
         }
         Ok(())
     }
-    async fn maintain(&self, c: &mut Conn, writer: [u8; 16]) -> Result<(), Failure> {
-        // An ephemeral acknowledgement does not establish a durable retirement.
-        if self.info().durability != Durability::Local {
-            return Ok(());
-        }
-        let read = self.writer_read_eval(writer);
-        let state = self
-            .native_eval(c, &READ_SCRIPT, &read, |rows| {
-                let encoded = match rows {
-                    [tag, _, bytes] if *tag == b"values" => *bytes,
-                    _ => return Err(Failure::Corrupt),
-                };
-                let mut input = encoded;
-                if take(&mut input, 1)? != [1] {
-                    return Ok(None);
-                }
-                let state = control::Writer::decode(framed(&mut input)?).ok_or(Failure::Corrupt)?;
-                if !input.is_empty() {
-                    return Err(Failure::Corrupt);
-                }
-                Ok(Some(state))
-            })
-            .await
-            .map_err(|e| fault(e, false))??;
-        let Some(state) = state else {
-            return Ok(());
-        };
-        let floor = {
-            let mut horizons = self.0.horizons.lock().map_err(|_| Failure::Corrupt)?;
-            let now = Instant::now();
-            if !horizons.contains_key(&writer) {
-                horizons.try_reserve(1).map_err(|_| Failure::Overloaded)?;
-            }
-            horizons
-                .entry(writer)
-                .or_insert_with(|| Horizon::new(state.retired_through, now))
-                .observe(state.retired_through, now)?
-        };
-        if floor == 0 {
-            return Ok(());
-        }
-        let gc = self.gc_eval(writer, floor);
-        let ok = self
-            .native_eval(
-                c,
-                &GC_SCRIPT,
-                &gc,
-                |rows| matches!(rows, [ok] if *ok == b"ok"),
-            )
-            .await
-            .map_err(|e| fault(e, false))?;
-        if !ok {
-            return Err(Failure::Corrupt);
-        }
-        Ok(())
-    }
-    /// The read of `writer`'s control record.
-    fn writer_read_eval(&self, writer: [u8; 16]) -> EvalArgs {
-        let d = self.derived();
-        let key = control::writer_key(writer);
-        eval_args(&READ_SCRIPT, |e| {
-            e.arg(&d.persistent);
-            e.arg(b"");
-            e.arg(b"");
-            record_arg(e, &d.prefix, &control::NAMESPACE.0, &key);
-        })
-    }
-    /// The collection of `writer`'s receipts retired through `floor`.
-    fn gc_eval(&self, writer: [u8; 16], floor: u64) -> EvalArgs {
-        let d = self.derived();
-        let key = control::writer_key(writer);
-        eval_args(&GC_SCRIPT, |e| {
-            e.arg(&d.persistent);
-            record_arg(e, &d.prefix, &control::NAMESPACE.0, &key);
-            e.arg(&floor.to_le_bytes());
-            e.bulk(&[
-                Part::Raw(&d.prefix),
-                Part::Raw(b"o:"),
-                Part::Hex(&writer),
-                Part::Raw(b":"),
-            ]);
-        })
-    }
-    /// What every op's arguments repeat; the metadata is set (every caller checked it).
-    fn derived(&self) -> &Derived {
-        self.0.derived.get_or_init(|| Derived::of(self.info()))
-    }
-    fn commit_eval(
+    fn commit_args(
         &self,
         candidate: &PreparedCandidate<Own>,
         info: BackendInfo,
-    ) -> Result<EvalArgs, Failure> {
+        slot: CommitSlot,
+    ) -> Result<zeroize::Zeroizing<Vec<Vec<u8>>>, Failure> {
         let source = candidate.candidate();
         source.validate().map_err(|_| Failure::Refused)?;
         let derived;
@@ -509,46 +424,41 @@ impl OwnBackend {
         };
         let base = &*d.prefix;
         let id = source.id;
-        let (not_before, not_before_len) = bound(source.time.and_then(|v| v.not_before));
-        let (before, before_len) = bound(source.time.and_then(|v| v.before));
-        let initialization: &[u8] = if control::initialization(source, info.dataset) {
-            b"1"
-        } else {
-            b"0"
-        };
-        let writer_key = control::writer_key(id.writer);
-        let fingerprint = candidate.fingerprint();
-        let owner = &self.0.owner;
-        EvalArgs::new(&COMMIT_SCRIPT, |e| {
-            e.arg(&d.persistent);
-            e.arg(base);
-            e.arg(&info.dataset.0);
-            e.bulk(&[
-                Part::Raw(base),
-                Part::Raw(b"o:"),
-                Part::Hex(&id.writer),
-                Part::Raw(b":"),
-                Part::Hex(&id.operation),
-            ]);
-            e.arg(&fingerprint);
-            e.arg(&id.execution_epoch.to_le_bytes());
-            e.arg(&id.writer_epoch.to_le_bytes());
-            record_arg(e, base, &control::NAMESPACE.0, control::DATASET_KEY);
-            record_arg(e, base, &control::NAMESPACE.0, &writer_key);
-            e.arg(&not_before[..not_before_len]);
-            e.arg(&before[..before_len]);
-            e.arg(initialization);
-            e.arg(source.result.expose_own(owner));
-            record_prefix_arg(e, base, &control::NAMESPACE.0);
-            record_prefix_arg(e, base, &control::GENERATION_NAMESPACE.0);
-            e.bulk(&[Part::Dec(source.predicates.len() as u64)]);
-            for item in &source.predicates {
-                record_arg(e, base, &item.address.namespace, &item.address.key);
-                match &item.expected {
-                    ExpectedValue::Absent => e.arg(&[0]),
-                    ExpectedValue::Exact(v) => {
-                        e.bulk(&[Part::Raw(&[1]), Part::Raw(v.expose_own(owner))]);
-                    }
+        let bounds = guard(source.time);
+        let mut args = zeroize::Zeroizing::new(vec![
+            persistent(info),
+            base.as_bytes().to_vec(),
+            info.dataset.0.to_vec(),
+            format!("{base}s:{}", hex(&id.writer)).into_bytes(),
+            candidate.fingerprint().to_vec(),
+            id.execution_epoch.to_le_bytes().to_vec(),
+            id.writer_epoch.to_le_bytes().to_vec(),
+            record(&base, control::NAMESPACE.0, control::DATASET_KEY).into_bytes(),
+            record(&base, control::NAMESPACE.0, &control::writer_key(id.writer)).into_bytes(),
+            bounds[0].clone(),
+            bounds[1].clone(),
+            if control::initialization(source, info.dataset) {
+                b"1".to_vec()
+            } else {
+                b"0".to_vec()
+            },
+            slot.slot()
+                .unwrap_or(p::SLOT_SELF_FENCED)
+                .to_string()
+                .into_bytes(),
+            record_prefix(&base, control::NAMESPACE.0).into_bytes(),
+            record_prefix(&base, control::GENERATION_NAMESPACE.0).into_bytes(),
+            slot.seq().to_le_bytes().to_vec(),
+            source.predicates.len().to_string().into_bytes(),
+        ]);
+        for item in &source.predicates {
+            args.push(record(&base, item.address.namespace, &item.address.key).into_bytes());
+            args.push(match &item.expected {
+                ExpectedValue::Absent => vec![0],
+                ExpectedValue::Exact(v) => {
+                    let mut value = vec![1];
+                    value.extend_from_slice(v.expose_own(&self.0.owner));
+                    value
                 }
             }
             e.bulk(&[Part::Dec(source.mutations.len() as u64)]);
@@ -688,7 +598,7 @@ impl Backend for OwnBackend {
             dataset: DatasetId(id()?),
             atomic_domain: id()?,
             clock_authority: id()?,
-            physical_version: 1,
+            physical_version: PHYSICAL_VERSION,
             durability: Durability::Ephemeral,
         };
         Ok(Self(Arc::new(State {
@@ -699,7 +609,6 @@ impl Backend for OwnBackend {
             proposed,
             budget,
             local,
-            horizons: Mutex::new(HashMap::new()),
             bootstrap: Mutex::new(bootstrap::Session::default()),
             bootstrap_channels: busbar_contract::abi::sdk::store::wire::Channels::new(2),
         })))
@@ -802,32 +711,16 @@ impl Backend for OwnBackend {
         &self,
         op: &mut Op<'_>,
         request: &PreparedCandidate<Own>,
+        slot: CommitSlot,
     ) -> Step<Result<Committed<Own>, Failure>> {
         let info = match self.checked_info(request.candidate().id.dataset) {
             Ok(v) => v,
             Err(e) => return Step::Ready(Err(e)),
         };
-        let args = match self.commit_eval(request, info) {
+        let args = match self.commit_args(request, info, slot) {
             Ok(v) => v,
             Err(e) => return Step::Ready(Err(e)),
         };
-        // Only a locally durable store maintains retirement ([`OwnBackend::maintain`] does
-        // nothing for any other), so no other store collects the writers.
-        let mut maintain = Vec::new();
-        if info.durability == Durability::Local {
-            maintain.push(request.candidate().id.writer);
-            for mutation in &request.candidate().mutations {
-                if let Mutation::Put { address, .. } = mutation {
-                    if address.namespace == control::NAMESPACE.0 {
-                        if let Some(control::Key::Writer(writer)) =
-                            control::Key::decode(&address.key)
-                        {
-                            maintain.push(writer)
-                        }
-                    }
-                }
-            }
-        }
         operation!(self, op, me, c, {
             let response = me
                 .native_eval(&mut c, &COMMIT_SCRIPT, &args, |rows| match rows {
@@ -859,13 +752,33 @@ impl Backend for OwnBackend {
                 })
                 .await
                 .map_err(|e| fault(e, true))?;
-            // A maintenance failure cannot erase the definitive publication answer.
-            for writer in maintain {
-                if me.maintain(&mut c, writer).await.is_err() {
-                    break;
+            match response.as_slice() {
+                [tag] if tag == b"refused" => Err(Failure::Refused),
+                [tag] if tag == b"corrupt" => Err(Failure::Corrupt),
+                [tag, time] if tag == b"applied" => Ok(Committed {
+                    // The server confirmed the commit landed. A garbled timestamp
+                    // must not surface as Corrupt (which implies data damage).
+                    observed_at: me.observation(time).map_err(|_| Failure::Unknown)?,
+                    // Results are never echoed; core holds its own candidate.
+                    decision: Decision::Applied(Secret::held(Vec::new())),
+                }),
+                [tag, time] => {
+                    let observed_at = me.observation(time)?;
+                    let decision = match tag.as_slice() {
+                        b"opconflict" => Decision::OpIdConflict,
+                        b"fenced" => Decision::Fenced,
+                        b"stale" if slot.slot().is_some() => Decision::Stale,
+                        b"time" => Decision::TimeGuardFailed { observed_at },
+                        b"condition" => Decision::ConditionConflict,
+                        _ => return Err(Failure::Unknown),
+                    };
+                    Ok(Committed {
+                        observed_at,
+                        decision,
+                    })
                 }
+                _ => Err(Failure::Unknown),
             }
-            response
         })
     }
     fn clock(
