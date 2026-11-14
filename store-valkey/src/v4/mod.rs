@@ -457,41 +457,31 @@ impl OwnBackend {
         source.validate().map_err(|_| Failure::Refused)?;
         let base = Prefix(info.dataset.0);
         let id = source.id;
-        let mut args = Args::new();
-        args.bulk(&persisted(info));
-        args.bulk_fmt(format_args!("{base}"));
-        args.bulk(&info.dataset.0);
-        args.bulk_fmt(format_args!(
-            "{base}o:{}:{}",
-            Hex(&id.writer),
-            Hex(&id.operation)
-        ));
-        args.bulk(candidate.fingerprint().as_slice());
-        args.bulk(&id.execution_epoch.to_le_bytes());
-        args.bulk(&id.writer_epoch.to_le_bytes());
-        args.bulk_fmt(format_args!(
-            "{base}r:{}:{}",
-            Hex(&control::NAMESPACE.0),
-            Hex(control::DATASET_KEY)
-        ));
-        args.bulk_fmt(format_args!(
-            "{base}r:{}:{}",
-            Hex(&control::NAMESPACE.0),
-            Hex(&control::writer_key(id.writer))
-        ));
-        guard(&mut args, source.time);
-        args.bulk(if control::initialization(source, info.dataset) {
-            b"1"
-        } else {
-            b"0"
-        });
-        args.bulk(source.result.expose_own(&self.0.owner));
-        args.bulk_fmt(format_args!("{base}r:{}:", Hex(&control::NAMESPACE.0)));
-        args.bulk_fmt(format_args!(
-            "{base}r:{}:",
-            Hex(&control::GENERATION_NAMESPACE.0)
-        ));
-        args.arg(source.predicates.len());
+        let bounds = guard(source.time);
+        let mut args = zeroize::Zeroizing::new(vec![
+            persistent(info),
+            base.as_bytes().to_vec(),
+            info.dataset.0.to_vec(),
+            format!("{base}o:{}:{}", hex(&id.writer), hex(&id.operation)).into_bytes(),
+            candidate.fingerprint().to_vec(),
+            id.execution_epoch.to_le_bytes().to_vec(),
+            id.writer_epoch.to_le_bytes().to_vec(),
+            record(&base, control::NAMESPACE.0, control::DATASET_KEY).into_bytes(),
+            record(&base, control::NAMESPACE.0, &control::writer_key(id.writer)).into_bytes(),
+            bounds[0].clone(),
+            bounds[1].clone(),
+            if control::initialization(source, info.dataset) {
+                b"1".to_vec()
+            } else {
+                b"0".to_vec()
+            },
+            source.result.expose_own(&self.0.owner).clone(),
+            record_prefix(&base, control::NAMESPACE.0).into_bytes(),
+            record_prefix(&base, control::GENERATION_NAMESPACE.0).into_bytes(),
+            // Initialize's emptiness proof counts every record `control::counts_toward_empty` counts.
+            record_prefix(&base, control::IMPORT_NAMESPACE.0).into_bytes(),
+            source.predicates.len().to_string().into_bytes(),
+        ]);
         for item in &source.predicates {
             busbar_contract::secure::push(
                 &mut args,

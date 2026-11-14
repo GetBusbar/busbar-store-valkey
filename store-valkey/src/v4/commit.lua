@@ -1,53 +1,23 @@
 -- Fixed header: metadata, prefix, dataset id, writer slot hash, fingerprint,
 -- execution epoch, writer epoch, root address, writer address, lower, upper,
--- bootstrap-shape flag, slot field, control record prefix, generation record prefix,
--- sequence. Then predicate count + (physical address, expected live-tagged bytes),
--- mutation count + (kind,physical address/prefix,value or exact physical key length,namespace).
--- Slot validation precedes any read: a self-fenced send (slot 4294967295) carries
--- sequence 0 and touches no slot row; a queue slot is canonical decimal below 65536
--- with a sequence of at least 1. Anything else is refused untouched.
-local fenced_self=ARGV[13]=='4294967295'
-if fenced_self then
-    if ARGV[16]~=zero then return {'refused'} end
-elseif #ARGV[13]<1 or #ARGV[13]>5 or not string.match(ARGV[13],'^%d+$')
-    or (#ARGV[13]>1 and string.sub(ARGV[13],1,1)=='0') or tonumber(ARGV[13])>=65536
-    or #ARGV[16]~=8 or ARGV[16]==zero then return {'refused'} end
--- Slot row: 'BVS1' || seq LE8 || fp32 || verdict u8 || observed LE8. It precedes fences:
--- a lower sequence is STALE, an equal one replays its recorded verdict or is an
--- OPID_CONFLICT; neither writes anything.
-if not fenced_self then
-    local kind=redis.call('TYPE',ARGV[4]).ok
-    if kind~='none' and kind~='hash' then error('V4_CORRUPT') end
-    local row=redis.call('HGET',ARGV[4],ARGV[13])
-    if row then
-        if #row~=53 or string.sub(row,1,4)~='BVS1' then return {'corrupt'} end
-        local order=cmp(ARGV[16],string.sub(row,5,12))
-        if order<0 then return {'stale',now()} end
-        if order==0 then
-            if string.sub(row,13,44)~=ARGV[5] then return {'opconflict',now()} end
-            local verdict,observed=string.byte(row,45),string.sub(row,46,53)
-            if verdict==1 then return {'applied',observed} end
-            if verdict==2 then return {'condition',observed} end
-            if verdict==3 then return {'time',observed} end
-            return {'corrupt'}
-        end
-    end
-end
--- Records every evaluated verdict, conflicts included; self-fenced sends hold no row.
--- Verdicts are the SDK's slot::Verdict codes (1 applied, 2 conflict, 3 time guard), and
--- the value is byte for byte slot::SlotRow::encode_packed.
-local function record(verdict,at)
-    if not fenced_self then
-        redis.call('HSET',ARGV[4],ARGV[13],'BVS1'..ARGV[16]..ARGV[5]..string.char(verdict)..at)
-    end
+-- bootstrap-shape flag, result, control record prefix, generation record prefix, import
+-- record prefix (records Initialize's emptiness proof does not count).
+-- Then predicate count + (physical address, expected live-tagged bytes), mutation
+-- count + (kind,physical address/prefix,value or exact physical key length,namespace).
+local receipt=get(ARGV[4])
+if receipt then
+    if #receipt<52 or string.sub(receipt,1,4)~='BVR1' then return {'corrupt'} end
+    if string.sub(receipt,5,36)~=ARGV[5] then return {'opconflict',string.sub(receipt,45,52)} end
+    if string.sub(receipt,37,44)~=ARGV[6] then return {'corrupt'} end
+    return {'applied',string.sub(receipt,45,52),string.sub(receipt,53)}
 end
 if get(KEYS[1])~=ARGV[1] then return {'corrupt'} end
 local root=live(ARGV[8]); local registered=live(ARGV[9])
 if registered and not writer(registered) then return {'corrupt'} end
 local bootstrap=false
 if not root then
-    if ARGV[12]=='1' and empty(ARGV[2]..'r:*') and empty(ARGV[2]..'s:*') then bootstrap=true
-    else return {'fenced',now()} end
+    if ARGV[12]=='1' and empty(ARGV[2]..'r:*',ARGV[16]) and empty(ARGV[2]..'o:*') then bootstrap=true
+    else return {'expired',now()} end
 else
     if not dataset(root,ARGV[3]) then return {'corrupt'} end
     if registered and not writer(registered) then return {'corrupt'} end
@@ -55,7 +25,7 @@ else
     if ARGV[7]~=string.sub(root,25,32) then return {'fenced',now()} end
 end
 local n=now()
-if not permits(n,ARGV[10],ARGV[11]) then record(3,n); return {'time',n} end
+if not permits(n,ARGV[10],ARGV[11]) then return {'time',n} end
 local i=17; local predicates={}; local np=tonumber(ARGV[i]); i=i+1
 for p=1,np do
     local k,e=ARGV[i],ARGV[i+1]; i=i+2
