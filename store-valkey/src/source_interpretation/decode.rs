@@ -4,7 +4,7 @@
 //! Pure decoding of complete physical Valkey hashes from a frozen source.
 //! Header/type/TTL, membership indexes, source identities and duplicate SCAN
 //! cells must be verified by the import coordinator before these are called.
-use super::{hex, Error, Own, SourceRows};
+use super::{Error, Own, SourceRows};
 use busbar_contract::records::{MeteringRow, ModelTokens, UsageLedger, RESERVED_UNITS};
 use std::collections::{BTreeMap, BTreeSet};
 

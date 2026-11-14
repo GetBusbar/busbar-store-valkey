@@ -377,3 +377,24 @@ fn an_unknown_url_parameter_is_refused_not_ignored() {
 mod recorded_connector;
 #[path = "tests/transport.rs"]
 mod transport;
+
+/// Ladder S21 pin: URL userinfo percent-decoding, table form. A `%` not followed by two hex digits
+/// stays literal, either-case hex decodes, and bytes that are not UTF-8 refuse.
+#[test]
+fn userinfo_percent_decoding_table() {
+    for (input, decoded) in [
+        ("plain", Some("plain")),
+        ("p%40ss", Some("p@ss")),
+        ("bad%zz", Some("bad%zz")),
+        ("%", Some("%")),
+        ("%4", Some("%4")),
+        ("%%41", Some("%A")),
+        ("%4%41", Some("%4A")),
+        ("a%2Fb%2fc", Some("a/b/c")),
+        ("%e2%82%AC", Some("\u{20ac}")),
+        ("%ff", None),
+        ("%c3", None),
+    ] {
+        assert_eq!(percent_decode_utf8(input).as_deref(), decoded, "{input}");
+    }
+}
