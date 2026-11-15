@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Dropped/linked primitive persistence and actual binary administration acceptance.
-mod support;
+pub mod support;
 use busbar_contract::persistence::PersistenceBackend;
 use busbar_contract::{persistence as p, Secret};
 use std::path::PathBuf;

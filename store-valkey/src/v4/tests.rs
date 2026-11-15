@@ -18,7 +18,7 @@ fn server_socket_alias_preserves_assigned_directory_and_rebinds() {
     use std::os::unix::net::{UnixListener, UnixStream};
     let mut random = [0; 8];
     getrandom::fill(&mut random).unwrap();
-    let root = std::env::temp_dir().join(format!("vs-{}", hex(&random)));
+    let root = std::env::temp_dir().join(format!("vs-{}", hex(random)));
     #[cfg(target_os = "linux")]
     let directory = root.join("long-ci-root-".repeat(12));
     #[cfg(not(target_os = "linux"))]
@@ -225,7 +225,7 @@ fn apply_at(
 }
 /// The writer's slot-row hash (STORE-TRANSACTIONS §2.6 valkey).
 fn slot_hash(base: &str, writer: [u8; 16]) -> String {
-    format!("{base}s:{}", hex(&writer))
+    format!("{base}s:{}", hex(writer))
 }
 /// The key a host-side caller sends: self-fenced when the candidate proves it,
 /// otherwise the op's own slot at seq 1 (the same rule as [`slot_for`]).
@@ -279,7 +279,7 @@ fn v4_settings_require_explicit_resource_and_durability_admission() {
 fn v4_physical_addresses_are_binary_injective_and_same_slot() {
     let info = backend().info();
     let base = prefix(info);
-    assert!(base.contains(&format!("{{{}}}", hex(&info.dataset.0))));
+    assert!(base.contains(&format!("{{{}}}", hex(info.dataset.0))));
     assert_ne!(
         record(&base, [1; 16], b"a:b"),
         record(&base, [2; 16], b"a:b")
@@ -375,7 +375,7 @@ fn v4_real_server_atomic_slot_rows_fences_ranges_scans_and_bootstrap() {
     );
     assert_eq!(packed, decoded.encode_packed());
     assert_eq!(
-        s.get(&format!("{base}o:{}:{}", hex(&[2; 16]), hex(&[3; 16]))),
+        s.get(&format!("{base}o:{}:{}", hex([2; 16]), hex([3; 16]))),
         None
     );
     // Exact replay returns the original observation and never advances generation.

@@ -5,7 +5,7 @@
 //! Startup conformance from the pinned core, run against this store through its linked door.
 //! Each case needs an empty dataset no other test or case can see, so each case starts its own
 //! disposable server; a shared database index is not enough.
-mod support;
+pub mod support;
 use busbar_contract::persistence::PersistenceBackend;
 use busbar_kernel::persistence::store_kit::{self, Fixture};
 use busbar_plugin_loader::store_v4::LoadedPersistence;

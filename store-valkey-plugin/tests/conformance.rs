@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Actual linked/dropped primitive doors and native host ownership.
-mod support;
+pub mod support;
 use busbar_contract::persistence::PersistenceBackend;
 use busbar_contract::{persistence as p, Secret};
 use busbar_plugin_loader::dispatch::kinds::{
