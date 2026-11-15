@@ -26,7 +26,7 @@ pub(crate) fn descriptor(physical: u32) -> Result<SourceReader, LifecycleError> 
             include_bytes!("historical/snapshot.rs").as_slice(),
             include_bytes!("historical/snapshot/row_spool.rs").as_slice(),
             include_bytes!("historical.rs").as_slice(),
-            include_bytes!("v4/bootstrap.rs").as_slice(),
+            include_bytes!("bootstrap.rs").as_slice(),
             // The lock pins the rdb-parser fork revision, so it stands for the parser's bytes.
             include_bytes!("../../Cargo.lock").as_slice(),
         ] {

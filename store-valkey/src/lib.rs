@@ -13,39 +13,11 @@ use resp::{cmd, Conn, ErrorKind, RedisError, RedisResult};
 use std::sync::Arc;
 use std::time::Duration;
 
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
+// Off the request path: the settings URL is parsed once, at open (config), so this module
+// carries no request-path marker.
 mod credentials;
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
+// Off the request path: native snapshot capture runs only during a pre-open lifecycle step
+// (boot), so this module carries no request-path marker.
 mod historical;
 // busbar:request-path
 #[cfg_attr(
@@ -664,22 +636,16 @@ fn json_type(v: &serde_json::Value) -> &'static str {
 #[cfg(test)]
 mod tests;
 
+// Off the request path: the native pre-open lifecycle runs once per lifecycle request while core
+// prepares a dataset, never per op, so this sibling of `v4` carries no request-path marker.
+mod bootstrap;
+mod cold;
+// Off the request path: owned reply trees are built only for connect-time, lifecycle and
+// migration queries (every per-op script reply is read in place), so this module carries no
+// request-path marker.
+mod reply;
 mod setup;
 
-// busbar:request-path
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
+// Off the request path: legacy source interpretation runs only while a migration reads its
+// source (boot), so this module carries no request-path marker.
 mod source_interpretation;

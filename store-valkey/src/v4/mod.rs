@@ -17,7 +17,7 @@ use busbar_contract::persistence::{self as p, control, *};
 use busbar_contract::redacted::Secret;
 use std::sync::{Arc, Mutex, OnceLock};
 
-mod bootstrap;
+use crate::bootstrap;
 
 // Slot rows replaced receipts (STORE-TRANSACTIONS §2.6); a receipt-era dataset is refused.
 use busbar_contract::abi::sdk::store::v4::slot::{
@@ -25,32 +25,32 @@ use busbar_contract::abi::sdk::store::v4::slot::{
 };
 
 busbar_contract::own_seal!(Own);
-const META: &str = "busbar:v4:metadata";
+pub(crate) const META: &str = "busbar:v4:metadata";
 #[cfg(test)]
-const COMMON: &str = include_str!("common.lua");
+pub(crate) const COMMON: &str = include_str!("common.lua");
 #[cfg(test)]
-const CONNECT: &str = include_str!("connect.lua");
+pub(crate) const CONNECT: &str = include_str!("connect.lua");
 #[cfg(test)]
-const READ: &str = include_str!("read.lua");
+pub(crate) const READ: &str = include_str!("read.lua");
 #[cfg(test)]
-const SCAN: &str = include_str!("scan.lua");
+pub(crate) const SCAN: &str = include_str!("scan.lua");
 #[cfg(test)]
-const COMMIT: &str = include_str!("commit.lua");
+pub(crate) const COMMIT: &str = include_str!("commit.lua");
 
 /// One per-op script's whole source, spelled at compile time: the common functions, then the
 /// script; and the same behind the target guard. Each form is sent to the server once per process
 /// with `SCRIPT LOAD` (again only after a `NOSCRIPT`), and every op sends `EVALSHA` of the SHA1
 /// the server returned (WASTE-STORES W17).
-struct Script {
+pub(crate) struct Script {
     plain: &'static str,
     guarded: &'static str,
     plain_sha: OnceLock<[u8; SHA_LEN]>,
     guarded_sha: OnceLock<[u8; SHA_LEN]>,
 }
 /// A script SHA1 in hex, as `SCRIPT LOAD` answers it and `EVALSHA` takes it.
-const SHA_LEN: usize = 40;
+pub(crate) const SHA_LEN: usize = 40;
 /// A script could not be loaded (or the server lost it twice in one op): nothing ran.
-const SCRIPT_UNAVAILABLE: &str = "V4_SCRIPT_UNAVAILABLE";
+pub(crate) const SCRIPT_UNAVAILABLE: &str = "V4_SCRIPT_UNAVAILABLE";
 
 impl Script {
     /// This form's SHA: the one this process already loaded, or a `SCRIPT LOAD` of the body when
@@ -91,7 +91,7 @@ impl Script {
 /// Send `EVALSHA` of `script`'s plain or guarded form, followed by what `tail` writes, and read
 /// the reply in place with `read`. A `NOSCRIPT` answer means nothing ran: load once more and retry
 /// once; a second `NOSCRIPT` is [`SCRIPT_UNAVAILABLE`].
-async fn run_script<R>(
+pub(crate) async fn run_script<R>(
     c: &mut Conn,
     script: &Script,
     guarded: bool,
@@ -141,23 +141,23 @@ macro_rules! script {
     };
 }
 
-static EVAL_CONNECT: Script = script!("connect.lua");
-static EVAL_READ: Script = script!("read.lua");
-static EVAL_SCAN: Script = script!("scan.lua");
-static EVAL_COMMIT: Script = script!("commit.lua");
+pub(crate) static EVAL_CONNECT: Script = script!("connect.lua");
+pub(crate) static EVAL_READ: Script = script!("read.lua");
+pub(crate) static EVAL_SCAN: Script = script!("scan.lua");
+pub(crate) static EVAL_COMMIT: Script = script!("commit.lua");
 
 /// This type and its owner seal stay private to the primitive door.
 #[derive(Clone)]
-struct OwnBackend(Arc<State>);
-struct State {
-    transport: ValkeyStore,
-    owner: Own,
-    info: OnceLock<BackendInfo>,
-    proposed: BackendInfo,
-    budget: usize,
-    local: bool,
-    bootstrap: Mutex<bootstrap::Session>,
-    bootstrap_channels: busbar_contract::abi::sdk::store::wire::Channels,
+pub(crate) struct OwnBackend(pub(crate) Arc<State>);
+pub(crate) struct State {
+    pub(crate) transport: ValkeyStore,
+    pub(crate) owner: Own,
+    pub(crate) info: OnceLock<BackendInfo>,
+    pub(crate) proposed: BackendInfo,
+    pub(crate) budget: usize,
+    pub(crate) local: bool,
+    pub(crate) bootstrap: Mutex<bootstrap::Session>,
+    pub(crate) bootstrap_channels: busbar_contract::abi::sdk::store::wire::Channels,
 }
 
 busbar_contract::statement_extensions!(V4_EXTENSIONS:[
@@ -188,65 +188,9 @@ macro_rules! operation {
     }};
 }
 
-fn settings(bytes: &[u8]) -> Result<(zeroize::Zeroizing<Vec<u8>>, usize, bool), String> {
-    use zeroize::Zeroize;
-    #[expect(
-        clippy::disallowed_types,
-        reason = "config: the v4 settings are split once, at open, through one JSON tree wiped below"
-    )]
-    let mut value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|_| "invalid valkey v4 settings")?;
-    let split = match value.as_object_mut() {
-        None => Err("valkey v4 settings must be an object"),
-        Some(object) => {
-            let budget = object
-                .remove("input_budget")
-                .and_then(|v| v.as_u64())
-                .and_then(|v| usize::try_from(v).ok())
-                .filter(|v| *v > 0 && *v <= isize::MAX as usize);
-            let local = match budget {
-                None => None,
-                Some(_) => match object
-                    .remove("durability")
-                    .as_ref()
-                    .and_then(|v| v.as_str())
-                {
-                    Some("local") => Some(true),
-                    Some("ephemeral") => Some(false),
-                    _ => None,
-                },
-            };
-            match (budget, local) {
-                (None, _) => Err("input_budget must be a positive allocation budget"),
-                (Some(_), None) => Err("durability must be local or ephemeral"),
-                (Some(budget), Some(local)) => {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "config: the transport's settings are written once, at open"
-                    )]
-                    let transport = serde_json::to_vec(&*object);
-                    transport
-                        .map(|transport| (zeroize::Zeroizing::new(transport), budget, local))
-                        .map_err(|_| "invalid valkey v4 settings")
-                }
-            }
-        }
-    };
-    let mut open = vec![&mut value];
-    while let Some(node) = open.pop() {
-        match node {
-            serde_json::Value::String(text) => text.zeroize(),
-            serde_json::Value::Array(items) => open.extend(items.iter_mut()),
-            serde_json::Value::Object(fields) => open.extend(fields.values_mut()),
-            _ => {}
-        }
-    }
-    Ok(split?)
-}
-
 /// The dataset's key prefix, `busbar:v4:{<dataset hex>}:`, written where it is used.
 #[derive(Clone, Copy)]
-struct Prefix([u8; 16]);
+pub(crate) struct Prefix([u8; 16]);
 
 impl std::fmt::Display for Prefix {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -255,26 +199,27 @@ impl std::fmt::Display for Prefix {
 }
 
 /// The length of a record prefix, `<prefix>r:<namespace hex>:`.
-const RECORD_PREFIX_LEN: usize = "busbar:v4:{".len() + 32 + "}:".len() + "r:".len() + 32 + 1;
+pub(crate) const RECORD_PREFIX_LEN: usize =
+    "busbar:v4:{".len() + 32 + "}:".len() + "r:".len() + 32 + 1;
 
 #[cfg(test)]
-fn prefix(info: BackendInfo) -> String {
+pub(crate) fn prefix(info: BackendInfo) -> String {
     format!("{}", Prefix(info.dataset.0))
 }
 #[cfg(test)]
-fn record(prefix: &str, namespace: [u8; 16], key: &[u8]) -> String {
+pub(crate) fn record(prefix: &str, namespace: [u8; 16], key: &[u8]) -> String {
     format!("{prefix}r:{}:{}", Hex(&namespace), Hex(key))
 }
 #[cfg(test)]
-fn record_prefix(prefix: &str, namespace: [u8; 16]) -> String {
+pub(crate) fn record_prefix(prefix: &str, namespace: [u8; 16]) -> String {
     format!("{prefix}r:{}:", Hex(&namespace))
 }
 #[cfg(test)]
-fn persistent(info: BackendInfo) -> Vec<u8> {
+pub(crate) fn persistent(info: BackendInfo) -> Vec<u8> {
     persisted(info).to_vec()
 }
 /// The connected metadata as it persists (always written ephemeral).
-fn persisted(info: BackendInfo) -> [u8; metadata::ENCODED_SIZE] {
+pub(crate) fn persisted(info: BackendInfo) -> [u8; metadata::ENCODED_SIZE] {
     metadata::encode(BackendInfo {
         durability: Durability::Ephemeral,
         ..info
@@ -282,14 +227,14 @@ fn persisted(info: BackendInfo) -> [u8; metadata::ENCODED_SIZE] {
     .expect("valid connected metadata")
 }
 /// A time guard's two bounds, little-endian, empty where absent.
-fn guard(args: &mut Args, time: Option<TimeGuard>) {
+pub(crate) fn guard(args: &mut Args, time: Option<TimeGuard>) {
     let not_before = time.and_then(|v| v.not_before).map(|v| v.to_le_bytes());
     let before = time.and_then(|v| v.before).map(|v| v.to_le_bytes());
     args.bulk(not_before.as_ref().map_or(&[][..], |v| &v[..]));
     args.bulk(before.as_ref().map_or(&[][..], |v| &v[..]));
 }
 /// `EVALSHA` of the script's plain form over `args`, its reply read in place by `read`.
-async fn eval_in_place<R>(
+pub(crate) async fn eval_in_place<R>(
     c: &mut Conn,
     script: &Script,
     args: &Args,
@@ -306,7 +251,7 @@ async fn eval_in_place<R>(
     )
     .await
 }
-fn fault(error: &crate::resp::RedisError, commit: bool) -> Failure {
+pub(crate) fn fault(error: &crate::resp::RedisError, commit: bool) -> Failure {
     // Only these deliberate script errors precede the publication instruction.
     if error.mentions("V4_CORRUPT") {
         Failure::Corrupt
@@ -322,43 +267,44 @@ fn fault(error: &crate::resp::RedisError, commit: bool) -> Failure {
     }
 }
 
-fn owned(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(bytes.len())
+/// An exact owned copy of reply bytes, for the caller's secret holder (`Secret::held`): built in
+/// a wiping buffer, so an allocation failure leaves nothing behind.
+pub(crate) fn owned(bytes: &[u8]) -> Result<Vec<u8>, Failure> {
+    let mut out = busbar_contract::secure::SecureVec::with_capacity(bytes.len())
         .map_err(|_| Failure::Overloaded)?;
-    out.extend_from_slice(bytes);
-    Ok(out)
+    out.extend(bytes).map_err(|_| Failure::Overloaded)?;
+    Ok(out.into_vec())
 }
-fn u64bytes(bytes: &[u8]) -> Result<u64, Failure> {
+pub(crate) fn u64bytes(bytes: &[u8]) -> Result<u64, Failure> {
     Ok(u64::from_le_bytes(
         bytes.try_into().map_err(|_| Failure::Corrupt)?,
     ))
 }
-fn take<'a>(input: &mut &'a [u8], count: usize) -> Result<&'a [u8], Failure> {
+pub(crate) fn take<'a>(input: &mut &'a [u8], count: usize) -> Result<&'a [u8], Failure> {
     let value = input.get(..count).ok_or(Failure::Corrupt)?;
     *input = &input[count..];
     Ok(value)
 }
-fn framed<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], Failure> {
+pub(crate) fn framed<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], Failure> {
     let count =
         u32::from_le_bytes(take(input, 4)?.try_into().map_err(|_| Failure::Corrupt)?) as usize;
     take(input, count)
 }
 impl OwnBackend {
-    fn observation(&self, bytes: &[u8]) -> Result<ClockObservation, Failure> {
+    pub(crate) fn observation(&self, bytes: &[u8]) -> Result<ClockObservation, Failure> {
         Ok(ClockObservation {
             authority: self.info().clock_authority,
             unix_seconds: u64bytes(bytes)?,
         })
     }
-    fn checked_info(&self, dataset: DatasetId) -> Result<BackendInfo, Failure> {
+    pub(crate) fn checked_info(&self, dataset: DatasetId) -> Result<BackendInfo, Failure> {
         let info = *self.0.info.get().ok_or(Failure::Unavailable)?;
         if info.dataset != dataset {
             return Err(Failure::Refused);
         }
         Ok(info)
     }
-    async fn connected(&self, c: &mut Conn) -> Result<(), String> {
+    pub(crate) async fn connected(&self, c: &mut Conn) -> Result<(), String> {
         self.0
             .transport
             .assert_noeviction(c)
@@ -461,7 +407,7 @@ impl OwnBackend {
         }
         Ok(())
     }
-    fn commit_args(
+    pub(crate) fn commit_args(
         &self,
         candidate: &PreparedCandidate<Own>,
         info: BackendInfo,
@@ -586,7 +532,7 @@ impl Backend for OwnBackend {
         self.0.budget
     }
     fn validate(bytes: &[u8]) -> Result<(), String> {
-        let (bytes, _, _) = settings(bytes)?;
+        let (bytes, _, _) = crate::setup::v4_settings(bytes)?;
         ValkeyStore::from_settings(&bytes).map(drop)
     }
     fn open(
@@ -594,25 +540,12 @@ impl Backend for OwnBackend {
         secrets: &[&[u8]],
         _: Option<Host<busbar_contract::plugin::markers::StoreKind>>,
     ) -> Result<Self, String> {
-        let (bytes, budget, local) = settings(bytes)?;
+        let (bytes, budget, local) = crate::setup::v4_settings(bytes)?;
         let transport = ValkeyStore::from_settings_lent(&bytes, secrets)?;
-        fn id() -> Result<[u8; 16], String> {
-            let mut value = [0; 16];
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "boot: a backend draws its three identities once, as it opens"
-            )]
-            let drawn = getrandom::fill(&mut value);
-            drawn.map_err(|_| "OS identity allocation failed")?;
-            if value == [0; 16] {
-                return Err("OS identity allocation returned zero".into());
-            }
-            Ok(value)
-        }
         let proposed = BackendInfo {
-            dataset: DatasetId(id()?),
-            atomic_domain: id()?,
-            clock_authority: id()?,
+            dataset: DatasetId(crate::setup::identity()?),
+            atomic_domain: crate::setup::identity()?,
+            clock_authority: crate::setup::identity()?,
             physical_version: PHYSICAL_VERSION,
             durability: Durability::Ephemeral,
         };

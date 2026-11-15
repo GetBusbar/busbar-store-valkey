@@ -6,12 +6,13 @@
 pub(crate) mod snapshot;
 
 use crate::resp::{FromValue, RedisError, RedisResult, Value};
-use zeroize::{Zeroize, Zeroizing};
+use busbar_contract::secure::SecureVec;
+use zeroize::Zeroize;
 
 /// Protected binary storage; Debug never reveals keys, fields or values.
-pub struct Bytes(Zeroizing<Vec<u8>>);
+pub struct Bytes(SecureVec);
 impl Bytes {
-    pub(crate) fn into_guarded(self) -> Zeroizing<Vec<u8>> {
+    pub(crate) fn into_guarded(self) -> SecureVec {
         self.0
     }
     /// Borrow only while the wiping owner is alive.
@@ -45,8 +46,8 @@ fn wipe(value: &mut Value) {
 }
 fn take_bytes(value: &mut Value) -> RedisResult<Bytes> {
     match value {
-        Value::Data(bytes) => Ok(Bytes(Zeroizing::new(std::mem::take(bytes)))),
-        Value::Status(text) => Ok(Bytes(Zeroizing::new(std::mem::take(text).into_bytes()))),
+        Value::Data(bytes) => Ok(Bytes(SecureVec::from(std::mem::take(bytes)))),
+        Value::Status(text) => Ok(Bytes(SecureVec::from(std::mem::take(text).into_bytes()))),
         _ => Err(RedisError::refused("invalid historical binary cell")),
     }
 }

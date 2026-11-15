@@ -4,10 +4,10 @@
 //! Valkey's native URL capture and transport requirement, evaluated before public URL parsing.
 
 use busbar_contract::abi::sdk::cred::{redact_encoded_echoes, Cred};
-use zeroize::Zeroizing;
+use busbar_contract::secure::{SecureString, SecureVec};
 mod capture;
 
-type Bytes = Zeroizing<Vec<u8>>;
+type Bytes = SecureVec;
 enum PasswordAt {
     Userinfo,
     Query,
@@ -35,10 +35,6 @@ impl CredUrl {
         self.parsing_error
     }
     pub(crate) fn redact_echo(&self, text: &str) -> String {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a refusal's text is redacted once, on the error path"
-        )]
         let credentials: Vec<_> = self.password.iter().chain(self.echoes.iter()).collect();
         redact_encoded_echoes(text, &credentials)
     }
@@ -79,7 +75,7 @@ impl<'de> serde::Deserialize<'de> for ValkeyUrl {
                     .map_err(|_| E::custom("invalid credential URL"))
             }
             fn visit_string<E: serde::de::Error>(self, value: String) -> Result<ValkeyUrl, E> {
-                self.visit_str(&Zeroizing::new(value))
+                self.visit_str(&SecureString::from(value))
             }
         }
         deserializer.deserialize_string(Capture)

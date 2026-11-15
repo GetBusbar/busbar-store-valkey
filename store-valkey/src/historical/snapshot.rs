@@ -15,6 +15,7 @@ use busbar_contract::persistence::{
     lifecycle as l,
 };
 use busbar_contract::redacted::{OwnerSeal, Secret};
+use busbar_contract::secure::SecureVec;
 use rdb_parser::{Limits, RdbEntry, RdbReader, RdbValue};
 use std::{
     collections::VecDeque,
@@ -25,7 +26,6 @@ use std::{
     },
     thread,
 };
-use zeroize::Zeroizing;
 
 busbar_contract::own_seal!(Own);
 mod row_spool;
@@ -203,12 +203,12 @@ impl Snapshot {
         Ok(())
     }
     pub(crate) fn catalogue(&self) -> Result<archive::Table, l::Error> {
-        let mut counts = Zeroizing::new(Vec::new());
-        counts
-            .try_reserve_exact(self.counts.len() * 8)
-            .map_err(|_| l::Error::Bounds)?;
+        let mut counts =
+            SecureVec::with_capacity(self.counts.len() * 8).map_err(|_| l::Error::Bounds)?;
         for count in &self.counts {
-            busbar_contract::secure::append(&mut counts, &count.to_le_bytes());
+            counts
+                .extend(&count.to_le_bytes())
+                .map_err(|_| l::Error::Bounds)?;
         }
         let layout = legacy_row::encode::<Own>(
             &[
@@ -224,10 +224,6 @@ impl Snapshot {
             4096 + counts.len(),
         )
         .map_err(|_| l::Error::Bounds)?;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: a snapshot names its native table's columns once, in the catalogue it returns"
-        )]
         let table = archive::Table {
             name: "valkey".into(),
             columns: ["db", "kind", "absolute_expiry", "key", "position", "value"]
@@ -303,7 +299,6 @@ impl Snapshot {
         after: u64,
         bounds: l::Bounds,
     ) -> Result<l::SourcePage<O>, l::Error> {
-        // busbar:expect(bp::fresh_buffer, reason = "boot: a migration page owns the rows it hands the importer")
         let mut rows = Vec::new();
         rows.try_reserve_exact(bounds.items as usize)
             .map_err(|_| l::Error::Bounds)?;
@@ -368,10 +363,6 @@ impl Snapshot {
         if worker.cursor < after {
             return Err(l::Error::SourceChanged);
         };
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: a migration page owns its resume cursor"
-        )]
         let next = if complete {
             None
         } else {
@@ -399,7 +390,7 @@ enum Event {
     Failed(l::Error),
 }
 enum Command {
-    Chunk(u64, Zeroizing<Vec<u8>>),
+    Chunk(u64, SecureVec),
     Advance,
 }
 struct Slot {
@@ -533,7 +524,7 @@ struct NativeInput {
     commands: std::rc::Rc<std::cell::RefCell<mpsc::Receiver<Command>>>,
     length: u64,
     position: u64,
-    cache: Zeroizing<Vec<u8>>,
+    cache: SecureVec,
     offset: usize,
     next: u64,
     hash: Hasher,
@@ -596,7 +587,7 @@ fn decode(
         commands: commands.clone(),
         length,
         position: 0,
-        cache: Zeroizing::new(Vec::new()),
+        cache: SecureVec::new(),
         offset: 0,
         next: 0,
         hash: Hasher::new(),
@@ -727,7 +718,7 @@ fn metadata(reader: &RdbReader<NativeInput>, capture: &Capture) -> Result<(), l:
     };
     Ok(())
 }
-type Bytes = Zeroizing<Vec<u8>>;
+type Bytes = SecureVec;
 type Cells = VecDeque<(i64, Bytes, Bytes)>;
 fn physical(entry: &mut RdbEntry) -> Result<Cells, l::Error> {
     let mut cells = Cells::new();
@@ -740,14 +731,10 @@ fn physical(entry: &mut RdbEntry) -> Result<Cells, l::Error> {
         _ => return Err(l::Error::UnsupportedFormat),
     };
     if entry.element_offset.unwrap_or(0) == 0 {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "boot: a migrated key's type cell owns its type name, once per key"
-        )]
-        cells.push_back((0, Bytes::new(Vec::new()), Bytes::new(type_name.to_vec())));
+        cells.push_back((0, Bytes::new(), Bytes::from(type_name)));
     }
     let mut push = |kind, position, value| {
-        cells.push_back((kind, Bytes::new(position), Bytes::new(value)));
+        cells.push_back((kind, Bytes::from(position), Bytes::from(value)));
     };
     match &mut entry.value {
         RdbValue::String(v) => push(1, Vec::new(), std::mem::take(v)),
@@ -758,10 +745,6 @@ fn physical(entry: &mut RdbEntry) -> Result<Cells, l::Error> {
                     .unwrap_or(0)
                     .checked_add(index as u64)
                     .ok_or(l::Error::Bounds)?;
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "boot: a migrated list element's position cell owns its decimal index"
-                )]
                 push(5, index.to_string().into_bytes(), value);
             }
         }

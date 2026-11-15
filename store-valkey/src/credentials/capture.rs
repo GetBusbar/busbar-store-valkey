@@ -20,12 +20,12 @@ fn decode(s: &str) -> Bytes {
 
 fn decode_with(s: &str, plus_is_space: bool) -> Bytes {
     let b = s.as_bytes();
-    let mut out = Zeroizing::new(Vec::with_capacity(b.len()));
+    let mut out = SecureVec::with_capacity(b.len()).unwrap_or_default();
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
             if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                busbar_contract::secure::append(&mut out, &[h << 4 | l]);
+                out.extend_from_slice(&[h << 4 | l]);
                 i += 3;
                 continue;
             }
@@ -35,42 +35,38 @@ fn decode_with(s: &str, plus_is_space: bool) -> Bytes {
         } else {
             b[i]
         };
-        busbar_contract::secure::append(&mut out, &[byte]);
+        out.extend_from_slice(&[byte]);
         i += 1;
     }
     out
 }
 
 fn remember(echoes: &mut Vec<Cred>, raw: &str, decoded: &Bytes) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: a settings URL's raw password spelling is captured once, as the settings parse"
-    )]
-    echoes.push(Cred::captured(Zeroizing::new(raw.as_bytes().to_vec())));
+    echoes.push(Cred::captured(SecureVec::from(raw.as_bytes())));
     echoes.push(Cred::captured(decoded.clone()));
 }
-fn normalized(text: &str) -> Zeroizing<String> {
-    let mut out = Zeroizing::new(String::with_capacity(text.len()));
+fn normalized(text: &str) -> SecureString {
+    let mut out = SecureString::with_capacity(text.len());
     for c in text.trim_matches(|c: char| c <= '\u{20}').chars() {
         if !matches!(c, '\t' | '\n' | '\r') {
-            busbar_contract::secure::append_str(&mut out, c.encode_utf8(&mut [0; 4]));
+            out.push(c);
         }
     }
     out
 }
 
 fn lossy(bytes: &[u8]) -> Bytes {
-    let mut out = Zeroizing::new(Vec::with_capacity(bytes.len().saturating_mul(3)));
+    let mut out = SecureVec::with_capacity(bytes.len().saturating_mul(3)).unwrap_or_default();
     let mut rest = bytes;
     while !rest.is_empty() {
         match core::str::from_utf8(rest) {
             Ok(_) => {
-                busbar_contract::secure::append(&mut out, rest);
+                out.extend_from_slice(rest);
                 break;
             }
             Err(e) => {
-                busbar_contract::secure::append(&mut out, &rest[..e.valid_up_to()]);
-                busbar_contract::secure::append(&mut out, "\u{fffd}".as_bytes());
+                out.extend_from_slice(&rest[..e.valid_up_to()]);
+                out.extend_from_slice("\u{fffd}".as_bytes());
                 rest = &rest[e.valid_up_to()
                     + e.error_len()
                         .unwrap_or_else(|| rest.len() - e.valid_up_to())..];
@@ -81,8 +77,8 @@ fn lossy(bytes: &[u8]) -> Bytes {
 }
 
 pub(super) fn valkey(text: &str) -> CredUrl {
-    let text = normalized(text);
-    // busbar:expect(bp::fresh_buffer, reason = "config: a settings URL's password spellings are captured once, as the settings parse")
+    let held = normalized(text);
+    let text = held.as_str();
     let mut echoes = Vec::new();
     let mut found = None;
     let mut error = None;
@@ -109,16 +105,11 @@ pub(super) fn valkey(text: &str) -> CredUrl {
     }
     let rest = &text[colon + 1..];
     if !supported || (!rest.starts_with("//") && (!unix || !rest.starts_with('/'))) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "config: an unsupported settings URL keeps only its scheme, named once as the settings parse"
-        )]
         let mut out = captured(format!("{scheme}:"), None, echoes);
         out.parsing_error = error;
         return out;
     }
     let mut ambiguous = false;
-    // busbar:expect(bp::fresh_buffer, reason = "config: a settings URL's public spelling is written once, as the settings parse")
     let mut public = String::with_capacity(text.len());
     public.push_str(scheme);
     public.push(':');
