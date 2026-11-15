@@ -31,6 +31,10 @@ license = "Apache-2.0"
 publish = false
 repository = "https://github.com/GetBusbar/busbar-store-valkey"
 
+# No crate here declares a feature, so none is test-only (plugin-checks: test-only features are listed).
+[workspace.metadata.busbar]
+test-only-features = []
+
 # The ONE fleet clippy allowance (coordinator ruling (a), 2026-10-19): every plugin-built ABI literal
 # spreads `..Type::ZERO` (the zero-spread guard, busbar #1207), which a literal naming every field
 # today trips as needless_update. Members take it with `[lints] workspace = true`.
@@ -55,6 +59,7 @@ large_futures = "deny"
 [workspace.dependencies]
 busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "dee8d92de9979c35756184bf5b430ebf5d9c3c16" }
 busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "dee8d92de9979c35756184bf5b430ebf5d9c3c16" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "dee8d92de9979c35756184bf5b430ebf5d9c3c16" }
 busbar-kernel = { git = "https://github.com/GetBusbar/busbar", rev = "dee8d92de9979c35756184bf5b430ebf5d9c3c16" }
 "busbar-core-connector" = { "features" = ["test-support"], "git" = "https://github.com/GetBusbar/busbar", "rev" = "1ef1d27e6a0f3c835d6792db8a2cd17edc5e13d4" }
 foldhash = "0.2"

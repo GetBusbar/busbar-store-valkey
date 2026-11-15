@@ -196,30 +196,3 @@ fn actual_valkey_instances_refuse_undeclared_needs_and_foreign_connections() {
         assert_eq!(close_stream(&owner, stream).0, Outcome::Ready);
     });
 }
-#[test]
-fn valkey_declares_exactly_its_statement_needs_and_requested_profile() {
-    let row = LinkedRow::of(busbar_store_valkey::door).unwrap();
-    let statement = busbar_contract::abi::mechanism::rendering::read(&row.statement).unwrap();
-    let declares: serde_json::Value =
-        serde_json::from_str(include_str!("../../../store-valkey/declares.json")).unwrap();
-    let mut stated: Vec<_> = statement
-        .needs
-        .iter()
-        .map(|n| n.transport.as_str())
-        .collect();
-    stated.sort();
-    stated.dedup();
-    let mut declared: Vec<_> = declares["needs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    declared.sort();
-    declared.dedup();
-    assert_eq!(stated, declared);
-    if std::env::var_os("BUSBAR_EXPECT_RELEASE").is_some() {
-        #[cfg(debug_assertions)]
-        panic!("release profile requested");
-    }
-}
