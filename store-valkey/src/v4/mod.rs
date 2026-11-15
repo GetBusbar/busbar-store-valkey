@@ -165,7 +165,8 @@ busbar_contract::statement_extensions!(V4_EXTENSIONS:[
 ]);
 busbar_contract::store_v4_door!(OwnBackend, "busbar-store-valkey", env!("CARGO_PKG_VERSION"), 64, needs: crate::NEEDS,
     extensions: V4_EXTENSIONS,
-    settings_schema: busbar_contract::abi::mechanism::call::Blob::json(include_bytes!("settings.schema.json")));
+    settings_schema: busbar_contract::abi::mechanism::call::Blob::json(include_bytes!("settings.schema.json")),
+    former_names: &["busbar-store-valkey-plugin"]);
 
 // Drive through the same kept connections, host connector, TLS and authentication
 // as the transport. Never retry a sent commit or migrate a legacy namespace.
