@@ -14,6 +14,9 @@ use crate::resp::{cmd, Args, Conn, Value};
 use crate::v4::*;
 use crate::Hex;
 use crate::Wire;
+use busbar_contract::abi::sdk::store::v4::{metadata, slot::PHYSICAL_VERSION};
+use busbar_contract::abi::sdk::store::wire::drive_kept;
+use busbar_contract::abi::sdk::store::{Op, Step};
 use busbar_contract::persistence::{
     archive,
     legacy_row::{self, Cell},
@@ -536,8 +539,8 @@ impl OwnBackend {
             };
             facts.source.dataset = native.dataset;
             facts.source.format = Some(l::CORE_FORMAT);
-            let mut guarded = bytes.into_guarded();
-            admission = Some(Secret::held(std::mem::take(&mut *guarded)));
+            let guarded = bytes.into_guarded();
+            admission = Some(Secret::held(guarded.into_vec()));
             l::InspectionState::Current
         } else if count == 0 {
             l::InspectionState::Empty
@@ -683,7 +686,7 @@ impl OwnBackend {
             return Err(l::Error::MissingCapability);
         };
         let authority = Authority {
-            user: std::mem::take(&mut *who.into_guarded()),
+            user: who.into_guarded().into_vec(),
             aclfile,
             fence,
         };

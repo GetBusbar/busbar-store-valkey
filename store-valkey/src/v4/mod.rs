@@ -190,7 +190,7 @@ macro_rules! operation {
 
 /// The dataset's key prefix, `busbar:v4:{<dataset hex>}:`, written where it is used.
 #[derive(Clone, Copy)]
-pub(crate) struct Prefix([u8; 16]);
+pub(crate) struct Prefix(pub(crate) [u8; 16]);
 
 impl std::fmt::Display for Prefix {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

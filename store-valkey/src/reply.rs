@@ -6,7 +6,9 @@
 //! per-op script reply is read in place (`Conn::query_in_place`) in the request-path module
 //! `resp`. This module therefore carries no request-path marker.
 
-use crate::resp::{bad, length, line, Detail, RedisError, RedisResult, Value, MAX_REPLY_DEPTH};
+use crate::resp::{
+    bad, int, length, line, Detail, RedisError, RedisResult, Value, MAX_REPLY_DEPTH,
+};
 
 // Parsed payloads also need wiping if a later sibling is malformed.
 struct ParsedItems(Vec<Value>);

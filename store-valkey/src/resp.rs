@@ -314,7 +314,7 @@ pub(crate) fn bad(what: &'static str) -> RedisError {
     }
 }
 
-fn int(t: &[u8]) -> RedisResult<i64> {
+pub(crate) fn int(t: &[u8]) -> RedisResult<i64> {
     std::str::from_utf8(t)
         .ok()
         .and_then(|s| s.parse().ok())
