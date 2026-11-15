@@ -80,11 +80,13 @@ impl Server {
             .unwrap();
         let client =
             redis::Client::open(format!("redis+unix://{}", self.socket.display())).unwrap();
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        // About five seconds of 10 ms retries, counted rather than clocked.
+        let mut retries = 0u32;
         self.conn = loop {
             match client.get_connection() {
                 Ok(conn) => break conn,
-                Err(_) if Instant::now() < deadline => {
+                Err(_) if retries < 500 => {
+                    retries += 1;
                     std::thread::sleep(std::time::Duration::from_millis(10))
                 }
                 Err(error) => panic!("restarted native fixture: {error}"),
@@ -709,7 +711,7 @@ fn v4_real_server_door_uses_host_connections_and_returns_persistent_metadata() {
         let conns=valkey_io::host(dispatcher.conn_waker(),busbar_contract::transport::EgressTrust::default());
         let open=||{
             let row=LinkedRow::of_kind::<StoreV4>(super::door as busbar_contract::abi::mechanism::door::DoorFn).unwrap();
-            load_linked::<StoreV4>(&row,Bind{instance:Arc::from("valkey-v4-disposable"),max_inflight_cap:64,sink:Arc::new(NoSink),dispatcher:dispatcher.adopter(),conns:ConnTable::Host(busbar_contract::conn::admissions::AdmissionAuthority::issue(&busbar_contract::caps::KernelSeal::acquire_for_kernel(), conns.clone(), busbar_contract::secret_ref::Sugars::default()))}).unwrap()
+            load_linked::<StoreV4>(&row,Bind{instance:"valkey-v4-disposable".into(),max_inflight_cap:64,sink:Arc::new(NoSink),dispatcher:dispatcher.adopter(),conns:ConnTable::Host(busbar_contract::conn::admissions::AdmissionAuthority::issue(&busbar_contract::caps::KernelSeal::acquire_for_kernel(), conns.clone(), busbar_contract::secret_ref::Sugars::default()))}).unwrap()
         };
         let bytes=serde_json::to_vec(&serde_json::json!({"url":format!("redis://127.0.0.1:{}",server.port),"input_budget":67108864,"durability":"ephemeral"})).unwrap();
         let limits=||Limits{descriptor_bytes:1<<20,output_items:1<<20,output_bytes:1<<24,decode_bytes:1<<25};
@@ -792,7 +794,7 @@ fn v4_real_server_ops_send_script_hashes_not_script_bodies() {
         let loaded = load_linked::<StoreV4>(
             &row,
             Bind {
-                instance: Arc::from("valkey-v4-script-hashes"),
+                instance: "valkey-v4-script-hashes".into(),
                 max_inflight_cap: 64,
                 sink: Arc::new(NoSink),
                 dispatcher: dispatcher.adopter(),
@@ -1486,17 +1488,26 @@ use busbar_contract::services::{
     Caller, DiskDest, HookAsk, Later, NestAsk, Ran, RecordsList, Stored,
 };
 
-struct BootstrapClock(Instant);
+/// A test clock: one monotonic reading per `now`, the wall time derived from the wall time at start.
+struct BootstrapClock {
+    start: Instant,
+    wall_start_ns: u64,
+}
+/// The wall clock in nanoseconds since the epoch, read once, as a `BootstrapClock` starts.
+fn wall_start_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        .try_into()
+        .unwrap()
+}
 impl busbar_contract::services::HostServices for BootstrapClock {
     fn now(&self) -> busbar_contract::services::Reading {
+        let mono_ns: u64 = self.start.elapsed().as_nanos().try_into().unwrap();
         busbar_contract::services::Reading {
-            wall_ns: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-                .try_into()
-                .unwrap(),
-            mono_ns: self.0.elapsed().as_nanos().try_into().unwrap(),
+            wall_ns: self.wall_start_ns + mono_ns,
+            mono_ns,
         }
     }
     fn dest_judge(&self, _dest: &str, _class: u32, _flags: u32, _later: Option<Later>) -> Ran {
@@ -1766,7 +1777,10 @@ fn native_prepared(url: &str, budget: usize) -> NativePrepared {
     use busbar_plugin_loader::store_v4::{Limits, LoadedPrepared};
     let dispatcher = Arc::new(Dispatcher::with_services(
         DispatchConfig::default(),
-        Arc::new(BootstrapClock(Instant::now())),
+        Arc::new(BootstrapClock {
+            start: Instant::now(),
+            wall_start_ns: wall_start_ns(),
+        }),
         busbar_contract::services::test_caller_binding(),
     ));
     let conns = valkey_io::host(
@@ -1779,7 +1793,7 @@ fn native_prepared(url: &str, budget: usize) -> NativePrepared {
     let plugin = load_linked::<StoreV4>(
         &row,
         Bind {
-            instance: Arc::from("valkey-bootstrap"),
+            instance: "valkey-bootstrap".into(),
             max_inflight_cap: 64,
             sink: Arc::new(NoSink),
             dispatcher: dispatcher.adopter(),
@@ -2170,7 +2184,7 @@ async fn loaded(
     let plugin = load_linked::<StoreV4>(
         &row,
         Bind {
-            instance: Arc::from("valkey-v4-slots"),
+            instance: "valkey-v4-slots".into(),
             max_inflight_cap: 64,
             sink: Arc::new(NoSink),
             dispatcher: dispatcher.adopter(),

@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub struct Server {
     pub child: Child,
@@ -28,11 +28,11 @@ pub fn server_socket_path(directory: &std::path::Path) -> (PathBuf, std::fs::Fil
     #[cfg(target_os = "linux")]
     let socket = {
         use std::os::fd::AsRawFd;
-        PathBuf::from(format!(
-            "/proc/{}/fd/{}/v.sock",
-            std::process::id(),
-            handle.as_raw_fd()
-        ))
+        std::path::Path::new("/proc")
+            .join(std::process::id().to_string())
+            .join("fd")
+            .join(handle.as_raw_fd().to_string())
+            .join("v.sock")
     };
     #[cfg(not(target_os = "linux"))]
     let socket = directory.join("v.sock");
@@ -57,7 +57,7 @@ impl Server {
     pub fn start() -> Self {
         let root = std::env::var_os("BUSBAR_V4_TEST_TMP")
             .unwrap_or_else(|| std::env::temp_dir().into_os_string());
-        let path = PathBuf::from(root).join(format!("server-{}", unique()));
+        let path = std::path::Path::new(&root).join(format!("server-{}", unique()));
         std::fs::create_dir_all(&path).unwrap();
         let configuration = path.join("valkey.conf");
         std::fs::write(&configuration, b"enable-debug-command yes\n").unwrap();
@@ -93,11 +93,13 @@ impl Server {
             .spawn()
             .expect("disposable Valkey server");
         let client = redis::Client::open(format!("redis+unix://{}", socket.display())).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // About five seconds of 10 ms retries, counted rather than clocked.
+        let mut retries = 0u32;
         let conn = loop {
             match client.get_connection() {
                 Ok(c) => break c,
-                Err(_) if Instant::now() < deadline => {
+                Err(_) if retries < 500 => {
+                    retries += 1;
                     std::thread::sleep(Duration::from_millis(10))
                 }
                 Err(e) => {
