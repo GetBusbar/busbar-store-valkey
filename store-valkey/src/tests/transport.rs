@@ -405,7 +405,9 @@ fn a_rediss_url_is_secured_through_the_hosts_connector() {
     );
     assert_eq!(
         tls_cause.text,
-        rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer).to_string()
+        busbar_core_connector::tls::explain::handshake_refusal(&rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer
+        ))
     );
     let tls_error = Some(tls_cause.text);
     assert!(

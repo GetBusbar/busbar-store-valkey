@@ -6,17 +6,22 @@ use std::sync::Arc;
 pub fn start(upstream: &str) -> (String, Vec<u8>) {
     let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let ca = certificate.cert.der().to_vec();
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![rustls_pki_types::CertificateDer::from(
-                certificate.cert.der().to_vec(),
-            )],
-            rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(
-                certificate.signing_key.serialize_der(),
-            )),
-        )
-        .unwrap();
+    // An explicit provider: the workspace builds rustls with more than one, so none is implied.
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![rustls_pki_types::CertificateDer::from(
+            certificate.cert.der().to_vec(),
+        )],
+        rustls_pki_types::PrivateKeyDer::Pkcs8(rustls_pki_types::PrivatePkcs8KeyDer::from(
+            certificate.signing_key.serialize_der(),
+        )),
+    )
+    .unwrap();
     let config = Arc::new(config);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

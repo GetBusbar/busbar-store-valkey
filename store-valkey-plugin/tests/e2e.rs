@@ -73,68 +73,20 @@ impl Drop for ChildGuard {
     }
 }
 
-/// The busbar checkout the real binaries are built from: `BUSBAR_CHECKOUT` when set (CI checks
-/// GetBusbar/busbar out at the `.busbar-ref` rev and points this at it), otherwise a sibling
-/// `../busbar` beside this repo. It must be the rev `.busbar-ref` pins — the rev this plugin's
-/// contract comes from. A missing checkout is a FAILURE, never a skip: this is the only proof that
-/// a real busbar installs and boots on this store.
-fn busbar_root() -> PathBuf {
-    let root = match std::env::var_os("BUSBAR_CHECKOUT") {
-        Some(p) => PathBuf::from(p),
-        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../busbar"),
+/// The real host and packer: core's published release binaries at `.busbar-ref`, which CI fetches
+/// once and names in `BUSBAR_BIN` and `BUSBAR_PLUGIN_PACK_BIN`. A test never builds core itself. An
+/// unset variable is a FAILURE, never a skip: this is the only proof that a real busbar installs and
+/// boots on this store.
+fn real_binaries() -> (PathBuf, PathBuf) {
+    let named = |var: &str| {
+        let path = std::env::var_os(var).unwrap_or_else(|| {
+            panic!("{var} is unset: it must name core's published binary at the .busbar-ref rev")
+        });
+        PathBuf::from(path)
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("{var} does not name a binary ({e})"))
     };
-    root.canonicalize().unwrap_or_else(|e| {
-        panic!(
-            "no busbar checkout at {} ({e}): set BUSBAR_CHECKOUT to a checkout of \
-             GetBusbar/busbar at the .busbar-ref rev",
-            root.display()
-        )
-    })
-}
-
-/// Run the same locked debug builds as native preparation. Cargo checks the
-/// admitted sources before reusing the subjects, including explicitly supplied paths.
-fn build_real_binaries() -> (PathBuf, PathBuf) {
-    let root = busbar_root();
-    let target = match std::env::var_os("CARGO_TARGET_DIR") {
-        Some(dir) => root.join(dir),
-        None => root.join("target"),
-    };
-    std::fs::create_dir_all(&target).expect("create assigned build target");
-    let prepare = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testing/native/prepare.py");
-    let status = Command::new("python3")
-        .arg("-I")
-        .arg(prepare)
-        .env("BUSBAR_CHECKOUT", &root)
-        .env("CARGO_TARGET_DIR", &target)
-        .status()
-        .expect("run locked subject preparation");
-    assert!(
-        status.success(),
-        "actual host and packer preparation must succeed"
-    );
-    let paths = (
-        target.join("debug/busbar"),
-        target.join("debug/busbar-plugin-pack"),
-    );
-    match (
-        std::env::var_os("BUSBAR_E2E_BINARY"),
-        std::env::var_os("BUSBAR_PLUGIN_PACK_BINARY"),
-    ) {
-        (Some(busbar), Some(pack)) => {
-            assert_eq!(
-                PathBuf::from(busbar).canonicalize().unwrap(),
-                paths.0.canonicalize().unwrap()
-            );
-            assert_eq!(
-                PathBuf::from(pack).canonicalize().unwrap(),
-                paths.1.canonicalize().unwrap()
-            );
-        }
-        (None, None) => {}
-        _ => panic!("set both explicit subject paths or neither"),
-    }
-    paths
+    (named("BUSBAR_BIN"), named("BUSBAR_PLUGIN_PACK_BIN"))
 }
 
 /// A placeholder provider credential: busbar 1.6.0 refuses to boot on an unresolvable provider
@@ -234,7 +186,7 @@ fn admin_api_installs_the_valkey_plugin_and_writes_land_in_real_valkey() {
     let _database = database::Database::take(&url);
     let so_path = plugin_path();
 
-    let (busbar_bin, pack_bin) = build_real_binaries();
+    let (busbar_bin, pack_bin) = real_binaries();
 
     let work = std::env::temp_dir().join(format!(
         "busbar-valkey-admin-e2e-{}-{}",
