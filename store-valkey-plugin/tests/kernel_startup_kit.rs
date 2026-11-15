@@ -35,7 +35,8 @@ impl Fixture for Valkey {
         }
     }
     async fn open(&self, dataset: &Dataset) -> Arc<dyn PersistenceBackend> {
-        let (plugin, dispatcher) = support::linked();
+        let dispatcher = support::dispatcher();
+        let plugin = support::plugin(false, support::bind(&dispatcher));
         Arc::new(
             LoadedPersistence::open(
                 plugin,

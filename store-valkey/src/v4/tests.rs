@@ -198,7 +198,7 @@ fn bootstrap(backend: &OwnBackend) -> PreparedCandidate<Own> {
 /// self-fenced; every other op keys its own slot at seq 1, so a resend of the same op
 /// replays and another body at that op is OPID_CONFLICT.
 fn slot_for(backend: &OwnBackend, c: &PreparedCandidate<Own>) -> CommitSlot {
-    if control::initialization(c.candidate(), backend.info().dataset) {
+    if control::initialization(c, backend.info().dataset) {
         CommitSlot::decode(p::SLOT_SELF_FENCED, 0)
     } else {
         let op = c.candidate().id.operation;
@@ -1453,7 +1453,7 @@ fn native_bootstrap_lifecycle(resume: bool, large: bool, broad: bool) {
             let finished=prepared.bootstrap(Arc::new(l::Request::Finish{upgrade:upgrade.reference.clone(),decision:activation.clone()})).await.unwrap();
             assert!(matches!(finished.as_ref(),l::Response::RecoveryReady(observed) if observed==&recovery));
         }
-        let binding=l::OpenBinding::Recovery(recovery);
+        let binding=l::OpenBinding::Recovery(recovery.clone());
         let reopened=prepared.open(binding.clone()).await.unwrap();
         let same_open=prepared.open(binding).await.unwrap();
         assert!(Arc::ptr_eq(&reopened,&same_open),"recovery OPEN must retain the same backend");
