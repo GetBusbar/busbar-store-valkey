@@ -37,18 +37,12 @@ rcgen = { workspace = true }
 serde_json = { workspace = true }
 # Drives neutral persistence calls to completion; the kernel store kit runs on a multi-thread runtime.
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
-# The real-admin-API e2e test drives an actual `busbar` process over HTTP (install a signed plugin
-# tarball via POST /api/v1/admin/plugins, mint a key+credential via POST /admin/keys) — a blocking
-# client keeps this test synchronous like the rest of the file. rustls-tls only.
-reqwest = { workspace = true, features = ["blocking", "json"] }
-# The real-admin-API e2e test's independent verification step reads the raw Valkey row bytes
+# The tests read raw Valkey row bytes
 # directly (bypassing busbar-store-valkey's own store impl too) — same version as the logic crate.
 redis = { workspace = true, features = ["tls-rustls"] }
-# Base64-encodes the packed tarball into POST /api/v1/admin/plugins's JSON body.
-base64 = { workspace = true }
 # The real host connector and TCP carrier used by both-door integration tests.
 busbar-core-connector = { workspace = true }
-busbar-transport-tcp = { workspace = true }
+foldhash = { workspace = true }
 busbar-contract = { workspace = true, features = ["test-seal"] }
 # The kernel's store kit (`store_kit`, `test-support`): Startup conformance at the pinned core.
 busbar-kernel = { workspace = true, features = ["test-support"] }

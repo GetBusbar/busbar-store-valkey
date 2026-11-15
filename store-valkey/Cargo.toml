@@ -49,7 +49,7 @@ percent-encoding = { workspace = true }
 # INDEPENDENTLY of the store (tests only; never in the shipped image).
 busbar-plugin-loader = { workspace = true , features = ["test-support"] }
 busbar-core-connector = { workspace = true }
-busbar-transport-tcp = { workspace = true }
+foldhash = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
 redis = { workspace = true }
 # The TLS proxy the TLS test puts in front of the live server (a self-signed CA), test-only.
