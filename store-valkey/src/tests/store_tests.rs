@@ -1,0 +1,713 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The store's scripts and its request and answer codecs against a disposable `valkey-server`
+//! (`BUSBAR_VALKEY_SERVER`, else `valkey-server` on `PATH`): STORE-TRANSACTIONS §2.5 M1 end to end on the real
+//! engine. The scripts run through the store's own argument builders and answer decoders over a socket (the
+//! `Wire::tcp` test wire); what landed in the server is read back independently with the upstream client.
+//! The host's connection steps (`need::open`, pooling) are the SDK suites' (`busbar-plugin-test`).
+
+use super::*;
+use crate::meta::PHYSICAL_VERSION;
+use busbar_plugin_abi::fail::refused as codes;
+use sha2::{Digest, Sha256};
+use std::net::TcpStream;
+
+#[path = "../../../test-support/server.rs"]
+mod server;
+use server::Server;
+
+const DATASET: [u8; 16] = [1; 16];
+const WRITER: [u8; 16] = [7; 16];
+const OTHER_WRITER: [u8; 16] = [8; 16];
+const NS: [u8; 16] = *b"test.records.one";
+const NS2: [u8; 16] = *b"test.records.two";
+const NO_GUARD: wire::TimeGuard = wire::TimeGuard {
+    flags: 0,
+    _r: 0,
+    not_before: 0,
+    before: 0,
+};
+
+/// Run a future whose I/O is a blocking socket: it never pends.
+fn block<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(value) => value,
+        std::task::Poll::Pending => panic!("a socket wire never pends"),
+    }
+}
+
+fn store(port: u16, budget: usize) -> ValkeyStore {
+    let info = wire::InfoRec {
+        dataset: DATASET,
+        atomic_domain: [2; 16],
+        clock_authority: [3; 16],
+        physical_version: PHYSICAL_VERSION,
+        durability: wire::DUR_LOCAL,
+    };
+    ValkeyStore {
+        target: crate::target::parse_target(&format!("redis://127.0.0.1:{port}")).unwrap(),
+        local: false,
+        budget,
+        info,
+        marker: meta::persisted(&info).unwrap(),
+        canonical: None,
+        core_cfg: Vec::new(),
+        ready: Mutex::new(BTreeSet::new()),
+    }
+}
+
+struct Live {
+    server: Server,
+    store: ValkeyStore,
+}
+
+/// A disposable server with the store's marker initialized (`connect.lua` on a fresh keyspace).
+fn live() -> Live {
+    let server = Server::start();
+    let store = store(server.port, 64 << 20);
+    let live = Live { server, store };
+    let mut args = Args::new();
+    args.bulk(&live.store.marker);
+    args.bulk_fmt(format_args!("{}", Prefix(DATASET)));
+    let answer = live.run(&EVAL_CONNECT, &args);
+    assert_eq!(answer[0], b"metadata");
+    live
+}
+
+impl Live {
+    fn conn(&self) -> Conn {
+        let stream = TcpStream::connect(("127.0.0.1", self.server.port)).unwrap();
+        Conn::new(Wire::tcp(stream))
+    }
+
+    fn run(&self, script: &Script, args: &Args) -> Vec<Vec<u8>> {
+        let mut c = self.conn();
+        block(run_script(&mut c, script, args, |rows| {
+            rows.iter().map(|r| r.to_vec()).collect::<Vec<_>>()
+        }))
+        .unwrap()
+    }
+
+    fn read(&self, request: &Reply) -> Reply {
+        let (args, count) = self.store.read_args(request.as_bytes()).unwrap();
+        let rows = self.run(&EVAL_READ, &args);
+        let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let mut out = Reply::new();
+        self.store.read_answer(&rows, count, &mut out).unwrap();
+        out
+    }
+
+    fn scan(&self, request: &Reply) -> Reply {
+        let (args, _) = self.store.scan_args(request.as_bytes()).unwrap();
+        let rows = self.run(&EVAL_SCAN, &args);
+        let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let mut out = Reply::new();
+        self.store.scan_answer(&rows, &mut out).unwrap();
+        out
+    }
+
+    fn commit(&self, cand: &Cand) -> wire::Committed {
+        let bytes = cand.encode();
+        let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+        let args = self.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+        let rows = self.run(&EVAL_COMMIT, &args);
+        let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let mut out = Reply::new();
+        self.store.commit_answer(&rows, &mut out).unwrap();
+        Records::new(out.as_bytes())
+            .next_rec()
+            .unwrap()
+            .unwrap()
+            .pod::<wire::Committed>()
+            .unwrap()
+    }
+
+    fn clock(&self) -> wire::ClockRec {
+        let args = self.store.clock_args(&DATASET).unwrap();
+        let rows = self.run(&EVAL_READ, &args);
+        let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let mut out = Reply::new();
+        self.store.clock_answer(&rows, &mut out).unwrap();
+        Records::new(out.as_bytes())
+            .next_rec()
+            .unwrap()
+            .unwrap()
+            .pod::<wire::ClockRec>()
+            .unwrap()
+    }
+
+    /// The live value at `key` in `ns`, read natively (the tag byte stripped).
+    fn raw(&mut self, ns: [u8; 16], key: &[u8]) -> Option<Vec<u8>> {
+        let name = format!("{}r:{}:{}", Prefix(DATASET), Hex(&ns), Hex(key));
+        let stored: Option<Vec<u8>> = redis::cmd("GET")
+            .arg(name)
+            .query(&mut self.server.conn)
+            .unwrap();
+        stored.and_then(|v| (v.first() == Some(&1)).then(|| v[1..].to_vec()))
+    }
+
+    /// The fields of `writer`'s slot hash.
+    fn slot_rows(&mut self, writer: [u8; 16]) -> usize {
+        let name = format!("{}s:{}", Prefix(DATASET), Hex(&writer));
+        redis::cmd("HLEN")
+            .arg(name)
+            .query(&mut self.server.conn)
+            .unwrap()
+    }
+}
+
+/// One mutation of a candidate.
+enum M<'a> {
+    Put(&'a [u8], &'a [u8]),
+    Delete(&'a [u8]),
+    Range(&'a [u8], u64),
+}
+
+/// One candidate: slot, sequence, the three condition and mutation lists.
+struct Cand<'a> {
+    writer: [u8; 16],
+    operation: u8,
+    slot: u32,
+    seq: u64,
+    guard: wire::TimeGuard,
+    fences: Vec<([u8; 16], &'a [u8], Option<Vec<u8>>)>,
+    predicates: Vec<([u8; 16], &'a [u8], Option<Vec<u8>>)>,
+    mutations: Vec<([u8; 16], M<'a>)>,
+    /// A G1 closure of this writer's slot rows.
+    closes: Option<[u8; 16]>,
+}
+
+impl<'a> Cand<'a> {
+    fn new(slot: u32, seq: u64) -> Self {
+        Self {
+            writer: WRITER,
+            operation: 1,
+            slot,
+            seq,
+            guard: NO_GUARD,
+            fences: Vec::new(),
+            predicates: Vec::new(),
+            mutations: Vec::new(),
+            closes: None,
+        }
+    }
+
+    fn put(mut self, ns: [u8; 16], key: &'a [u8], value: &'a [u8]) -> Self {
+        self.mutations.push((ns, M::Put(key, value)));
+        self
+    }
+
+    fn encode(&self) -> Reply {
+        let mut r = Reply::new();
+        r.put_pod(
+            wire::tag::CAND_HEAD,
+            &wire::CandHead {
+                id: wire::AttemptId {
+                    dataset: DATASET,
+                    writer: self.writer,
+                    operation: [self.operation; 16],
+                    writer_epoch: 1,
+                    execution_epoch: 1,
+                },
+                codec: wire::CODEC_VERSION,
+                slot: self.slot,
+                seq: self.seq,
+                guard: self.guard,
+            },
+        )
+        .unwrap();
+        let cond =
+            |r: &mut Reply, tag, (ns, key, expected): &([u8; 16], &[u8], Option<Vec<u8>>)| {
+                let head = wire::PredicateRec {
+                    namespace: *ns,
+                    tag: if expected.is_some() {
+                        wire::PREDICATE_EXACT
+                    } else {
+                        wire::PREDICATE_ABSENT
+                    },
+                    key_len: key.len() as u32,
+                };
+                let tail = [*key, expected.as_deref().unwrap_or(&[])].concat();
+                r.put_pod_tail(tag, &head, &tail).unwrap();
+            };
+        for f in &self.fences {
+            cond(&mut r, wire::tag::FENCE, f);
+        }
+        for p in &self.predicates {
+            cond(&mut r, wire::tag::PREDICATE, p);
+        }
+        let mutation = |r: &mut Reply, ns: [u8; 16], tag, key: &[u8], value: &[u8], exact| {
+            let head = wire::MutationRec {
+                namespace: ns,
+                tag,
+                key_len: key.len() as u32,
+                exact_length: exact,
+            };
+            r.put_pod_tail(wire::tag::MUTATION, &head, &[key, value].concat())
+                .unwrap();
+        };
+        for (ns, m) in &self.mutations {
+            match m {
+                M::Put(k, v) => mutation(&mut r, *ns, wire::MUTATION_PUT, k, v, 0),
+                M::Delete(k) => mutation(&mut r, *ns, wire::MUTATION_DELETE, k, &[], 0),
+                M::Range(p, n) => mutation(&mut r, *ns, wire::MUTATION_DELETE_RANGE, p, &[], *n),
+            }
+        }
+        if let Some(writer) = self.closes {
+            mutation(
+                &mut r,
+                wire::SLOT_NS,
+                wire::MUTATION_DELETE_RANGE,
+                &writer,
+                &[],
+                20,
+            );
+        }
+        r.put(wire::tag::RESULT, b"").unwrap();
+        r
+    }
+}
+
+fn read_request(addresses: &[([u8; 16], &[u8])], guard: wire::TimeGuard) -> Reply {
+    let mut r = Reply::new();
+    r.put_pod(
+        wire::tag::READ_HEAD,
+        &wire::ReadHead {
+            dataset: DATASET,
+            guard,
+        },
+    )
+    .unwrap();
+    for (ns, key) in addresses {
+        r.put_pod_tail(
+            wire::tag::ADDRESS,
+            &wire::AddressRec { namespace: *ns },
+            key,
+        )
+        .unwrap();
+    }
+    r
+}
+
+fn scan_request(
+    ns: [u8; 16],
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    rows: u32,
+    generation: Option<u64>,
+    allow_change: bool,
+) -> Reply {
+    let mut flags = 0;
+    if after.is_some() {
+        flags |= wire::SCAN_FLAG_AFTER;
+    }
+    if generation.is_some() {
+        flags |= wire::SCAN_FLAG_GENERATION;
+    }
+    if allow_change {
+        flags |= wire::SCAN_FLAG_ALLOW_CHANGE;
+    }
+    let mut r = Reply::new();
+    r.put_pod(
+        wire::tag::SCAN_HEAD,
+        &wire::ScanHead {
+            dataset: DATASET,
+            namespace: ns,
+            flags,
+            max_rows: rows,
+            generation: generation.unwrap_or(0),
+            max_bytes: 1 << 20,
+        },
+    )
+    .unwrap();
+    r.put(wire::tag::SCAN_PREFIX, prefix).unwrap();
+    if let Some(after) = after {
+        r.put(wire::tag::SCAN_AFTER, after).unwrap();
+    }
+    r
+}
+
+/// A scan page: its SCAN_DONE, its (key, value) rows and its NEXT.
+fn page(reply: &Reply) -> (wire::ScanDone, Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>) {
+    let mut recs = Records::new(reply.as_bytes());
+    let done = recs
+        .next_rec()
+        .unwrap()
+        .unwrap()
+        .pod::<wire::ScanDone>()
+        .unwrap();
+    let (mut rows, mut next) = (Vec::new(), None);
+    while let Some(rec) = recs.next_rec() {
+        let rec = rec.unwrap();
+        if rec.tag == wire::tag::ROW {
+            let (head, tail) = rec.pod_tail::<wire::RowRec>().unwrap();
+            let (key, value) = tail.split_at(head.key_len as usize);
+            rows.push((key.to_vec(), value.to_vec()));
+        } else {
+            assert_eq!(rec.tag, wire::tag::NEXT);
+            next = Some(rec.body.to_vec());
+        }
+    }
+    (done, rows, next)
+}
+
+/// A read answer: its READ_DONE and one `Option` per address.
+fn values(reply: &Reply) -> (wire::ReadDone, Vec<Option<Vec<u8>>>) {
+    let mut recs = Records::new(reply.as_bytes());
+    let done = recs
+        .next_rec()
+        .unwrap()
+        .unwrap()
+        .pod::<wire::ReadDone>()
+        .unwrap();
+    let mut out = Vec::new();
+    while let Some(rec) = recs.next_rec() {
+        let (head, tail) = rec.unwrap().pod_tail::<wire::ValueRec>().unwrap();
+        out.push((head.found == 1).then(|| tail.to_vec()));
+    }
+    (done, out)
+}
+
+#[test]
+fn a_fresh_keyspace_is_initialized_and_a_foreign_key_is_refused() {
+    let mut live = live();
+    let marker: Vec<u8> = redis::cmd("GET")
+        .arg(META)
+        .query(&mut live.server.conn)
+        .unwrap();
+    assert_eq!(marker, live.store.marker);
+    // A second bind to the same marker is the current path: nothing changes.
+    let mut args = Args::new();
+    args.bulk(&live.store.marker);
+    args.bulk_fmt(format_args!("{}", Prefix(DATASET)));
+    assert_eq!(live.run(&EVAL_CONNECT, &args)[0], b"metadata");
+
+    // A keyspace holding keys no store of this format wrote is never silently adopted.
+    let mut foreign = Server::start();
+    let _: () = redis::cmd("SET")
+        .arg("busbar:other")
+        .arg("x")
+        .query(&mut foreign.conn)
+        .unwrap();
+    let other = Live {
+        store: store(foreign.port, 64 << 20),
+        server: foreign,
+    };
+    assert_eq!(other.run(&EVAL_CONNECT, &args)[0], b"refused");
+}
+
+#[test]
+fn a_commit_applies_and_a_read_returns_its_values_and_none_for_the_absent() {
+    let mut live = live();
+    let applied = live.commit(&Cand::new(0, 1).put(NS, b"k1", b"v1").put(NS, b"k2", b"v2"));
+    assert_eq!(applied.code, wire::COMMIT_APPLIED);
+    assert_eq!(applied.authority, [3; 16]);
+    let (done, got) = values(&live.read(&read_request(
+        &[(NS, b"k1"), (NS, b"k2"), (NS, b"k3")],
+        NO_GUARD,
+    )));
+    assert_eq!(done.code, wire::READ_VALUES);
+    assert_eq!(got, vec![Some(b"v1".to_vec()), Some(b"v2".to_vec()), None]);
+    assert_eq!(live.raw(NS, b"k1").as_deref(), Some(&b"v1"[..]));
+}
+
+#[test]
+fn a_replay_answers_the_recorded_verdict_and_a_different_candidate_at_the_same_sequence_conflicts()
+{
+    let mut live = live();
+    let first = Cand::new(3, 5).put(NS, b"k", b"one");
+    let applied = live.commit(&first);
+    assert_eq!(applied.code, wire::COMMIT_APPLIED);
+    // The key is removed behind the store's back: a replay must answer the record, not apply again.
+    let name = format!("{}r:{}:{}", Prefix(DATASET), Hex(&NS), Hex(b"k"));
+    let _: () = redis::cmd("DEL")
+        .arg(name)
+        .query(&mut live.server.conn)
+        .unwrap();
+    let replay = live.commit(&first);
+    assert_eq!(
+        (replay.code, replay.observed_at),
+        (wire::COMMIT_APPLIED, applied.observed_at)
+    );
+    assert_eq!(live.raw(NS, b"k"), None, "a replay writes nothing");
+    // Same slot and sequence, other bytes.
+    let other = Cand::new(3, 5).put(NS, b"k", b"two");
+    assert_eq!(live.commit(&other).code, wire::COMMIT_OPID_CONFLICT);
+    // A lower sequence on the slot is stale and never applies.
+    let stale = Cand::new(3, 4).put(NS, b"s", b"x");
+    assert_eq!(live.commit(&stale).code, wire::COMMIT_STALE);
+    assert_eq!(live.raw(NS, b"s"), None);
+    assert_eq!(live.slot_rows(WRITER), 1);
+}
+
+#[test]
+fn a_failed_predicate_is_recorded_and_replays() {
+    let mut live = live();
+    live.commit(&Cand::new(0, 1).put(NS, b"k", b"v"));
+    let mut conflicted = Cand::new(0, 2).put(NS, b"never", b"x");
+    conflicted.predicates.push((NS, b"k", None));
+    let verdict = live.commit(&conflicted);
+    assert_eq!(verdict.code, wire::COMMIT_CONDITION_CONFLICT);
+    assert_eq!(live.raw(NS, b"never"), None);
+    // The condition would hold now, but the evaluated verdict is what a retry of that send gets.
+    let name = format!("{}r:{}:{}", Prefix(DATASET), Hex(&NS), Hex(b"k"));
+    let _: () = redis::cmd("DEL")
+        .arg(name)
+        .query(&mut live.server.conn)
+        .unwrap();
+    assert_eq!(
+        live.commit(&conflicted).code,
+        wire::COMMIT_CONDITION_CONFLICT
+    );
+    assert_eq!(live.raw(NS, b"never"), None);
+}
+
+#[test]
+fn a_failed_fence_is_fenced_and_leaves_no_slot_row() {
+    let mut live = live();
+    let mut cand = Cand::new(0, 1).put(NS, b"k", b"v");
+    cand.fences.push((NS, b"epoch", Some(b"BSE1".to_vec())));
+    assert_eq!(live.commit(&cand).code, wire::COMMIT_FENCED);
+    assert_eq!(live.raw(NS, b"k"), None);
+    assert_eq!(live.slot_rows(WRITER), 0, "a fenced send is not recorded");
+    // The fence holds once the epoch row exists, and the same send then applies.
+    live.commit(&Cand::new(1, 1).put(NS, b"epoch", b"BSE1"));
+    assert_eq!(live.commit(&cand).code, wire::COMMIT_APPLIED);
+}
+
+#[test]
+fn the_time_guard_is_the_verdict_before_the_predicates_and_a_read_reports_it() {
+    let mut live = live();
+    let mut early = Cand::new(0, 1).put(NS, b"k", b"v");
+    early.guard = wire::TimeGuard {
+        flags: wire::TIME_BEFORE,
+        _r: 0,
+        not_before: 0,
+        before: 1,
+    };
+    early
+        .predicates
+        .push((NS, b"absent", Some(b"never held".to_vec())));
+    assert_eq!(live.commit(&early).code, wire::COMMIT_TIME_GUARD_FAILED);
+    assert_eq!(live.raw(NS, b"k"), None);
+    let late = wire::TimeGuard {
+        flags: wire::TIME_NOT_BEFORE,
+        _r: 0,
+        not_before: u64::MAX,
+        before: 0,
+    };
+    let (done, got) = values(&live.read(&read_request(&[(NS, b"k")], late)));
+    assert_eq!(done.code, wire::READ_TIME_GUARD_FAILED);
+    assert!(got.is_empty());
+}
+
+#[test]
+fn scan_pages_in_key_order_and_stales_a_pinned_generation() {
+    let mut live = live();
+    for (i, k) in [b"a", b"b", b"c", b"d", b"e"].into_iter().enumerate() {
+        live.commit(&Cand::new(0, i as u64 + 1).put(NS, k, k));
+    }
+    let (first, rows, next) = page(&live.scan(&scan_request(NS, b"", None, 2, None, false)));
+    assert_eq!(first.code, wire::SCAN_PAGE);
+    assert_eq!(first.continuation, wire::SCAN_CONTINUE);
+    assert_eq!(
+        rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>(),
+        vec![b"a".to_vec(), b"b".to_vec()]
+    );
+    assert_eq!(next.as_deref(), Some(&b"b"[..]));
+    let pinned = first.generation;
+    let (second, rows, next) = page(&live.scan(&scan_request(
+        NS,
+        b"",
+        next.as_deref(),
+        2,
+        Some(pinned),
+        false,
+    )));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].0, b"c");
+    assert_eq!(next.as_deref(), Some(&b"d"[..]));
+    assert_eq!(second.generation, pinned);
+    let (last, rows, next) =
+        page(&live.scan(&scan_request(NS, b"", Some(b"d"), 2, Some(pinned), false)));
+    assert_eq!(
+        (rows.len(), next, last.continuation),
+        (1, None, wire::SCAN_EXHAUSTED)
+    );
+    // The namespace changes: the old generation is stale, unless the scan allows change.
+    live.commit(&Cand::new(0, 6).put(NS, b"f", b"f"));
+    let (stale, rows, _) =
+        page(&live.scan(&scan_request(NS, b"", Some(b"b"), 2, Some(pinned), false)));
+    assert_eq!(stale.code, wire::SCAN_STALE);
+    assert!(rows.is_empty());
+    assert!(stale.generation > pinned);
+    let (ok, rows, _) = page(&live.scan(&scan_request(NS, b"", Some(b"b"), 2, Some(pinned), true)));
+    assert_eq!((ok.code, rows.len()), (wire::SCAN_PAGE, 2));
+    // A prefix narrows the page.
+    let (_, rows, _) = page(&live.scan(&scan_request(NS, b"e", None, 10, None, false)));
+    assert_eq!(rows.len(), 1);
+}
+
+#[test]
+fn an_exact_length_range_delete_removes_only_keys_of_that_length() {
+    let mut live = live();
+    live.commit(
+        &Cand::new(0, 1)
+            .put(NS, b"ab", b"1")
+            .put(NS, b"abc", b"2")
+            .put(NS, b"abd", b"3")
+            .put(NS2, b"abc", b"other namespace"),
+    );
+    let mut ranged = Cand::new(0, 2);
+    ranged.mutations.push((NS, M::Range(b"ab", 3)));
+    assert_eq!(live.commit(&ranged).code, wire::COMMIT_APPLIED);
+    assert_eq!(live.raw(NS, b"ab").as_deref(), Some(&b"1"[..]));
+    assert_eq!(live.raw(NS, b"abc"), None);
+    assert_eq!(live.raw(NS, b"abd"), None);
+    assert!(
+        live.raw(NS2, b"abc").is_some(),
+        "another namespace is untouched"
+    );
+    // A plain delete tombstones one key.
+    let mut deleted = Cand::new(0, 3);
+    deleted.mutations.push((NS, M::Delete(b"ab")));
+    assert_eq!(live.commit(&deleted).code, wire::COMMIT_APPLIED);
+    assert_eq!(live.raw(NS, b"ab"), None);
+}
+
+#[test]
+fn closing_a_writer_deletes_its_slot_rows_and_no_one_elses() {
+    let mut live = live();
+    live.commit(&Cand::new(0, 1).put(NS, b"k", b"v"));
+    let mut other = Cand::new(0, 1).put(NS, b"o", b"v");
+    other.writer = OTHER_WRITER;
+    other.operation = 2;
+    live.commit(&other);
+    assert_eq!(
+        (live.slot_rows(WRITER), live.slot_rows(OTHER_WRITER)),
+        (1, 1)
+    );
+    let mut close = Cand::new(1, 1);
+    close.closes = Some(WRITER);
+    assert_eq!(live.commit(&close).code, wire::COMMIT_APPLIED);
+    assert_eq!(
+        (live.slot_rows(WRITER), live.slot_rows(OTHER_WRITER)),
+        (0, 1)
+    );
+    // The slot namespace's generation moved like any mutated namespace's (M1 step 5).
+    let gen = live.raw(wire::GENERATION_NS, &wire::SLOT_NS);
+    assert_eq!(gen.as_deref(), Some(&1u64.to_le_bytes()[..]));
+}
+
+#[test]
+fn a_generation_condition_reads_the_namespaces_counter() {
+    let live = live();
+    live.commit(&Cand::new(0, 1).put(NS, b"k", b"v"));
+    let mut exact = Cand::new(0, 2).put(NS, b"k2", b"v");
+    exact
+        .predicates
+        .push((wire::GENERATION_NS, &NS, Some(1u64.to_le_bytes().to_vec())));
+    assert_eq!(live.commit(&exact).code, wire::COMMIT_APPLIED);
+    // NS has been mutated twice now.
+    let mut stale = Cand::new(0, 3).put(NS, b"k3", b"v");
+    stale
+        .predicates
+        .push((wire::GENERATION_NS, &NS, Some(1u64.to_le_bytes().to_vec())));
+    assert_eq!(live.commit(&stale).code, wire::COMMIT_CONDITION_CONFLICT);
+    // A namespace never mutated has no generation record: ABSENT holds.
+    let mut never = Cand::new(0, 4).put(NS, b"k4", b"v");
+    never.predicates.push((wire::GENERATION_NS, &NS2, None));
+    assert_eq!(live.commit(&never).code, wire::COMMIT_APPLIED);
+}
+
+#[test]
+fn a_self_fenced_send_holds_no_slot_row() {
+    let mut live = live();
+    let cand = Cand::new(wire::SLOT_SELF_FENCED, 0).put(NS, b"k", b"v");
+    assert_eq!(live.commit(&cand).code, wire::COMMIT_APPLIED);
+    assert_eq!(live.raw(NS, b"k").as_deref(), Some(&b"v"[..]));
+    assert_eq!(live.slot_rows(WRITER), 0);
+}
+
+#[test]
+fn the_clock_answers_the_servers_utc_with_the_instances_authority() {
+    let live = live();
+    let clock = live.clock();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(
+        clock.observed_at.abs_diff(now) < 5,
+        "{} vs {now}",
+        clock.observed_at
+    );
+    assert_eq!(clock.authority, [3; 16]);
+}
+
+#[test]
+fn a_request_for_another_dataset_or_over_the_budget_is_refused_before_any_script() {
+    let server_less = store(1, 64);
+    let foreign = {
+        let mut r = Reply::new();
+        r.put_pod(
+            wire::tag::READ_HEAD,
+            &wire::ReadHead {
+                dataset: [9; 16],
+                guard: NO_GUARD,
+            },
+        )
+        .unwrap();
+        r
+    };
+    assert_eq!(
+        server_less
+            .read_args(foreign.as_bytes())
+            .unwrap_err()
+            .code(),
+        codes::R_INVALID
+    );
+    let big = Cand::new(0, 1).put(NS, b"k", &[0; 128]).encode();
+    assert_eq!(
+        server_less
+            .commit_args(big.as_bytes(), &[0; 32])
+            .unwrap_err()
+            .code(),
+        codes::R_INVALID
+    );
+    assert_eq!(
+        server_less.clock_args(&[9; 16]).unwrap_err().code(),
+        codes::R_INVALID
+    );
+}
+
+#[test]
+fn a_bad_slot_or_sequence_is_refused_untouched() {
+    let s = store(1, 1 << 20);
+    for (slot, seq) in [(0, 0), (70_000, 1), (wire::SLOT_SELF_FENCED, 1)] {
+        let bytes = Cand::new(slot, seq).put(NS, b"k", b"v").encode();
+        let e = s.commit_args(bytes.as_bytes(), &[0; 32]).unwrap_err();
+        assert_eq!(e.code(), codes::R_INVALID, "slot {slot} seq {seq}");
+    }
+}
+
+#[test]
+fn a_commit_names_the_writers_slot_hash_and_a_closure_is_a_close_mutation() {
+    let s = store(1, 1 << 20);
+    let mut cand = Cand::new(2, 9);
+    cand.closes = Some(WRITER);
+    let bytes = cand.encode();
+    let args = s.commit_args(bytes.as_bytes(), &[5; 32]).unwrap();
+    let bulks = args.bulks();
+    let base = Prefix(DATASET).to_string();
+    assert_eq!(bulks[0], s.marker);
+    assert_eq!(bulks[1], base.as_bytes());
+    assert_eq!(bulks[2], format!("{base}s:{}", Hex(&WRITER)).as_bytes());
+    assert_eq!(bulks[3], [5; 32]);
+    assert_eq!(bulks[4], b"2");
+    assert_eq!(bulks[5], 9u64.to_le_bytes());
+    assert!(bulks.iter().any(|b| b == b"close"));
+}

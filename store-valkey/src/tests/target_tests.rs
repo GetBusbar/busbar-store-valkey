@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+use super::*;
+
+fn assert_auth(target: &Target, user: Option<&str>, password: &str) {
+    let (got_user, got_password) = target.auth.as_ref().expect("AUTH configured");
+    assert_eq!(got_user.as_deref(), user);
+    assert_eq!(got_password.as_slice(), password.as_bytes());
+}
+
+/// A clearly synthetic password generated at test time, so no credential-shaped literal sits in
+/// source: `test-only-<tag>-<random hex>`.
+pub(crate) fn test_secret(tag: &str) -> String {
+    use std::hash::BuildHasher;
+    let hex = std::collections::hash_map::RandomState::new().hash_one(tag);
+    format!("test-only-{tag}-{hex:016x}")
+}
+
+/// An unencoded password starting with `?` moves the userinfo `@` into the query: the refusal must
+/// not echo the query's first key (a password fragment) or a `protocol=` value.
+#[test]
+fn a_password_split_at_question_mark_is_not_echoed_in_the_refusal() {
+    let part = test_secret("part");
+    for url in [
+        format!("redis://default:?{part}=x@valkey.internal:6379"),
+        format!("redis://default:?protocol={part}@valkey.internal:6379"),
+    ] {
+        let err = parse_target(&url).expect_err("refused").to_string();
+        assert!(!err.contains(&part), "{url}: secret echoed: {err}");
+    }
+}
+
+#[test]
+fn tls_url_scheme_is_accepted() {
+    let t = parse_target("rediss://:pw@localhost:6380/0").expect("a rediss URL parses");
+    assert!(t.tls);
+    assert_eq!(t.addr, "localhost:6380");
+    assert_auth(&t, None, "pw");
+}
+
+/// The `valkeys://` spelling reads as `rediss://`: TLS, always verified; `#insecure` is refused
+/// with its code (BUSBAR-3143), whichever spelling carries it.
+#[test]
+fn valkeys_scheme_selects_tls_and_insecure_is_refused() {
+    let t = parse_target("valkeys://host").expect("a valkeys URL parses");
+    assert!(t.tls, "valkeys:// is TLS, verified");
+    assert_eq!(t.addr, "host:6379");
+    for url in ["valkeys://host#insecure", "rediss://h:6380/#insecure"] {
+        let e = parse_target(url)
+            .expect_err("#insecure is refused")
+            .to_string();
+        assert!(
+            e.starts_with("BUSBAR-3143: #insecure is no longer read"),
+            "{url}: {e}"
+        );
+    }
+    assert!(!parse_target("valkey://host").unwrap().tls);
+}
+
+/// The URL reads as the upstream driver read it: user, percent-decoded password, port, database,
+/// IPv6 literals, and its refusals in its words.
+#[test]
+fn urls_parse_as_the_upstream_driver_read_them() {
+    let t = parse_target("redis://alice:p%40ss@db.internal:7000/3").unwrap();
+    assert_eq!(
+        (t.addr.as_str(), t.host.as_str(), t.tls, t.db),
+        ("db.internal:7000", "db.internal", false, 3)
+    );
+    assert_auth(&t, Some("alice"), "p@ss");
+    let t = parse_target("valkey://[::1]/").unwrap();
+    assert_eq!(
+        (t.addr.as_str(), t.host.as_str(), t.db),
+        ("[::1]:6379", "::1", 0)
+    );
+    assert!(parse_target("redis://h").unwrap().auth.is_none());
+    assert_eq!(
+        parse_target("not-a-valkey-url").unwrap_err().to_string(),
+        "Redis URL did not parse - InvalidClientConfig"
+    );
+    assert_eq!(
+        parse_target("redis://h/x").unwrap_err().to_string(),
+        "Invalid database number - InvalidClientConfig"
+    );
+    assert!(parse_target("http://h").is_err());
+    assert_eq!(
+        parse_target("redis://0.0.0.0:6379")
+            .unwrap_err()
+            .to_string(),
+        "Cannot connect to a wildcard address (0.0.0.0 or ::) - InvalidClientConfig"
+    );
+    assert_eq!(
+        parse_target("redis://h/?protocol=9")
+            .unwrap_err()
+            .to_string(),
+        "Invalid protocol version - InvalidClientConfig: 9"
+    );
+    assert!(parse_target("redis://h/?protocol=resp3").is_ok());
+
+    assert!(parse_target("rediss://h:6380/").unwrap().tls);
+    assert_eq!(
+        parse_target("rediss://h/#other").unwrap_err().to_string(),
+        "a URL fragment is not supported - InvalidClientConfig"
+    );
+}
+
+/// The unix-socket URLs 1.5.5's driver read (VALKEY-UNIX): the path is the connector's
+/// `unix:<path>` target, the database, user and password come from the query.
+#[test]
+fn unix_socket_urls_parse_as_the_upstream_driver_read_them() {
+    for url in [
+        "redis+unix:///run/valkey.sock",
+        "unix:///run/valkey.sock",
+        "valkey+unix:///run/valkey.sock",
+        "unix:/run/valkey.sock",
+    ] {
+        let t = parse_target(url).unwrap_or_else(|e| panic!("{url}: {e}"));
+        assert_eq!(
+            (t.addr.as_str(), t.tls, t.db),
+            ("unix:/run/valkey.sock", false, 0)
+        );
+        assert!(t.auth.is_none());
+    }
+    let t = parse_target("redis+unix:///run/v.sock?db=2&user=%25al&pass=%26%3F+x").unwrap();
+    assert_eq!(t.db, 2);
+    assert_auth(&t, Some("%al"), "&? x");
+    assert_eq!(
+        parse_target("unix:///run/v.sock?db=x")
+            .unwrap_err()
+            .to_string(),
+        "Invalid database number - InvalidClientConfig"
+    );
+}
+
+#[test]
+fn debug_output_redacts_the_url_password() {
+    let password = test_secret("debug");
+    let t = parse_target(&format!("rediss://user:{password}@host:6379/0")).unwrap();
+    let out = format!("{t:?}");
+    assert!(!out.contains(&password), "password leaked: {out}");
+    assert!(out.contains("<redacted>"), "no redaction marker: {out}");
+}
+
+/// TRANSPORT-SECURITY-POLICY §5 (D4: a 1.5.5 opt-in is never converted): `#insecure` is refused
+/// with the text that names the secure options for this host and the one explicit acceptance,
+/// whatever scheme carries it.
+#[test]
+fn insecure_is_refused_with_the_policy_text() {
+    let text = |host: &str| {
+        format!(
+            "BUSBAR-3143: #insecure is no longer read: busbar, not the store URL, decides \
+             certificate verification. Remove #insecure. Then either make the server verifiable \
+             (its CA under advanced.tls.trust_anchors, or pin its key under \
+             advanced.tls.destinations, match: {host}, verify: pin), or accept the risk with \
+             insecure_transport: {{ accept: unverified_tls, reason: \"<why>\" }} on this instance."
+        )
+    };
+    for (url, host) in [
+        ("rediss://cache.internal:6380/0#insecure", "cache.internal"),
+        ("valkeys://10.0.0.7#insecure", "10.0.0.7"),
+        ("redis://127.0.0.1:6379/#insecure", "127.0.0.1"),
+    ] {
+        let e = parse_target(url).expect_err(url).to_string();
+        assert_eq!(e, text(host), "{url}");
+    }
+    let e = parse_target("rediss://u:zq9pw@cache.internal:6380/0#insecure")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !e.contains("zq9pw") && !e.contains("--migrate-config"),
+        "{e}"
+    );
+}
+
+#[test]
+fn the_unix_socket_query_password_never_reaches_an_error_or_a_debug() {
+    let s = test_secret("unix");
+    let encoded = format!("{s}%40w0rd");
+    let decoded = format!("{s}@w0rd");
+    for (url, secret) in [
+        (format!("valkey+unix:///run/v.sock?pass={s}"), s.as_str()),
+        (
+            format!("valkey+unix:///run/v.sock?db=1&password={s}"),
+            s.as_str(),
+        ),
+        (
+            format!("unix:///run/v.sock?user=al&pass={encoded}"),
+            encoded.as_str(),
+        ),
+    ] {
+        let shown = match parse_target(&url) {
+            Ok(t) => format!("{t:?}"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            !shown.contains(secret) && !shown.contains(&decoded),
+            "{shown}"
+        );
+    }
+    let e = parse_target(&format!("valkey+unix:///run/v.sock?pass={s}&db=notanumber"))
+        .expect_err("a bad db is refused")
+        .to_string();
+    assert!(!e.contains(&s), "{e}");
+}
+
+#[test]
+fn an_unknown_url_parameter_is_refused_not_ignored() {
+    for url in [
+        "redis://127.0.0.1:6379/0?timeout=5",
+        "valkey+unix:///run/v.sock?db=1&password=x",
+        "redis://u:12?abc@127.0.0.1:6379/0",
+    ] {
+        assert!(parse_target(url).is_err(), "{url} must be refused");
+    }
+    let e = parse_target("redis://127.0.0.1:6379/0?timeout=5")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("timeout") && e.contains("not supported"), "{e}");
+    let e = parse_target("redis://u:12?abc@127.0.0.1:6379/0")
+        .unwrap_err()
+        .to_string();
+    assert!(!e.contains("abc"), "the password tail leaked: {e}");
+    for ok in [
+        "redis://127.0.0.1:6379/0?protocol=resp2",
+        "valkey+unix:///run/v.sock?db=1&user=al&pass=x",
+    ] {
+        parse_target(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+}
+
+/// Ladder S21 pin: URL userinfo percent-decoding, table form. A `%` not followed by two hex digits
+/// stays literal, either-case hex decodes, and bytes that are not UTF-8 refuse.
+#[test]
+fn userinfo_percent_decoding_table() {
+    for (input, decoded) in [
+        ("plain", Some("plain")),
+        ("p%40ss", Some("p@ss")),
+        ("bad%zz", Some("bad%zz")),
+        ("%", Some("%")),
+        ("%4", Some("%4")),
+        ("%%41", Some("%A")),
+        ("%4%41", Some("%4A")),
+        ("a%2Fb%2fc", Some("a/b/c")),
+        ("%e2%82%AC", Some("\u{20ac}")),
+        ("%ff", None),
+        ("%c3", None),
+    ] {
+        assert_eq!(percent_decode_utf8(input).as_deref(), decoded, "{input}");
+    }
+}
+
+/// A 1.5.5 `rediss://…#insecure` URL is refused with a fix the operator can follow (BUSBAR-3143: remove
+/// `#insecure`, list the CA under `advanced.tls.destinations`), and the text names no retired
+/// `--migrate-config` flag.
+#[test]
+fn insecure_is_refused_with_a_fix_the_operator_can_follow() {
+    let refused = parse_target("rediss://h:6380#insecure")
+        .expect_err("refused")
+        .to_string();
+    for needed in ["BUSBAR-3143", "#insecure", "advanced.tls.destinations"] {
+        assert!(refused.contains(needed), "{needed}: {refused}");
+    }
+    assert!(!refused.contains("--migrate-config"), "{refused}");
+}

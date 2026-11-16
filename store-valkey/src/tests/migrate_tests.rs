@@ -9,7 +9,7 @@
 use super::*;
 use crate::fit::{Fail, Reply, Server};
 use crate::resp::Value;
-use busbar_contract::persistence::{BackendInfo, DatasetId, Durability};
+use busbar_plugin_abi::store::{InfoRec, DUR_EPHEMERAL};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One key's value.
@@ -82,7 +82,8 @@ fn plan(local: bool) -> Plan {
         local,
         db: 0,
         meta: native(PHYSICAL_VERSION),
-        import: format!("busbar:v4:{{{}}}:r:{}:", Hex(&[1; 16]), Hex(&IMPORT_NS.0)),
+        import: format!("busbar:v4:{{{}}}:r:{}:", Hex(&[1; 16]), Hex(&IMPORT_NS)),
+        token: [7; 16],
     }
 }
 
@@ -558,12 +559,12 @@ fn audit_json(seq: u64, prev: &str) -> String {
 }
 
 fn native(physical_version: u32) -> Vec<u8> {
-    metadata::encode(BackendInfo {
-        dataset: DatasetId([1; 16]),
+    crate::meta::persisted(&InfoRec {
+        dataset: [1; 16],
         atomic_domain: [2; 16],
         clock_authority: [3; 16],
         physical_version,
-        durability: Durability::Ephemeral,
+        durability: DUR_EPHEMERAL,
     })
     .unwrap()
     .to_vec()
@@ -831,7 +832,7 @@ fn a_1_5_5_keyspace_migrates_into_import_with_its_summary_and_report() {
         "rows and SUMMARY"
     );
 
-    use busbar_contract::abi::sdk::store::cells::{decode, SUMMARY_CELLS};
+    use crate::cells::{decode, SUMMARY_CELLS};
     let key = imported(&fake, table::KEY, &[Cell::Text("vk_b")]);
     assert_eq!(
         decode(&key).unwrap(),
@@ -1114,7 +1115,7 @@ fn live_writers_are_listed_and_refused_after_ten_seconds() {
 fn a_peer_lease_is_waited_on_then_taken() {
     let mut fake = Fake::fit();
     fake.lease_busy = 3;
-    let token = block(take_lease(&mut fake)).expect("taken");
+    let token = block(take_lease(&mut fake, &[7; 16])).expect("taken");
     assert_eq!(fake.pauses, 3);
     assert_eq!(token.len(), 32);
     assert_eq!(fake.keys.get(LOCK), Some(&Item::Str(token.into_bytes())));
