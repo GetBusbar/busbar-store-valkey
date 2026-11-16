@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE OPEN SIDE of the store kind (`busbar_plugin_abi::Open`): `check`, `describe` and `open`, which is the
+//! store's own upgrade (round 31): settings conversion (`settings`), then the 1.5.5 keyspace conversion over the
+//! same connection (`migrate`, behind the recoverable gate `h.migrate_admit`), then the bind to the dataset the
+//! marker names (`connect.lua`). It runs once per load path, never per op, so this module carries no request-path
+//! marker; the per-op half is `store`.
+
+use crate::fit::{server_fit, Unfit};
+use crate::meta::{self, PHYSICAL_VERSION};
+use crate::migrate::{self, Refusal, Word};
+use crate::resp::{Args, Conn};
+use crate::settings::{self, Settled};
+use crate::store::{
+    corrupt, dial, fault, invalid, run_script, unavailable, Prefix, ValkeyStore, EVAL_CONNECT,
+};
+use crate::target::Target;
+use crate::Hex;
+use busbar_plugin_abi::fail::{failed, refused, Fail};
+use busbar_plugin_abi::host::{Host, HostExt};
+use busbar_plugin_abi::kinds::store::plumbing::{RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION};
+use busbar_plugin_abi::need::ChainBytes;
+use busbar_plugin_abi::need::{egress, need_flag};
+use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_abi::records::{settled, Full, Out};
+use busbar_plugin_abi::{store as wire, Store};
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+
+/// The answer's own bound: one `read` or `scan` page may carry up to the store ceiling (16 MiB).
+const OUT_MAX: u64 = 16 << 20;
+
+/// 16 random bytes that are not all zero (a zero identity reads as absent).
+fn identity(h: &Host) -> Result<[u8; 16], Fail> {
+    loop {
+        let id = h.random::<16>()?;
+        if id != [0; 16] {
+            return Ok(id);
+        }
+    }
+}
+
+/// The refusal of a migration step as the answer core reads: the word picks the status and code.
+fn refusal(r: &Refusal) -> Fail {
+    let text = r.render();
+    match r.word {
+        Some(Word::Newer | Word::Unsupported | Word::Unknown) => {
+            Fail::refused_because(refused::R_VERSION, text)
+        }
+        Some(Word::LiveWriter) => Fail::refused_because(refused::R_CONFLICT, text),
+        Some(Word::Config) | None => Fail::refused_because(refused::R_CONFIG, text),
+        Some(Word::Verify) => Fail::failed_because(failed::F_INTERNAL, text),
+        Some(Word::Store) => Fail::failed_because(failed::F_UNAVAILABLE, text),
+    }
+}
+
+impl Open for ValkeyStore {
+    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+        let Settled {
+            target,
+            local,
+            budget,
+            canonical,
+            core_cfg,
+            removed,
+        } = config.with(settings::settle)?;
+        for line in &removed {
+            h.log(busbar_plugin_abi::host::level::WARN, line);
+        }
+        let proposed = wire::InfoRec {
+            dataset: identity(h)?,
+            atomic_domain: identity(h)?,
+            clock_authority: identity(h)?,
+            physical_version: PHYSICAL_VERSION,
+            durability: wire::DUR_EPHEMERAL,
+        };
+        let ready = Mutex::new(BTreeSet::new());
+        let mut c = dial(&target, &ready, budget).await?;
+        let opened = Self::upgrade(h, &mut c, &target, local, &proposed).await;
+        let store = match opened {
+            Ok((info, marker)) => Ok(ValkeyStore {
+                target,
+                local,
+                budget,
+                info,
+                marker,
+                canonical,
+                core_cfg,
+                ready,
+            }),
+            Err(e) => Err(e),
+        };
+        if let Ok(store) = &store {
+            store.finish(c).await;
+        } else {
+            c.wire().discard();
+            c.into_wire().close().await;
+        }
+        store
+    }
+
+    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
+        if let Some(bag) = &self.canonical {
+            settled::config(w, bag)?;
+            for (section, name, value) in &self.core_cfg {
+                settled::core_cfg(w, *section, name, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check(_h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+        let settled = settings::settle(config)?;
+        let tls = if settled.target.tls {
+            need_flag::TLS_REQUIRED
+        } else {
+            need_flag::TLS_NONE
+        };
+        ends.open(&settled.target.addr, tls, egress::OPERATOR_INFRASTRUCTURE);
+        Ok(())
+    }
+
+    fn describe(d: &mut Describe<'_>) {
+        d.schema(settings::SCHEMA).ref_path("/url").max_out(OUT_MAX);
+    }
+}
+
+impl ValkeyStore {
+    /// The store's own upgrade, then the bind (module doc): the dataset's facts and the marker's exact bytes.
+    async fn upgrade(
+        h: &'static Host,
+        c: &mut Conn,
+        target: &Target,
+        local: bool,
+        proposed: &wire::InfoRec,
+    ) -> Result<(wire::InfoRec, [u8; meta::ENCODED_SIZE]), Fail> {
+        let marker = meta::persisted(proposed).ok_or_else(corrupt)?;
+        let plan = migrate::Plan {
+            local,
+            db: target.db,
+            meta: marker.to_vec(),
+            import: format!("{}r:{}:", Prefix(proposed.dataset), Hex(&wire::IMPORT_NS)),
+            token: identity(h)?,
+        };
+        let mut gate = |n: u64| h.migrate_admit(n).map_err(|fail| fail.text().to_owned());
+        let (_, report) = migrate::run(c, &plan, &mut gate)
+            .await
+            .map_err(|r| refusal(&r))?;
+        if let Some(report) = report {
+            for line in report.lines() {
+                h.log(busbar_plugin_abi::host::level::INFO, &line);
+            }
+        }
+        server_fit(c, local).await.map_err(|unfit| match unfit {
+            Unfit::Inspect(text) => unavailable(text),
+            other => Fail::refused_because(refused::R_CONFIG, other.text()),
+        })?;
+        let mut args = Args::new();
+        args.bulk(&marker);
+        args.bulk_fmt(format_args!("{}", Prefix(proposed.dataset)));
+        let decoded = run_script(c, &EVAL_CONNECT, &args, |answer| match answer {
+            [tag, bytes] if *tag == b"metadata" => {
+                <[u8; meta::ENCODED_SIZE]>::try_from(*bytes).ok()
+            }
+            _ => None,
+        })
+        .await
+        .map_err(|e| fault(&e, "open"))?
+        .ok_or_else(|| invalid("the keyspace holds data the valkey store did not write"))?;
+        let mut info = meta::decode(&decoded).ok_or_else(corrupt)?;
+        if info.physical_version == RECEIPT_ERA_VERSION {
+            return Err(Fail::refused_because(
+                refused::R_VERSION,
+                RECEIPT_ERA_REFUSAL,
+            ));
+        }
+        if info.physical_version != PHYSICAL_VERSION {
+            let text = if info.physical_version > PHYSICAL_VERSION {
+                "NEWER: this keyspace names a physical format newer than this valkey store reads"
+            } else {
+                "pre-release dataset from an earlier 1.6.0 store format; recreate it or re-run the \
+                 1.5.5 migration"
+            };
+            return Err(Fail::refused_because(refused::R_VERSION, text));
+        }
+        info.durability = if local {
+            wire::DUR_LOCAL
+        } else {
+            wire::DUR_EPHEMERAL
+        };
+        Ok((info, decoded))
+    }
+}
+
+busbar_plugin_abi::plugin!(Store, ValkeyStore, former_names: "valkey,busbar-store-valkey-plugin");

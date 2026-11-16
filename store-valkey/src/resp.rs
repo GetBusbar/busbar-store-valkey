@@ -2,18 +2,15 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! A RESP2 client over the host's connector: the subset of the Valkey protocol this store speaks,
-//! sans-IO. Every byte goes out and comes back through the op's one connection (the store SDK's
-//! [`Wire`]); this module only encodes commands, parses replies and converts them to Rust values.
+//! sans-IO. Every byte goes out and comes back through the op's one connection (the [`Wire`] over the
+//! host's `need::Conn`); this module only encodes commands, parses replies and converts them to Rust values.
 //! No socket, no TLS stack and no runtime of its own: the host's connector owns all three.
 //!
-//! Commands use the host-owned connection; atomic persistence is published by the v4 script.
+//! Commands use the host-owned connection; atomic persistence is published by the store's scripts.
 
 use std::fmt::{self, Write as _};
 
-use busbar_contract::abi::sdk::conn::ConnFailure;
-use busbar_contract::abi::sdk::cred::Cred;
-use busbar_contract::abi::sdk::store::wire::Wire;
-use busbar_contract::secure::SecureVec;
+use crate::wire::{Wiping, Wire, WireError};
 
 pub(crate) use crate::reply::FromValue;
 
@@ -39,34 +36,26 @@ impl Decimal {
     }
 }
 
-/// Frame AUTH without reading any captured credential bytes.
-fn auth_message(password: &Cred, user: Option<&str>) -> busbar_contract::abi::sdk::cred::Seal {
-    use busbar_contract::abi::sdk::chip::{CredentialPart as Part, SealedValue};
+/// Frame AUTH into a wiping buffer: the password is written into it and nowhere else.
+fn auth_message(password: &[u8], user: Option<&str>) -> Wiping {
+    let mut out = Wiping::with_capacity(32 + password.len() + user.map_or(0, str::len));
     let password_len = Decimal::new(password.len());
-    let sealed = match user {
+    match user {
         Some(user) => {
             let user_len = Decimal::new(user.len());
-            SealedValue::compose(&[
-                Part::Public(b"*3\r\n$4\r\nAUTH\r\n$"),
-                Part::Public(user_len.as_bytes()),
-                Part::Public(b"\r\n"),
-                Part::Public(user.as_bytes()),
-                Part::Public(b"\r\n$"),
-                Part::Public(password_len.as_bytes()),
-                Part::Public(b"\r\n"),
-                Part::Credential(password),
-                Part::Public(b"\r\n"),
-            ])
+            out.extend_from_slice(b"*3\r\n$4\r\nAUTH\r\n$");
+            out.extend_from_slice(user_len.as_bytes());
+            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(user.as_bytes());
+            out.extend_from_slice(b"\r\n$");
         }
-        None => SealedValue::compose(&[
-            Part::Public(b"*2\r\n$4\r\nAUTH\r\n$"),
-            Part::Public(password_len.as_bytes()),
-            Part::Public(b"\r\n"),
-            Part::Credential(password),
-            Part::Public(b"\r\n"),
-        ]),
-    };
-    sealed.field()
+        None => out.extend_from_slice(b"*2\r\n$4\r\nAUTH\r\n$"),
+    }
+    out.extend_from_slice(password_len.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(password);
+    out.extend_from_slice(b"\r\n");
+    out
 }
 
 /// What kind of failure a [`RedisError`] is.
@@ -121,9 +110,9 @@ pub struct RedisError {
 impl RedisError {
     /// A connector failure.
     #[must_use]
-    pub fn io(e: &ConnFailure) -> Self {
+    pub(crate) fn io(e: &WireError) -> Self {
         Self {
-            repr: Repr::Io(crate::cold::failure_text(e)),
+            repr: Repr::Io(e.to_string()),
         }
     }
 
@@ -180,13 +169,6 @@ impl RedisError {
             }
             Repr::Server(text) | Repr::Io(text) | Repr::Refused(text) => text.contains(needle),
         }
-    }
-
-    /// Whether this is a type conversion error (the server replied successfully but the value
-    /// could not be converted to the requested Rust type).
-    #[must_use]
-    pub fn is_type_error(&self) -> bool {
-        matches!(self.repr, Repr::General(ErrorKind::TypeError, ..))
     }
 
     /// A server error reply. Its text is kept as the server sent it; control characters are
@@ -461,17 +443,24 @@ const HEADER: usize = 1 + 20 + 2;
 /// bytes when dropped and whenever it outgrows an allocation, as arguments may carry secrets.
 pub struct Args {
     /// `HEADER` bytes of room (the header right-aligned in it), then the encoded arguments.
-    buf: SecureVec,
+    buf: Wiping,
     /// Where the array header starts.
     start: usize,
     /// Bulk strings written.
     count: usize,
 }
 
+impl fmt::Debug for Args {
+    /// Never the bytes: an argument may be a password or a stored value.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Args([REDACTED])")
+    }
+}
+
 impl Args {
     pub(crate) fn new() -> Self {
         let mut args = Self {
-            buf: SecureVec::with_capacity(HEADER + 64).unwrap_or_default(),
+            buf: Wiping::with_capacity(HEADER + 64),
             start: HEADER,
             count: 0,
         };
@@ -512,7 +501,7 @@ impl Args {
                 Ok(())
             }
         }
-        struct Append<'a>(&'a mut SecureVec);
+        struct Append<'a>(&'a mut Wiping);
         impl fmt::Write for Append<'_> {
             fn write_str(&mut self, s: &str) -> fmt::Result {
                 self.0.extend_from_slice(s.as_bytes());
@@ -785,7 +774,7 @@ pub struct Conn {
 impl Conn {
     /// A connection over `wire` (connected, and secured where it must be).
     #[must_use]
-    pub fn new(wire: Wire) -> Self {
+    pub(crate) fn new(wire: Wire) -> Self {
         Self {
             wire,
             watching: false,
@@ -804,11 +793,16 @@ impl Conn {
     /// Authenticate with one owner-framed RESP command in SDK sealed custody. Neither the credential nor its
     /// packet enters the public command encoder; the wire retains the seal across partial writes
     /// and Pending, and discards an interrupted exchange before it can be reused.
-    pub async fn authenticate(&mut self, password: &Cred, user: Option<&str>) -> RedisResult<()> {
-        self.wire
-            .write_sealed(auth_message(password, user))
-            .await
-            .map_err(|e| RedisError::io(&e))?;
+    pub(crate) async fn authenticate(
+        &mut self,
+        password: &[u8],
+        user: Option<&str>,
+    ) -> RedisResult<()> {
+        let message = auth_message(password, user);
+        self.wire.write_all(&message).await.map_err(|e| {
+            self.wire.discard();
+            RedisError::io(&e)
+        })?;
         match self.read().await? {
             Value::Error(e) => Err(RedisError::server(e)),
             _ => Ok(()),
@@ -915,67 +909,6 @@ impl Conn {
         }
     }
 
-    /// Length-prefixed native replication RDB transfer. Valkey does not append
-    /// RESP's bulk CRLF to this payload. EOF-marker mode is never negotiated.
-    pub(crate) async fn native_rdb_length(&mut self) -> RedisResult<u64> {
-        loop {
-            let length = self.wire.input(|input| -> RedisResult<Option<u64>> {
-                // Replication sends bare newlines while the fork is pending.
-                while matches!(input.first(), Some(b'\r' | b'\n')) {
-                    input.drain(..1);
-                }
-                let Some(end) = input.windows(2).position(|v| v == b"\r\n") else {
-                    if input.len() > 64 {
-                        return Err(RedisError::refused("invalid native RDB length"));
-                    }
-                    return Ok(None);
-                };
-                if end > 64 || input.first() != Some(&b'$') {
-                    return Err(RedisError::refused("invalid native RDB length"));
-                }
-                let raw = &input[1..end];
-                if raw.is_empty() || !raw.iter().all(u8::is_ascii_digit) {
-                    return Err(RedisError::refused("unsupported native RDB framing"));
-                }
-                let length = std::str::from_utf8(raw)
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .filter(|v| *v > 0)
-                    .ok_or_else(|| RedisError::refused("invalid native RDB length"))?;
-                input.drain(..end + 2);
-                Ok(Some(length))
-            })?;
-            if let Some(length) = length {
-                return Ok(length);
-            }
-            if self.wire.fill().await.map_err(|e| RedisError::io(&e))? == 0 {
-                self.wire.discard();
-                return Err(RedisError::refused("truncated native RDB header"));
-            }
-        }
-    }
-
-    /// Consume at most one admitted payload chunk without materializing the RDB.
-    pub(crate) async fn native_rdb_chunk(&mut self, count: usize) -> RedisResult<SecureVec> {
-        let mut bytes = SecureVec::with_capacity(count)
-            .map_err(|_| RedisError::refused("native RDB chunk allocation"))?;
-        while bytes.len() < count {
-            self.wire.input(|input| {
-                let take = (count - bytes.len()).min(input.len());
-                bytes.extend_from_slice(&input[..take]);
-                input.drain(..take);
-            });
-            if bytes.len() == count {
-                break;
-            }
-            if self.wire.fill().await.map_err(|e| RedisError::io(&e))? == 0 {
-                self.wire.discard();
-                return Err(RedisError::refused("truncated native RDB payload"));
-            }
-        }
-        Ok(bytes)
-    }
-
     /// One command's reply; an error reply is `Err`.
     async fn request(&mut self, command: &Cmd) -> RedisResult<Value> {
         self.send(command.args.encoded()).await?;
@@ -992,14 +925,18 @@ impl Conn {
     }
 
     /// The connection's wire.
-    #[must_use]
-    pub fn wire(&self) -> &Wire {
-        &self.wire
+    pub(crate) fn wire(&mut self) -> &mut Wire {
+        &mut self.wire
+    }
+
+    /// The op is done: the wire, to be given back to the host.
+    pub(crate) fn into_wire(self) -> Wire {
+        self.wire
     }
 
     /// The op is done with the connection: one that still has a `WATCH` in force (a body that left
     /// it in doubt) is not kept for the next op.
-    pub fn settle(&self) {
+    pub(crate) fn settle(&mut self) {
         if self.watching {
             self.wire.discard();
         }
@@ -1047,12 +984,6 @@ impl Cmd {
     /// Append an argument.
     pub fn arg<T: ToArgs>(&mut self, a: T) -> &mut Self {
         a.write_args(&mut self.args);
-        self
-    }
-
-    /// Append one argument: `text` as it displays, written straight into the command.
-    pub fn arg_fmt(&mut self, text: fmt::Arguments<'_>) -> &mut Self {
-        self.args.bulk_fmt(text);
         self
     }
 

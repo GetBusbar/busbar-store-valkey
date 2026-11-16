@@ -22,17 +22,14 @@
 //! Off the request path: it runs once per open, before the first op, so this module carries no
 //! request-path marker.
 
+use crate::cells::{self, table, Cell, HEADLESS};
 use crate::fit::{config_get, server_fit, Fail, Server, Unfit};
+use crate::meta::{self as metadata, PHYSICAL_VERSION};
 use crate::resp::Value;
 use crate::Hex;
-use busbar_contract::abi::sdk::conn::Host;
-use busbar_contract::abi::sdk::digest::sha256;
-use busbar_contract::abi::sdk::store::cells::{self, table, Cell, HEADLESS, IMPORT_NS};
-use busbar_contract::abi::sdk::store::v4::metadata;
-use busbar_contract::abi::sdk::store::v4::slot::{
-    PHYSICAL_VERSION, RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION,
-};
-use busbar_contract::plugin::markers::StoreKind;
+use busbar_plugin_abi::kinds::store::plumbing::{RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION};
+use busbar_plugin_abi::store::IMPORT_NS;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroize;
 
@@ -290,7 +287,7 @@ pub(crate) fn form(row: &[u8]) -> Form {
         #[serde(default)]
         secret_form: Option<String>,
     }
-    match busbar_contract::json::parse::<Row>(row) {
+    match serde_json::from_slice::<Row>(row) {
         Err(_) => Form::Malformed,
         Ok(row) if row.meta.secret_form.as_deref() == Some("Recoverable") => Form::Recoverable,
         Ok(_) => Form::Other,
@@ -308,6 +305,8 @@ pub(crate) struct Plan {
     pub(crate) meta: Vec<u8>,
     /// IMPORT's record prefix in that dataset: `busbar:v4:{<dataset>}:r:<IMPORT_NS>:`.
     pub(crate) import: String,
+    /// 16 fresh random bytes: this attempt's lease token (drawn from the host, never the OS).
+    pub(crate) token: [u8; 16],
 }
 
 /// The store's own upgrade, run before `connected()`. `Ok` is the arm `connected()` then serves,
@@ -361,7 +360,7 @@ where
             report.idle_timeout = idle_timeout(s).await?;
             live_writers(s, plan.db).await?;
         }
-        let lease = take_lease(s).await?;
+        let lease = take_lease(s, &plan.token).await?;
         match detect(s).await {
             Ok(now) if now == arm => {}
             Ok(_) => {
@@ -570,7 +569,7 @@ impl<'a> Sink<'a> {
         link.extend_from_slice(&self.digest);
         link.extend_from_slice(&key);
         link.extend_from_slice(&value);
-        self.digest = sha256(&link);
+        self.digest = Sha256::digest(&link).into();
         link.zeroize();
         let physical = format!("{}{}", self.import, Hex(&key)).into_bytes();
         let mut stored = Vec::with_capacity(value.len() + 1);
@@ -942,7 +941,7 @@ async fn emit<S: Server>(
 }
 
 fn parse<'j, T: serde::Deserialize<'j>>(json: &'j [u8], key: &[u8]) -> Result<T, Refusal> {
-    busbar_contract::json::parse(json).map_err(|_| unread(key, "its JSON does not read"))
+    serde_json::from_slice(json).map_err(|_| unread(key, "its JSON does not read"))
 }
 
 /// v1.0.7's `VirtualKey` JSON (1.5.5 `crates/api/src/store.rs`).
@@ -1026,10 +1025,9 @@ async fn keys<S: Server>(
             let pools = k
                 .allowed_pools
                 .as_ref()
-                .map(|p| busbar_contract::json::to_string(p).map_err(|e| encode(e.to_string())))
+                .map(|p| serde_json::to_string(p).map_err(|e| encode(e.to_string())))
                 .transpose()?;
-            let labels =
-                busbar_contract::json::to_string(&k.labels).map_err(|e| encode(e.to_string()))?;
+            let labels = serde_json::to_string(&k.labels).map_err(|e| encode(e.to_string()))?;
             let row = [
                 Cell::Text(&k.id),
                 Cell::Text(&k.name),
@@ -1370,7 +1368,7 @@ pub(crate) async fn detect<S: Server>(s: &mut S) -> Result<Arm, Refusal> {
 
 /// The native marker's verdict (the current path).
 fn verdict(marker: &[u8]) -> Result<Arm, Refusal> {
-    let Ok(info) = metadata::decode(marker) else {
+    let Some(info) = metadata::decode(marker) else {
         return Err(refuse(
             Word::Unknown,
             "busbar:v4:metadata is not a v4 metadata record; nothing was written",
@@ -1553,9 +1551,8 @@ pub(crate) fn others(list: &[u8], db: i64, own: i64) -> Vec<String> {
 }
 
 /// Takes the lease, waiting every second for a peer's to go (15 minutes at most).
-async fn take_lease<S: Server>(s: &mut S) -> Result<String, Refusal> {
-    let token = crate::setup::identity().map_err(|e| refuse(Word::Store, e))?;
-    let token = format!("{}", Hex(&token));
+async fn take_lease<S: Server>(s: &mut S, token: &[u8; 16]) -> Result<String, Refusal> {
+    let token = format!("{}", Hex(token));
     for poll in 0..=LEASE_POLLS {
         if poll > 0 {
             s.pause().await.map_err(store("pause"))?;
@@ -1658,51 +1655,6 @@ async fn first_key<S: Server>(s: &mut S) -> Result<Option<Vec<u8>>, Refusal> {
             return Ok(None);
         }
         cursor = next;
-    }
-}
-
-/// The recoverable gate's production answer: core's, through `migrate.admit`.
-fn admit(host: Option<&Host<StoreKind>>, n: u64) -> Result<(), String> {
-    match host {
-        Some(host) => busbar_contract::abi::sdk::store::admit_recoverable(host, n).map_err(|r| {
-            r.text()
-                .unwrap_or("CONFIG: the host refused the recoverable credentials")
-                .to_string()
-        }),
-        None => Err(format!(
-            "CONFIG: this store holds {n} recoverable credentials (SigV4 secret keys) stored in \
-             the clear, and no host was handed to its open to admit them for sealing; nothing \
-             was written"
-        )),
-    }
-}
-
-impl crate::v4::OwnBackend {
-    /// The store's own upgrade on `c`, before `connected()` (module doc).
-    ///
-    /// # Errors
-    /// The refusal's text, its URL secret redacted.
-    pub(crate) async fn migrate(
-        &self,
-        c: &mut crate::resp::Conn,
-        host: Option<Host<StoreKind>>,
-    ) -> Result<(), String> {
-        let proposed = self.0.proposed;
-        let plan = Plan {
-            local: self.0.local,
-            db: self.0.transport.db(),
-            meta: crate::v4::persisted(proposed).to_vec(),
-            import: format!(
-                "{}r:{}:",
-                crate::v4::Prefix(proposed.dataset.0),
-                Hex(&IMPORT_NS.0)
-            ),
-        };
-        let mut gate = move |n: u64| admit(host.as_ref(), n);
-        run(c, &plan, &mut gate)
-            .await
-            .map(drop)
-            .map_err(|refusal| self.0.transport.redact(&refusal.render()))
     }
 }
 
