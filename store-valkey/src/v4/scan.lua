@@ -2,7 +2,7 @@
 -- max items, max bytes, namespace record prefix, raw prefix hex.
 if get(KEYS[1])~=ARGV[1] then return {'corrupt'} end
 local generation=generation(ARGV[3]) or zero
-if ARGV[4]~='' and ARGV[5]~='1' and generation~=ARGV[4] then return {'stale'} end
+if ARGV[4]~='' and ARGV[5]~='1' and generation~=ARGV[4] then return {'stale',generation} end
 local found=keys(ARGV[9]..ARGV[10]..'*'); table.sort(found)
 local out,bytes,count,last,more={},0,0,'',false
 local maxitems,maxbytes=tonumber(ARGV[7]),tonumber(ARGV[8])

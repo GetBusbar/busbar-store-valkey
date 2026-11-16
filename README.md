@@ -110,20 +110,12 @@ older nodes before upgrade. Generic multi-use token checks retain their separate
 
 The server must run `maxmemory-policy noeviction`; the connect step refuses to start otherwise.
 
-It is a `cdylib` that implements busbar's store v3 table (`RecordStore` plus the
-`StoreSlots` additions of the store SDK in
-[`busbar-contract`](https://github.com/GetBusbar/busbar/tree/main/crates/busbar-contract),
-`busbar_contract::abi::sdk::store`) and is loaded in-process by busbar over the memory ABI —
-`dlopen`'d, not spawned as a separate process. The logic crate states the store's one door
-(`store_door!`, `busbar_store_valkey::door`); the cdylib exports it (`export_door!`), and a busbar
-build can LINK the same door (`LinkedRow::of(door)`). Both doors run the same code, and
-[`tests/conformance.rs`](store-valkey-plugin/tests/conformance.rs) proves they behave as one store.
+It is a `cdylib` that implements busbar's MIN-3 store kind (`busbar_plugin_abi::Store`: `read`, `scan`,
+`commit`, `clock` and `info`, plus `Open`) and is loaded in-process by busbar — `dlopen`'d, not spawned as a
+separate process. The logic crate states the store's header (`plugin!`, `busbar_store_valkey::PLUGIN`); the cdylib
+exports it (`export!`), and a busbar build can LINK `&PLUGIN` as a row. Both run the same code.
 
-The store v3 additions are durable in Valkey: every `op_id` write is deduped by a record
-(`busbar:op:*`, kept 24 h) written in the same atomic step as its effect (one server-side script
-for usage, metering and plane append, or `WATCH`/`MULTI`/`EXEC` for conditional records), and the kernel's records (`busbar:records:*`)
-are an additive keyspace beside the v7 ones. The store keeps ledger counts, not money: busbar
-derives money from the counts and its rate card.
+The store is a driver: it keeps neutral records in Valkey, one key per record under `busbar:v4:{<dataset>}:r:<namespace>:<key>` (hex components), and one hash of slot rows per writer under `busbar:v4:{<dataset>}:s:<writer>`. Each op is one script (`src/v4/*.lua`), one atomic native transaction: `commit.lua` is STORE-TRANSACTIONS §2.5 M1 (bind to the dataset, the slot row with its replay, STALE and OPID_CONFLICT, the fences, the time guard, the predicates, one MSET, the generation bump of every mutated namespace). Core owns every domain record, the fences, the retries and the readback; the store knows no writer, epoch, closure or upgrade of its own.
 
 The v6 → v7 upgrade deletes what the deleted store slots kept: on the first connect of a v6
 namespace it removes the money keys (`busbar:cap:*`, `busbar:slice:*`, `busbar:open:*`,
@@ -175,17 +167,30 @@ The engine passes `store.settings` through as this plugin's `open`
 config, mirroring how the Postgres store plugin receives its libpq URL:
 
 ```json
-{ "url": "rediss://:password@valkey.internal:6380/0", "connect_timeout_ms": 10000 }
+{ "url": "rediss://:password@valkey.internal:6380/0", "durability": "local", "input_budget": 67108864 }
 ```
 
 | Setting | Required | Default | Notes |
 |---|---|---|---|
-| `url` | yes | none | A `redis://` or `rediss://` (TLS) connection string (`valkey://` / `valkeys://` read the same): `[user[:password]@]host[:port][/db]`, or a unix-socket URL (`unix://`, `redis+unix://`, `valkey+unix://` `/path?db=N&user=U&pass=P`). TLS is busbar's connector's, always verified against busbar's trust store (`advanced.tls`; list a private CA under `advanced.tls.destinations`). `redis://` (no TLS) is accepted only to a loopback host (BUSBAR-3141), and a password never crosses in clear to any other host (BUSBAR-3146). 1.5.5's `#insecure` is refused, never converted (BUSBAR-3143): remove it, then put the server's CA under `advanced.tls.trust_anchors`, pin its key under `advanced.tls.destinations` with `verify: pin`, or accept the risk with the instance's `insecure_transport: { accept: unverified_tls, reason: "..." }` (TRANSPORT-SECURITY-POLICY). |
-| `connect_timeout_ms` | no | `10000` | Bounds every new connection's dial and handshake (TLS, `AUTH`, `SELECT`) in all, as 1.5.5's driver did. A `null` reads as absent. |
+| `url` | yes | none | A `redis://` or `rediss://` (TLS) connection string (`valkey://` / `valkeys://` read the same): `[user[:password]@]host[:port][/db]`, or a unix-socket URL (`unix://`, `redis+unix://`, `valkey+unix://` `/path?db=N&user=U&pass=P`). The operator may write it as a secret reference; the store always sees the resolved string. The store states what it dials (`rediss://`, `valkeys://`: verified TLS; `redis://`, `valkey://`, the unix forms: no TLS) and busbar judges it like any endpoint of its class: the store has no loopback, unix or plaintext rule of its own. 1.5.5's `#insecure` is refused, never converted (BUSBAR-3143): remove it, then put the server's CA under `advanced.tls.trust_anchors`, pin its key under `advanced.tls.destinations` with `verify: pin`, or accept the risk with the instance's `insecure_transport: { accept: unverified_tls, reason: "..." }` (TRANSPORT-SECURITY-POLICY). |
+| `durability` | no | `local` | `local` requires a server with healthy AOF, `appendfsync always` and no fsync suppression, and the store answers `DUR_LOCAL`; `ephemeral` makes no crash-durable claim. A 1.5.5 bag has none: the store states `local` back. |
+| `input_budget` | no | `67108864` | The most request or reply bytes one entry holds. |
 
-The SDK captures URL passwords while parsing settings, including host-lent secret markers. The
-store retains opaque credentials and sends the SDK's complete sealed RESP `AUTH` command through
-the host wire. Error redaction covers the raw and decoded password spellings.
+`connect_timeout_ms`, a 1.5.x setting, is moved by the store's own `open` to busbar's per-instance limits
+(`limits.connect_timeout_ms`) and dropped from the bag. Every other 1.5.x key the store never read is dropped with
+one report line each. `open` states the canonical bag back (`url`, `durability`, `input_budget`), so a second
+open of it changes nothing.
+
+The URL's password is held in a wiping buffer and written once, into the `AUTH` command; no error text carries it.
+
+## The store's own upgrade
+
+`open` is the migration, on every load path (boot, reload, admin install): it converts the settings bag, then a
+1.5.5 keyspace (detect, ephemeral guard, server fit, lease, preflight, the recoverable-credential gate
+`migrate_admit`, poison, move, convert into the R0 import namespace, verify both ways, record), then binds to the
+dataset its marker names. Current data costs one read. Data written by a newer store is refused R_VERSION; a
+pre-release 1.6.0 format (physical version 1 or 2) is refused with an explanation. A live 1.5.5 writer, or a peer
+holding the lease, is refused R_CONFLICT or waited on, and nothing is written.
 
 ## Differences from 1.5.5
 
@@ -213,8 +218,8 @@ The end-to-end tests boot a REAL `busbar`; they build it from a busbar checkout 
 
 `busbar-store-valkey`, the store logic (and the store's one door registration and its `linked` row,
 so a busbar build can link it), lives in this repository; `busbar-store-valkey-plugin` re-exports it
-as the droppable cdylib. The one busbar crate either names is `busbar-contract` (the plugin contract
-and SDK); the tests also use `busbar-plugin-loader`. Both are git dependencies on
+as the droppable cdylib. The one busbar crate the logic names is `busbar-plugin-abi` (the MIN-3 SDK); the tests use
+`busbar-plugin-test` (the safe test host). Both are git dependencies on
 [GetBusbar/busbar](https://github.com/GetBusbar/busbar) pinned to the rev in field 1 of
 [`.busbar-ref`](.busbar-ref); CI's `pin` job refuses a manifest that names any other rev, a retired
 busbar crate, or a sibling path.

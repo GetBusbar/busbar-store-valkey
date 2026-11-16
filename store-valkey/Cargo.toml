@@ -2,58 +2,45 @@
 [package]
 name = "busbar-store-valkey"
 version = "1.6.0"
-publish.workspace = true  # a first-party plugin crate; shipped linked into busbar or as a signed tarball
 edition.workspace = true
 rust-version.workspace = true
-description = "The Valkey backend for busbar's durable governance store — the shared, multi-node db plugin over a KV data model. Serves the primitive Store door over the host's connector (no socket of its own): RESP2 over up to eight kept connections, one per op in flight."
 license.workspace = true
+publish.workspace = true
+description = "The Valkey store for busbar's kind:store plugin family, on the MIN-3 SDK: neutral read, scan and commit primitives over a Valkey server the host dials (RESP2, one atomic script per op)."
 
 [lints]
 workspace = true
 
 [lib]
-# rlib: The primitive backend and its native Store door (`door`, the row a
-# busbar build that links this crate registers). The sibling `busbar-store-valkey-plugin` cdylib
-# exports the same `door` as the dropped-in door. One source, both doors (DECISIONS #2 rule (1)).
+# rlib only: the logic and `PLUGIN`. A build that LINKS this crate registers `&PLUGIN` as its row (no
+# symbol is exported from here); the dropped-in cdylib is `busbar-store-valkey-plugin` (same repo),
+# which exports the same header as `busbar_plugin` (`export!`).
 crate-type = ["rlib"]
 
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-abi (the MIN-3 SDK) and nothing else;
+# third-party crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
-getrandom = { workspace = true }
-# The ONE busbar crate a plugin names (#40: contract only; DECISIONS #84 merged the plugin SDK into it
-# as `busbar_contract::abi::sdk`). Pinned by git rev to the busbar commit in `.busbar-ref`; a busbar
-# build that links this crate `[patch]`es the busbar git source to its own tree, so ONE copy of the
-# contract links.
-busbar-contract = { workspace = true }
+busbar-plugin-abi = { workspace = true }
 # NO RESP CLIENT AND NO TLS STACK: the store speaks RESP2 itself (`src/resp.rs`) over the HOST'S
-# CONNECTOR (THE DESIGN, connections; ARCHITECT rulings 2026-10-03 on Q-L14-1 / Q-L16-2): every op is
-# one connection the host dials, secures and wakes; the plugin image holds no socket.
+# CONNECTOR: every op is one connection the host dials, secures and wakes; the plugin image holds no socket.
 serde_json = { workspace = true }
-# Serialization for settings and retained native bootstrap control.
+# The 1.5.5 rows the conversion reads are JSON documents.
 serde = { workspace = true }
 # The upstream driver's URL reading (1.5.5 parsed the store's URL with it): pure parsing, no socket.
 url = { workspace = true }
-zeroize = { workspace = true }
-# The RDB parser: the MattJackson/valkey-rdb-tools fork of nmvk/valkey-rdb-tools (not on crates.io) at a
-# pinned revision, carrying the strict profile, aggregate budgets and zeroized buffers (dependency
-# ladder S2 / F9; admitted by busbar fleet/deps.toml [git-sources.rdb-parser]).
-rdb-parser = { git = "https://github.com/MattJackson/valkey-rdb-tools", rev = "1e6e453b4cc1e4977d688a93b0fb1226c6b58c24" }
-# Lower-case hex of binary key components and the historical decoder (ladder S22).
-hex = { workspace = true }
-# URL userinfo percent-decoding (ladder S21).
+# URL userinfo percent-decoding.
 percent-encoding = { workspace = true }
+# Passwords, stored values and request bytes are wiped when they are dropped.
+zeroize = { workspace = true }
+# Lower-case hex of binary key components.
+hex = { workspace = true }
+# The chained digest of the rows a conversion writes (the conversion's own verification).
+sha2 = { workspace = true }
 
 [dev-dependencies]
-# The live tests open the store the way the host does: its door through the loader (`load_linked`,
-# `LoadedPersistence`), over the loader's test connection table with a
-# runtime for asynchronous primitive calls. The upstream RESP client verifies what landed in Valkey
-# INDEPENDENTLY of the store (tests only; never in the shipped image).
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
-busbar-core-connector = { workspace = true }
-foldhash = { workspace = true }
-tokio = { workspace = true, features = ["rt"] }
+jsonschema = { workspace = true }
+# The safe test host (rule 1b: the only busbar dev-dependency).
+busbar-plugin-test = { workspace = true }
+# The live-script tests spawn a disposable valkey-server (`test-support/server.rs`) and read what landed in
+# it INDEPENDENTLY of the store, with the upstream RESP client (tests only; never in the shipped image).
 redis = { workspace = true }
-# The TLS proxy the TLS test puts in front of the live server (a self-signed CA), test-only.
-rustls = { workspace = true }
-rustls-pki-types = { workspace = true }
-rcgen = { workspace = true }
-busbar-contract = { workspace = true, features = ["test-seal"] }

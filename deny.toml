@@ -5,6 +5,9 @@
 # dependency-policy exceptions listed below.
 [graph]
 all-features = false
+# IF §15.0: dev-only crates are outside the judged graph; rule 11 proves separately that nothing
+# dev-only reaches the shipped artifact.
+exclude-dev = true
 
 [advisories]
 version = 2
@@ -221,16 +224,8 @@ skip = [
     { crate = "getrandom@0.2.17", reason = "busbar's own lock holds this duplicate" },
     { crate = "getrandom@0.3.4", reason = "busbar's own lock holds this duplicate" },
     { crate = "getrandom@0.4.3", reason = "busbar's own lock holds this duplicate" },
-    { crate = "hashbrown@0.16.1", reason = "busbar's own lock holds this duplicate" },
-    { crate = "hashbrown@0.17.1", reason = "busbar's own lock holds this duplicate" },
-    { crate = "nom@7.1.3", reason = "busbar's own lock holds this duplicate" },
-    { crate = "nom@8.0.0", reason = "busbar's own lock holds this duplicate" },
     { crate = "r-efi@5.3.0", reason = "busbar's own lock holds this duplicate" },
     { crate = "r-efi@6.0.0", reason = "busbar's own lock holds this duplicate" },
-    { crate = "rand@0.10.2", reason = "busbar's own lock holds this duplicate" },
-    { crate = "rand@0.9.5", reason = "busbar's own lock holds this duplicate" },
-    { crate = "rand_core@0.10.1", reason = "busbar's own lock holds this duplicate" },
-    { crate = "rand_core@0.9.5", reason = "busbar's own lock holds this duplicate" },
     { crate = "sha2@0.10.9", reason = "busbar's own lock holds this duplicate" },
     { crate = "sha2@0.11.1", reason = "busbar's own lock holds this duplicate" },
     { crate = "syn@2.0.117", reason = "busbar's own lock holds this duplicate" },
@@ -243,4 +238,4 @@ skip = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/GetBusbar/busbar", "https://github.com/MattJackson/aws-lc-sys", "https://github.com/MattJackson/jobserver-rs", "https://github.com/MattJackson/dunce", "https://github.com/MattJackson/fs_extra", "https://github.com/MattJackson/h2", "https://github.com/MattJackson/serde-saphyr", "https://github.com/MattJackson/granit-parser", "https://github.com/MattJackson/sonic-rs", "https://github.com/MattJackson/olpc-cjson", "https://github.com/MattJackson/valkey-rdb-tools"]
+allow-git = ["https://github.com/GetBusbar/busbar", "https://github.com/MattJackson/serde-saphyr", "https://github.com/MattJackson/granit-parser", "https://github.com/MattJackson/sonic-rs", "https://github.com/MattJackson/olpc-cjson"]

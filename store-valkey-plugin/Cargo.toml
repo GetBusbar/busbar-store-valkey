@@ -2,48 +2,35 @@
 [package]
 name = "busbar-store-valkey-plugin"
 version = "1.6.0"
-publish.workspace = true  # first-party store plugin cdylib, shipped as a packed/signed tarball, not to crates.io
 edition.workspace = true
 rust-version.workspace = true
-description = "The Valkey store as a droppable busbar plugin — a cdylib exporting the store C ABI. Drop it in the plugins folder and set store.module: valkey. One Valkey behind a fleet of busbar nodes means shared virtual keys, budgets, usage, and audit across the cluster."
 license.workspace = true
+publish.workspace = true
+description = "First-party signed kind:store plugin cdylib: the Valkey store, packaged as a droppable busbar plugin. Drop the signed tarball into plugins/ and set store.module: valkey. One Valkey behind a fleet of busbar nodes means shared virtual keys, budgets, usage, and audit across the cluster."
 
 [lints]
 workspace = true
 
 [lib]
-# cdylib: the DROPPED-IN door (a signed tarball in `plugins/`). `rlib` is REQUIRED for `cargo test` to
-# emit the cdylib artifact AT ALL: with `cdylib` only, cargo builds a trivial "0 tests" harness for
-# this package under `cargo test` and never produces the .dylib/.so, so the over-the-ABI tests find
-# nothing.
+# cdylib: the DROPPED-IN image, exporting `busbar_plugin`.
+# rlib: what the tests link.
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# THE DROPPED-IN EXPORT: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in
+# cdylib may export it (compiled in = dropped in, one table: a busbar build that links this crate as a
+# row must carry no export symbol). OFF by default; the dropped-in artifact is the release lib of this
+# package with `--features dropped-in`, produced in its own CI step with no dev units (IF §14, §15.11).
+dropped-in = []
+
 [dependencies]
-# THE STORE, same repo. Its `store_door!` is the store's door; this crate only exports that door
-# as a loadable library.
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-store-valkey = { path = "../store-valkey" }
-# `export_door!`. Same pinned rev as the logic crate's, so one busbar source resolves.
-busbar-contract = { workspace = true }
+busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
-# The conformance and end-to-end tests load the built cdylib over the REAL loader (sign, pack, scan,
-# open) and the linked row through the same registry — dev-only, never in the shipped artifact. Same
-# pinned rev as the logic crate's busbar-contract, so one busbar source resolves.
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
-url = { workspace = true }
-rustls = { workspace = true }
-rustls-pki-types = { workspace = true }
-rcgen = { workspace = true }
-serde_json = { workspace = true }
-# Drives neutral persistence calls to completion; the kernel store kit runs on a multi-thread runtime.
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
-# The tests read raw Valkey row bytes
-# directly (bypassing busbar-store-valkey's own store impl too) — same version as the logic crate.
-redis = { workspace = true, features = ["tls-rustls"] }
-# The real host connector and TCP carrier used by both-door integration tests.
-busbar-core-connector = { workspace = true }
-foldhash = { workspace = true }
-busbar-contract = { workspace = true, features = ["test-seal"] }
-# The kernel's store kit (`store_kit`, `test-support`): Startup conformance at the pinned core.
-busbar-kernel = { workspace = true, features = ["test-support"] }
-async-trait = { workspace = true }
+# The conformance suites (IF §14) and the R131 scan: the only busbar dev-dependency (rule 1b).
+busbar-plugin-test = { workspace = true }
+
+[package.metadata.busbar.test-artifacts]
+cdylib = ["BUSBAR_PLUGIN_CDYLIB"]

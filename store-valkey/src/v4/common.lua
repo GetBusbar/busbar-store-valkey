@@ -55,28 +55,11 @@ local function keys(pattern)
     until cursor=='0'
     return out
 end
--- No key matches `pattern` except, when `kept` is given, keys that start with `kept`.
-local function empty(pattern,kept)
-    local cursor='0'
-    repeat
-        local page=redis.call('SCAN',cursor,'MATCH',pattern,'COUNT',1000); cursor=page[1]
-        for _,k in ipairs(page[2]) do if not kept or string.sub(k,1,#kept)~=kept then return false end end
-    until cursor=='0'
-    return true
-end
 local function now()
     local n=dec64(redis.call('TIME')[1]); if not n then error('V4_CORRUPT') end; return n
 end
 local function permits(n,lower,upper)
     return (lower=='' or cmp(n,lower)>=0) and (upper=='' or cmp(n,upper)<0)
-end
-local function dataset(v,id)
-    return v and #v==32 and string.sub(v,1,8)=='BSD1'..string.rep(string.char(0),4)
-        and string.sub(v,9,24)==id and string.sub(v,25,32)~=zero
-end
-local function writer(v)
-    return v and #v==24 and string.sub(v,1,8)=='BSW1'..string.rep(string.char(0),4)
-        and string.sub(v,17,24)~=zero and cmp(string.sub(v,9,16),string.sub(v,17,24))<=0
 end
 local function frame(s)
     local n=#s; local t={}

@@ -1,0 +1,760 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE KIND IMPL: the Valkey store on the store kind (`busbar_plugin_abi::Store`, IF §8.1). A store is a driver:
+//! it runs the backend protocol and reports facts. Core owns candidates, fences, retries and readback.
+//!
+//! Every op is one connection the host dials, secures, pools and times out (`need::open`), and one `EVALSHA` of a
+//! per-op script (`v4/*.lua`) that is one atomic native transaction: `read.lua` (also the clock), `scan.lua` and
+//! `commit.lua` (STORE-TRANSACTIONS §2.5 M1: bind, slot row, fences, time guard, predicates, one MSET, generation
+//! bump). The store decodes no control record and knows no writer, epoch, closure or upgrade.
+//!
+//! `open` is the store's own upgrade (round 31): settings conversion (`settings`), then the 1.5.5 keyspace
+//! conversion over the same connection (`migrate`, behind the recoverable gate `h.migrate_admit`), then the bind
+//! to the dataset the marker names (`connect.lua`).
+
+use crate::meta;
+use crate::resp::{cmd, Args, Conn, RedisError};
+use crate::target::Target;
+use crate::wire::Wire;
+use crate::Hex;
+use busbar_plugin_abi::fail::{failed, refused, Fail};
+use busbar_plugin_abi::host::{Hash, Host, HostExt};
+use busbar_plugin_abi::kinds::store::plumbing::{self as slot, CommitErr, CommitSlot, Cond, Mut};
+use busbar_plugin_abi::need::need::{self, Opened, Tls};
+use busbar_plugin_abi::need::ChainBytes;
+use busbar_plugin_abi::need::{egress, TrustHandle};
+use busbar_plugin_abi::records::{Out, Rec, RecErr, Records, Reply, Writer};
+use busbar_plugin_abi::{store as wire, Store};
+use std::collections::BTreeSet;
+use std::sync::{Mutex, OnceLock};
+
+/// The native marker's key.
+pub(crate) const META: &str = "busbar:v4:metadata";
+
+/// Connections whose AUTH and SELECT the store remembers (the host pools the sockets; IF §6.1 round 19).
+const KNOWN_CONNECTIONS: usize = 64;
+
+/// One per-op script's whole source, spelled at compile time: the common functions, then the script. It is
+/// sent to the server once per process with `SCRIPT LOAD` (again only after a `NOSCRIPT`), and every op sends
+/// `EVALSHA` of the SHA1 the server returned.
+pub(crate) struct Script {
+    body: &'static str,
+    sha: OnceLock<[u8; SHA_LEN]>,
+}
+/// A script SHA1 in hex, as `SCRIPT LOAD` answers it and `EVALSHA` takes it.
+pub(crate) const SHA_LEN: usize = 40;
+/// A script could not be loaded (or the server lost it twice in one op): nothing ran.
+pub(crate) const SCRIPT_UNAVAILABLE: &str = "V4_SCRIPT_UNAVAILABLE";
+
+impl Script {
+    /// This script's SHA: the one this process already loaded, or a `SCRIPT LOAD` of the body when none is
+    /// kept yet or on `reload` (the server answered `NOSCRIPT`). The answer must be 40 hex digits and, once
+    /// kept, never changes: it is the SHA1 of a constant body.
+    async fn sha(&self, c: &mut Conn, reload: bool) -> Result<[u8; SHA_LEN], RedisError> {
+        if let (false, Some(sha)) = (reload, self.sha.get()) {
+            return Ok(*sha);
+        }
+        let unavailable = || RedisError::refused(SCRIPT_UNAVAILABLE);
+        let mut load = cmd("SCRIPT");
+        load.arg("LOAD").arg(self.body);
+        let sha = c
+            .query_in_place(&load, |answer| match answer {
+                [sha] => <[u8; SHA_LEN]>::try_from(*sha).ok(),
+                _ => None,
+            })
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?;
+        if !sha.iter().all(u8::is_ascii_hexdigit) || *self.sha.get_or_init(|| sha) != sha {
+            return Err(unavailable());
+        }
+        Ok(sha)
+    }
+}
+
+/// Send `EVALSHA` of `script` over `args` and read the reply in place with `read`. A `NOSCRIPT` answer means
+/// nothing ran: load once more and retry once; a second `NOSCRIPT` is [`SCRIPT_UNAVAILABLE`].
+pub(crate) async fn run_script<R>(
+    c: &mut Conn,
+    script: &Script,
+    args: &Args,
+    read: impl FnOnce(&[&[u8]]) -> R,
+) -> Result<R, RedisError> {
+    let unavailable = || RedisError::refused(SCRIPT_UNAVAILABLE);
+    let mut read = Some(read);
+    let mut reload = false;
+    loop {
+        let sha = script.sha(c, reload).await?;
+        let mut command = cmd("EVALSHA");
+        command.arg(&sha[..]).arg(1).arg(META).arg(args);
+        match c
+            .query_in_place(&command, |answer| read.take().map(|read| read(answer)))
+            .await
+        {
+            Err(e) if e.is_noscript() => {
+                if reload {
+                    return Err(unavailable());
+                }
+                reload = true;
+            }
+            Err(e) => return Err(e),
+            Ok(Some(r)) => return Ok(r),
+            Ok(None) => return Err(unavailable()),
+        }
+    }
+}
+
+macro_rules! script {
+    ($file:literal) => {
+        Script {
+            body: concat!(include_str!("v4/common.lua"), "\n", include_str!($file)),
+            sha: OnceLock::new(),
+        }
+    };
+}
+
+pub(crate) static EVAL_CONNECT: Script = script!("v4/connect.lua");
+pub(crate) static EVAL_READ: Script = script!("v4/read.lua");
+pub(crate) static EVAL_SCAN: Script = script!("v4/scan.lua");
+pub(crate) static EVAL_COMMIT: Script = script!("v4/commit.lua");
+
+/// The dataset's key prefix, `busbar:v4:{<dataset hex>}:`, written where it is used.
+#[derive(Clone, Copy)]
+pub(crate) struct Prefix(pub(crate) [u8; 16]);
+
+impl std::fmt::Display for Prefix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "busbar:v4:{{{}}}:", Hex(&self.0))
+    }
+}
+
+/// The length of a record prefix, `<prefix>r:<namespace hex>:`.
+pub(crate) const RECORD_PREFIX_LEN: usize =
+    "busbar:v4:{".len() + 32 + "}:".len() + "r:".len() + 32 + 1;
+
+pub(crate) fn invalid(text: &'static str) -> Fail {
+    Fail::refused_because(refused::R_INVALID, text)
+}
+
+pub(crate) fn unavailable(text: impl Into<std::borrow::Cow<'static, str>>) -> Fail {
+    Fail::failed_because(failed::F_UNAVAILABLE, text)
+}
+
+pub(crate) fn corrupt() -> Fail {
+    Fail::failed_because(
+        failed::F_INTERNAL,
+        "the valkey store's data is inconsistent with its format",
+    )
+}
+
+/// A script's failure as the answer core resolves: only these deliberate script errors precede the
+/// publication instruction; anything else means the commit is unevaluated or unknown (core resolves it by
+/// readback), which is FAILED.
+pub(crate) fn fault(error: &RedisError, op: &str) -> Fail {
+    if error.mentions("V4_CORRUPT") {
+        corrupt()
+    } else if error.mentions("V4_RESOURCE") {
+        invalid("the request exceeds a bound of the valkey store")
+    } else if error.mentions(SCRIPT_UNAVAILABLE) || error.is_noscript() {
+        // The script never ran, so even a commit had no effect.
+        crate::cold::unavailable_in(op, &"the store's script is unavailable on the server")
+    } else {
+        crate::cold::unavailable_in(op, error)
+    }
+}
+
+/// A time guard's two bounds, little-endian, empty where absent.
+fn guard(args: &mut Args, time: &wire::TimeGuard) -> Result<(), Fail> {
+    if time.flags & !(wire::TIME_NOT_BEFORE | wire::TIME_BEFORE) != 0 {
+        return Err(RecErr::Size.into());
+    }
+    let not_before =
+        (time.flags & wire::TIME_NOT_BEFORE != 0).then(|| time.not_before.to_le_bytes());
+    let before = (time.flags & wire::TIME_BEFORE != 0).then(|| time.before.to_le_bytes());
+    args.bulk(not_before.as_ref().map_or(&[][..], |v| &v[..]));
+    args.bulk(before.as_ref().map_or(&[][..], |v| &v[..]));
+    Ok(())
+}
+
+/// The next record, skipping the generic `METRIC` records any request may carry.
+fn next<'a>(recs: &mut Records<'a>) -> Result<Option<Rec<'a>>, Fail> {
+    loop {
+        match recs.next_rec() {
+            None => return Ok(None),
+            Some(Err(e)) => return Err(e.into()),
+            Some(Ok(rec)) if rec.tag == busbar_plugin_abi::records::tag::METRIC => {}
+            Some(Ok(rec)) => return Ok(Some(rec)),
+        }
+    }
+}
+
+/// The next record, which must carry `want`.
+fn one<'a>(recs: &mut Records<'a>, want: u16) -> Result<Rec<'a>, Fail> {
+    let rec = next(recs)?.ok_or(RecErr::Truncated)?;
+    if rec.tag == want {
+        Ok(rec)
+    } else {
+        Err(RecErr::Unknown(rec.tag).into())
+    }
+}
+
+/// `u64` from the script's 8-byte little-endian time.
+fn seconds(bytes: &[u8]) -> Result<u64, Fail> {
+    Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| corrupt())?))
+}
+
+fn take<'a>(input: &mut &'a [u8], count: usize) -> Result<&'a [u8], Fail> {
+    let value = input.get(..count).ok_or_else(corrupt)?;
+    *input = &input[count..];
+    Ok(value)
+}
+
+fn framed<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], Fail> {
+    let count = u32::from_le_bytes(take(input, 4)?.try_into().map_err(|_| corrupt())?);
+    take(input, usize::try_from(count).map_err(|_| corrupt())?)
+}
+
+/// One instance: its target, the dataset its marker names and the connections it has already set up.
+pub struct ValkeyStore {
+    pub(crate) target: Target,
+    pub(crate) local: bool,
+    /// The most request or reply bytes one entry holds.
+    pub(crate) budget: usize,
+    /// The opened dataset's facts (`info`).
+    pub(crate) info: wire::InfoRec,
+    /// The marker's exact bytes: every script binds to them (M1 step 1).
+    pub(crate) marker: [u8; meta::ENCODED_SIZE],
+    /// The canonical bag `open` converted an older one to, and the core fragments it held.
+    pub(crate) canonical: Option<Vec<u8>>,
+    pub(crate) core_cfg: Vec<(u32, &'static str, Vec<u8>)>,
+    /// Pooled-connection ids whose AUTH and SELECT already ran (IF §6.1 round 19: the plugin keeps what the
+    /// server tied to a pooled socket, keyed by the id the host answers).
+    pub(crate) ready: Mutex<BTreeSet<u64>>,
+}
+
+impl std::fmt::Debug for ValkeyStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValkeyStore")
+            .field("target", &self.target)
+            .field("local", &self.local)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Dial one connection to `target` and make it ready (AUTH, SELECT) unless the host handed back a pooled one
+/// this store already set up. The failure is a fixed sentence, never a byte that crossed the connection.
+pub(crate) async fn dial(
+    target: &Target,
+    ready: &Mutex<BTreeSet<u64>>,
+    budget: usize,
+) -> Result<Conn, Fail> {
+    let tls = if target.tls {
+        Tls::Required {
+            sni: &target.host,
+            alpn: &[],
+            trust: TrustHandle::NONE,
+        }
+    } else {
+        Tls::None
+    };
+    let Opened {
+        conn,
+        reused,
+        pooled,
+        ..
+    } = need::open(&target.addr, tls, egress::OPERATOR_INFRASTRUCTURE)
+        .await
+        .map_err(Fail::from)?;
+    let known = reused && ready.lock().is_ok_and(|known| known.contains(&pooled));
+    let mut c = Conn::new(Wire::new(conn, pooled));
+    c.reply_budget(budget);
+    if !known {
+        if let Err(e) = handshake(target, &mut c).await {
+            c.wire().discard();
+            c.into_wire().close().await;
+            return Err(crate::cold::unavailable_in("connect", &e));
+        }
+    }
+    Ok(c)
+}
+
+async fn handshake(target: &Target, c: &mut Conn) -> Result<(), RedisError> {
+    if let Some((user, pass)) = &target.auth {
+        c.authenticate(pass, user.as_deref()).await?;
+    }
+    if target.db != 0 {
+        cmd("SELECT").arg(target.db).exec(c).await?;
+    }
+    Ok(())
+}
+
+impl ValkeyStore {
+    /// One ready connection for one op.
+    async fn conn(&self) -> Result<Conn, Fail> {
+        dial(&self.target, &self.ready, self.budget).await
+    }
+
+    /// The op is done with the connection: pooled when it ended clean, closed when it did not.
+    pub(crate) async fn finish(&self, mut c: Conn) {
+        c.settle();
+        let wire = c.into_wire();
+        if let Ok(mut known) = self.ready.lock() {
+            if wire.is_clean() {
+                if known.len() >= KNOWN_CONNECTIONS {
+                    known.pop_first();
+                }
+                known.insert(wire.pooled());
+            } else {
+                known.remove(&wire.pooled());
+            }
+        }
+        wire.close().await;
+    }
+
+    fn admit(&self, request: &[u8]) -> Result<(), Fail> {
+        if request.len() > self.budget {
+            return Err(invalid("request exceeds the configured input_budget"));
+        }
+        Ok(())
+    }
+
+    fn bind(&self, dataset: [u8; 16]) -> Result<(), Fail> {
+        if dataset == self.info.dataset {
+            Ok(())
+        } else {
+            Err(invalid(
+                "request names a dataset this instance did not open",
+            ))
+        }
+    }
+
+    fn base(&self) -> Prefix {
+        Prefix(self.info.dataset)
+    }
+
+    fn observation(&self, bytes: &[u8]) -> Result<u64, Fail> {
+        seconds(bytes)
+    }
+
+    /// The `read` request as the script's arguments: the marker, the guard, one physical address per ADDRESS.
+    fn read_args(&self, req: &[u8]) -> Result<(Args, usize), Fail> {
+        self.admit(req)?;
+        let mut recs = Records::new(req);
+        let head = one(&mut recs, wire::tag::READ_HEAD)?.pod::<wire::ReadHead>()?;
+        self.bind(head.dataset)?;
+        let base = self.base();
+        let mut args = Args::new();
+        args.bulk(&self.marker);
+        guard(&mut args, &head.guard)?;
+        let mut count = 0;
+        while let Some(rec) = next(&mut recs)? {
+            if rec.tag != wire::tag::ADDRESS {
+                return Err(RecErr::Unknown(rec.tag).into());
+            }
+            let (address, key) = rec.pod_tail::<wire::AddressRec>()?;
+            args.bulk_fmt(format_args!(
+                "{base}r:{}:{}",
+                Hex(&address.namespace),
+                Hex(key)
+            ));
+            count += 1;
+        }
+        Ok((args, count))
+    }
+
+    /// The `scan` request as the script's arguments.
+    fn scan_args(&self, req: &[u8]) -> Result<(Args, [u8; 16]), Fail> {
+        self.admit(req)?;
+        let mut recs = Records::new(req);
+        let head = one(&mut recs, wire::tag::SCAN_HEAD)?.pod::<wire::ScanHead>()?;
+        let prefix = one(&mut recs, wire::tag::SCAN_PREFIX)?.body;
+        let after = if head.flags & wire::SCAN_FLAG_AFTER != 0 {
+            Some(one(&mut recs, wire::tag::SCAN_AFTER)?.body)
+        } else {
+            None
+        };
+        if let Some(rec) = next(&mut recs)? {
+            return Err(RecErr::Unknown(rec.tag).into());
+        }
+        if head.flags
+            & !(wire::SCAN_FLAG_AFTER | wire::SCAN_FLAG_GENERATION | wire::SCAN_FLAG_ALLOW_CHANGE)
+            != 0
+        {
+            return Err(RecErr::Size.into());
+        }
+        self.bind(head.dataset)?;
+        let allow_change = head.flags & wire::SCAN_FLAG_ALLOW_CHANGE != 0;
+        let pinned = head.flags & wire::SCAN_FLAG_GENERATION != 0;
+        if head.max_rows == 0
+            || head.max_bytes == 0
+            || (!allow_change && after.is_some() && !pinned)
+        {
+            return Err(invalid(
+                "a scan needs a nonzero page and, when continued, the generation it started at",
+            ));
+        }
+        let base = self.base();
+        let ns = head.namespace;
+        let mut args = Args::new();
+        args.bulk(&self.marker);
+        args.bulk_fmt(format_args!("{base}"));
+        args.bulk_fmt(format_args!(
+            "{base}r:{}:{}",
+            Hex(&wire::GENERATION_NS),
+            Hex(&ns)
+        ));
+        let generation = pinned.then(|| head.generation.to_le_bytes());
+        args.bulk(generation.as_ref().map_or(&[][..], |v| &v[..]));
+        args.bulk(if allow_change { b"1" } else { b"0" });
+        match after {
+            Some(after) => args.bulk_fmt(format_args!("{}", Hex(after))),
+            None => args.bulk(b""),
+        }
+        args.arg(head.max_rows);
+        args.arg(head.max_bytes);
+        args.bulk_fmt(format_args!("{base}r:{}:", Hex(&ns)));
+        args.bulk_fmt(format_args!("{}", Hex(prefix)));
+        args.bulk(if after.is_some() { b"1" } else { b"0" });
+        Ok((args, ns))
+    }
+
+    /// One FENCE or PREDICATE as its physical address and expected bytes.
+    fn condition(&self, args: &mut Args, c: &Cond<'_>) -> Result<(), Fail> {
+        let base = self.base();
+        args.bulk_fmt(format_args!("{base}r:{}:{}", Hex(&c.namespace), Hex(c.key)));
+        match c.tag {
+            wire::PREDICATE_ABSENT => args.bulk(&[0]),
+            wire::PREDICATE_EXACT => args.bulk_parts(&[&[1], c.expected]),
+            _ => return Err(RecErr::Size.into()),
+        }
+        Ok(())
+    }
+
+    /// The `commit` request as the script's arguments (the layout `commit.lua` states).
+    fn commit_args(&self, req: &[u8], fingerprint: &[u8; 32]) -> Result<Args, Fail> {
+        self.admit(req)?;
+        let c = slot::decode_commit(Records::new(req)).map_err(|e| match e {
+            CommitErr::Fault(e) => Fail::from(e),
+            CommitErr::Refused => invalid(
+                "a commit names a slot below 65,536 with a sequence of 1 or more, or the self-fenced \
+                 slot with 0",
+            ),
+        })?;
+        if c.head.codec != wire::CODEC_VERSION {
+            return Err(invalid(
+                "a commit names a candidate codec this store does not read",
+            ));
+        }
+        // M1 step 1: bind to the opened dataset (the slot fields were validated by the decode).
+        self.bind(c.head.id.dataset)?;
+        let base = self.base();
+        let (field, seq) = match c.head.slot {
+            CommitSlot::Slotted { slot, seq } => (slot, seq),
+            CommitSlot::SelfFenced => (wire::SLOT_SELF_FENCED, 0),
+        };
+        let mut args = Args::new();
+        args.bulk(&self.marker);
+        args.bulk_fmt(format_args!("{base}"));
+        args.bulk_fmt(format_args!("{base}s:{}", Hex(&c.head.id.writer)));
+        args.bulk(fingerprint);
+        // The slot field is canonical decimal (the script checks it); a self-fenced send names 4294967295.
+        args.arg(field);
+        args.bulk(&seq.to_le_bytes());
+        guard(&mut args, &c.head.guard)?;
+        args.bulk_fmt(format_args!("{base}r:{}:", Hex(&wire::GENERATION_NS)));
+        args.arg(c.head.fences.len());
+        for fence in &c.head.fences {
+            self.condition(&mut args, fence)?;
+        }
+        args.arg(c.predicates.len());
+        for predicate in &c.predicates {
+            self.condition(&mut args, predicate)?;
+        }
+        args.arg(c.mutations.len());
+        for m in &c.mutations {
+            self.mutation(&mut args, m)?;
+        }
+        Ok(args)
+    }
+
+    fn mutation(&self, args: &mut Args, m: &Mut<'_>) -> Result<(), Fail> {
+        let base = self.base();
+        let ns = m.namespace;
+        match m.tag {
+            wire::MUTATION_PUT => {
+                args.bulk(b"put");
+                args.bulk_fmt(format_args!("{base}r:{}:{}", Hex(&ns), Hex(m.key)));
+                args.bulk(m.value);
+            }
+            wire::MUTATION_DELETE => {
+                args.bulk(b"delete");
+                args.bulk_fmt(format_args!("{base}r:{}:{}", Hex(&ns), Hex(m.key)));
+                args.bulk(b"");
+            }
+            wire::MUTATION_DELETE_RANGE if ns == wire::SLOT_NS => {
+                // G1: the store's per-writer delete of every slot row (the decode guarantees a 16-byte writer).
+                args.bulk(b"close");
+                args.bulk_fmt(format_args!("{base}s:{}", Hex(m.key)));
+                args.bulk(b"");
+            }
+            wire::MUTATION_DELETE_RANGE => {
+                let bytes = usize::try_from(m.exact_length)
+                    .ok()
+                    .and_then(|n| n.checked_mul(2))
+                    .and_then(|n| n.checked_add(RECORD_PREFIX_LEN))
+                    .ok_or_else(|| invalid("a range names a key length no key can have"))?;
+                args.bulk(b"range");
+                args.bulk_fmt(format_args!("{base}r:{}:{}", Hex(&ns), Hex(m.key)));
+                args.arg(bytes);
+            }
+            _ => return Err(RecErr::Size.into()),
+        }
+        args.bulk_fmt(format_args!("{}", Hex(&ns)));
+        Ok(())
+    }
+
+    /// Run one script on a fresh connection and give the connection back.
+    async fn eval<R>(
+        &self,
+        script: &Script,
+        args: &Args,
+        op: &str,
+        read: impl FnOnce(&[&[u8]]) -> Result<R, Fail>,
+    ) -> Result<R, Fail> {
+        let mut c = self.conn().await?;
+        let out = run_script(&mut c, script, args, read).await;
+        self.finish(c).await;
+        out.map_err(|e| fault(&e, op))?
+    }
+}
+
+impl ValkeyStore {
+    /// `read.lua`'s answer as READ_DONE then one VALUE per address, in request order.
+    fn read_answer(&self, rows: &[&[u8]], count: usize, reply: &mut Reply) -> Result<(), Fail> {
+        let authority = self.info.clock_authority;
+        let done = |code, time: &[u8]| -> Result<wire::ReadDone, Fail> {
+            Ok(wire::ReadDone {
+                code,
+                _r: 0,
+                observed_at: self.observation(time)?,
+                authority,
+            })
+        };
+        match rows {
+            [tag, time] if *tag == b"time" => {
+                reply.put_pod(
+                    wire::tag::READ_DONE,
+                    &done(wire::READ_TIME_GUARD_FAILED, time)?,
+                )?;
+            }
+            [tag, time, bytes] if *tag == b"values" => {
+                reply.put_pod(wire::tag::READ_DONE, &done(wire::READ_VALUES, time)?)?;
+                let mut input: &[u8] = bytes;
+                for _ in 0..count {
+                    match take(&mut input, 1)?[0] {
+                        0 => {
+                            reply.put_pod(wire::tag::VALUE, &wire::ValueRec { found: 0, _r: 0 })?
+                        }
+                        1 => reply.put_pod_tail(
+                            wire::tag::VALUE,
+                            &wire::ValueRec { found: 1, _r: 0 },
+                            framed(&mut input)?,
+                        )?,
+                        _ => return Err(corrupt()),
+                    }
+                }
+                if !input.is_empty() {
+                    return Err(corrupt());
+                }
+            }
+            _ => return Err(corrupt()),
+        }
+        Ok(())
+    }
+
+    /// `scan.lua`'s answer as SCAN_DONE, ROW* and NEXT when more remain.
+    fn scan_answer(&self, rows: &[&[u8]], reply: &mut Reply) -> Result<(), Fail> {
+        match rows {
+            [tag, generation, bytes, next, more] if *tag == b"page" => {
+                let more = match *more {
+                    b"0" if next.is_empty() => false,
+                    b"1" => true,
+                    _ => return Err(corrupt()),
+                };
+                reply.put_pod(
+                    wire::tag::SCAN_DONE,
+                    &wire::ScanDone {
+                        code: wire::SCAN_PAGE,
+                        continuation: if more {
+                            wire::SCAN_CONTINUE
+                        } else {
+                            wire::SCAN_EXHAUSTED
+                        },
+                        generation: seconds(generation)?,
+                    },
+                )?;
+                let mut input: &[u8] = bytes;
+                let mut row = Vec::new();
+                while !input.is_empty() {
+                    let key = framed(&mut input)?;
+                    let value = framed(&mut input)?;
+                    let head = wire::RowRec {
+                        key_len: u32::try_from(key.len()).map_err(|_| corrupt())?,
+                        _r: 0,
+                    };
+                    // One body buffer, reused for every row of the page.
+                    row.clear();
+                    row.extend_from_slice(key);
+                    row.extend_from_slice(value);
+                    reply.put_pod_tail(wire::tag::ROW, &head, &row)?;
+                }
+                if more {
+                    reply.put(wire::tag::NEXT, next)?;
+                }
+            }
+            [tag, generation] if *tag == b"stale" => {
+                reply.put_pod(
+                    wire::tag::SCAN_DONE,
+                    &wire::ScanDone {
+                        code: wire::SCAN_STALE,
+                        continuation: wire::SCAN_EXHAUSTED,
+                        generation: seconds(generation)?,
+                    },
+                )?;
+            }
+            [tag] if *tag == b"refused" => {
+                return Err(invalid("one row is larger than the scan's max_bytes"))
+            }
+            _ => return Err(corrupt()),
+        }
+        Ok(())
+    }
+
+    /// `commit.lua`'s answer as one COMMITTED record (no RESULT, N5).
+    fn commit_answer(&self, rows: &[&[u8]], reply: &mut Reply) -> Result<(), Fail> {
+        let authority = self.info.clock_authority;
+        let committed = match rows {
+            [tag] if *tag == b"refused" => {
+                return Err(invalid("a commit the valkey store refuses untouched"))
+            }
+            [tag] if *tag == b"corrupt" => return Err(corrupt()),
+            [tag, time] => {
+                let code = match *tag {
+                    b"applied" => wire::COMMIT_APPLIED,
+                    b"opconflict" => wire::COMMIT_OPID_CONFLICT,
+                    b"fenced" => wire::COMMIT_FENCED,
+                    b"stale" => wire::COMMIT_STALE,
+                    b"time" => wire::COMMIT_TIME_GUARD_FAILED,
+                    b"condition" => wire::COMMIT_CONDITION_CONFLICT,
+                    _ => return Err(unavailable("valkey commit: an answer of no known kind")),
+                };
+                // The server confirmed the verdict. A garbled timestamp must not surface as corruption (which
+                // implies data damage): the outcome is unknown, so FAILED, and core reads back.
+                wire::Committed {
+                    code,
+                    _r: 0,
+                    observed_at: self.observation(time).map_err(|_| {
+                        unavailable("valkey commit: an answer with no readable time")
+                    })?,
+                    authority,
+                }
+            }
+            _ => return Err(unavailable("valkey commit: an answer of no known shape")),
+        };
+        reply.put_pod(wire::tag::COMMITTED, &committed)?;
+        Ok(())
+    }
+
+    /// The clock's answer (`read.lua` over no addresses) as one CLOCK record.
+    fn clock_answer(&self, rows: &[&[u8]], reply: &mut Reply) -> Result<(), Fail> {
+        match rows {
+            [tag, time, bytes] if *tag == b"values" && bytes.is_empty() => {
+                reply.put_pod(
+                    wire::tag::CLOCK,
+                    &wire::ClockRec {
+                        observed_at: seconds(time)?,
+                        authority: self.info.clock_authority,
+                    },
+                )?;
+                Ok(())
+            }
+            _ => Err(corrupt()),
+        }
+    }
+
+    /// The `clock` request as the script's arguments.
+    fn clock_args(&self, dataset: &[u8]) -> Result<Args, Fail> {
+        self.bind(
+            dataset
+                .try_into()
+                .map_err(|_| invalid("a dataset is 16 bytes"))?,
+        )?;
+        let mut args = Args::new();
+        args.bulk(&self.marker);
+        args.bulk(b"");
+        args.bulk(b"");
+        Ok(args)
+    }
+
+    /// The candidate's fingerprint: the digest of exactly what core sent. A retry of the same candidate is the
+    /// same bytes, so an equal sequence with an equal fingerprint replays its recorded verdict.
+    fn commit_request(&self, h: &Host, bytes: &[u8]) -> Result<Args, Fail> {
+        let digest = h.digest(Hash::Sha256, bytes)?;
+        let fp = <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
+            Fail::failed_because(failed::F_INTERNAL, "the host's SHA-256 is not 32 bytes")
+        })?;
+        self.commit_args(bytes, &fp)
+    }
+}
+
+impl Store for ValkeyStore {
+    async fn read(&self, _h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
+        let (args, count) = req.with(|bytes| self.read_args(bytes))?;
+        let mut reply = Reply::new();
+        self.eval(&EVAL_READ, &args, "read", |rows| {
+            self.read_answer(rows, count, &mut reply)
+        })
+        .await?;
+        Ok(reply)
+    }
+
+    async fn scan(&self, _h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
+        let (args, _ns) = req.with(|bytes| self.scan_args(bytes))?;
+        let mut reply = Reply::new();
+        self.eval(&EVAL_SCAN, &args, "scan", |rows| {
+            self.scan_answer(rows, &mut reply)
+        })
+        .await?;
+        Ok(reply)
+    }
+
+    async fn commit(&self, h: &'static Host, cand: ChainBytes) -> Result<Reply, Fail> {
+        let args = cand.with(|bytes| self.commit_request(h, bytes))?;
+        let mut reply = Reply::new();
+        self.eval(&EVAL_COMMIT, &args, "commit", |rows| {
+            self.commit_answer(rows, &mut reply)
+        })
+        .await?;
+        Ok(reply)
+    }
+
+    async fn clock(&self, _h: &'static Host, dataset: ChainBytes) -> Result<Reply, Fail> {
+        let args = dataset.with(|bytes| self.clock_args(bytes))?;
+        let mut reply = Reply::new();
+        self.eval(&EVAL_READ, &args, "clock", |rows| {
+            self.clock_answer(rows, &mut reply)
+        })
+        .await?;
+        Ok(reply)
+    }
+
+    fn info(&self, _h: &Host, out: &mut Out<'_>) -> Result<(), Fail> {
+        out.put_pod(wire::tag::INFO, &self.info)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/store_tests.rs"]
+mod tests;

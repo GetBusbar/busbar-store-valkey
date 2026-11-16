@@ -5,8 +5,8 @@
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: store` plugin
-# (crate `busbar-store-valkey-plugin`). Its runtime busbar dependency is busbar-contract; busbar-plugin-loader
-# is dev-only for ordinary linked and dropped-in tests. All Git dependencies on
+# (crate `busbar-store-valkey-plugin`). Its only runtime busbar dependency is busbar-plugin-abi (the MIN-3 SDK) and its only busbar
+# dev-dependency is busbar-plugin-test (the safe test host and the conformance suites). All Git dependencies on
 # GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below is busbar's own root
@@ -52,12 +52,15 @@ rc_buffer = "deny"
 large_stack_arrays = "deny"
 large_futures = "deny"
 
+# SDK-SAFE-TEST-HOST §10.6 check 4: no member feature starts with `test` or forwards to a
+# contract test feature or a loader/facade feature (`dropped-in` is the packaging switch).
+[workspace.metadata.busbar]
+test-only-features = []
+
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "dee8d92de9979c35756184bf5b430ebf5d9c3c16" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "dee8d92de9979c35756184bf5b430ebf5d9c3c16" }
-busbar-kernel = { git = "https://github.com/GetBusbar/busbar", rev = "dee8d92de9979c35756184bf5b430ebf5d9c3c16" }
-"busbar-core-connector" = { "features" = ["test-support"], "git" = "https://github.com/GetBusbar/busbar", "rev" = "1ef1d27e6a0f3c835d6792db8a2cd17edc5e13d4" }
-foldhash = "0.2"
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "cd493ba1bf99c9bbad9bd7975f79e1fd946d55e3" }
+# The plugin test facade (SDK-SAFE-TEST-HOST): the members' one busbar test dependency, dev-only.
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "cd493ba1bf99c9bbad9bd7975f79e1fd946d55e3" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -72,6 +75,7 @@ criterion = { version = "0.7", default-features = false, features = ["cargo_benc
 dimpl = { version = "=0.7.4", default-features = false }
 ed25519-dalek = { version = "3", default-features = false }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+foldhash = "0.2"
 futures = "0.3"
 getrandom = "0.3"
 h2 = "0.4"
@@ -159,12 +163,6 @@ ulid = "1"
 
 
 [patch.crates-io]
-# Dependency patches are effective only at the consuming workspace root; the same forks busbar's root patches in.
-aws-lc-sys = { git = "https://github.com/MattJackson/aws-lc-sys", rev = "3469edb189e0cc2fab40e88f551713a828a5d867" }
-jobserver = { git = "https://github.com/MattJackson/jobserver-rs", rev = "fbe3efc1acc11add04854cc093f97876e439e129" }
-dunce = { git = "https://github.com/MattJackson/dunce", rev = "bb4757b8dffd9bdc619ce1fda1a147bd53e7b29d" }
-fs_extra = { git = "https://github.com/MattJackson/fs_extra", rev = "70f47864db8ae763979f47cde6785449cd790dad" }
-h2 = { git = "https://github.com/MattJackson/h2", rev = "d6146a5c425e55653cdfebc5660e52d87430c588" }
 # YAML: busbar-contract needs serde-saphyr and granit-parser with busbar's opt-in serde_yaml-compatibility
 # options (null_scalars_as_text, lowercase_radix_prefixes_only, bom_inside_document_as_content); the
 # same forks busbar's root patches in at the pin (patches apply only at the consuming workspace root).

@@ -1,0 +1,1179 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The store's own upgrade over a scripted server (MIGRATE-ON-BOOT r41 §A9 item 6): the arm
+//! order, `server_fit` on the arm (vk8, vk8b), the current path (8b), the marker verdicts, the
+//! recoverable count and gate (rg2, rg4, rg5), the R0 rows and SUMMARY, the verify (20), the
+//! reappearance rule (29), a kill at every step boundary converging (33), the live-writer check,
+//! the lease and the audit report with its idle-client WARN (34). The fake answers what a Valkey 8
+//! primary answers and carries out `MOVE155` by its mode, as the script does; it never pends, so
+//! each run completes in one poll.
+use super::*;
+use crate::fit::{Fail, Reply, Server};
+use crate::resp::Value;
+use busbar_plugin_abi::store::{InfoRec, DUR_EPHEMERAL};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// One key's value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Item {
+    Str(Vec<u8>),
+    Set(BTreeSet<Vec<u8>>),
+    Zset(Vec<Vec<u8>>),
+    Hash(Vec<(Vec<u8>, Vec<u8>)>),
+}
+
+/// A scripted Valkey: its keyspace, the server facts `server_fit` reads, the client list, and a
+/// log of every command it was sent.
+#[derive(Clone)]
+struct Fake {
+    keys: BTreeMap<Vec<u8>, Item>,
+    version: &'static str,
+    cluster: bool,
+    replica: bool,
+    policy: &'static str,
+    aof: bool,
+    timeout: &'static str,
+    clients: String,
+    list_denied: bool,
+    /// `SET … NX` answers nil this many times: a peer holds the lease.
+    lease_busy: u32,
+    log: Vec<Vec<Vec<u8>>>,
+    pauses: u32,
+    /// `MOVE155` calls answered so far.
+    fenced: usize,
+    /// The process dies at this `MOVE155` call, after carrying it out when `true`: that call and
+    /// every later command fail.
+    kill: Option<(usize, bool)>,
+    dead: bool,
+    /// Run once, right after the first IMPORT page is written.
+    hook: Option<fn(&mut Fake)>,
+}
+
+/// This connection's `CLIENT ID`.
+const OWN: i64 = 7;
+const BUCKET: &str = "vk_a";
+const WINDOW: i64 = 1_700_000_000;
+
+fn s(text: &str) -> Vec<u8> {
+    text.as_bytes().to_vec()
+}
+
+fn str_item(text: &str) -> Item {
+    Item::Str(s(text))
+}
+
+fn hash(fields: &[(&str, &str)]) -> Item {
+    Item::Hash(fields.iter().map(|(f, v)| (s(f), s(v))).collect())
+}
+
+fn data(text: impl Into<String>) -> Value {
+    Value::Data(text.into().into_bytes())
+}
+
+fn wrongtype() -> Fail {
+    Fail {
+        text: "WRONGTYPE Operation against a key holding the wrong kind of value".into(),
+        ..Fail::default()
+    }
+}
+
+/// The plan of an open whose proposed dataset is `[1; 16]`.
+fn plan(local: bool) -> Plan {
+    Plan {
+        local,
+        db: 0,
+        meta: native(PHYSICAL_VERSION),
+        import: format!("busbar:v4:{{{}}}:r:{}:", Hex(&[1; 16]), Hex(&IMPORT_NS)),
+        token: [7; 16],
+    }
+}
+
+impl Fake {
+    /// A Valkey 8 single-node primary fit for a local store, with this connection alone on db 0.
+    fn fit() -> Self {
+        Self {
+            keys: BTreeMap::new(),
+            version: "valkey_version:8.1.1",
+            cluster: false,
+            replica: false,
+            policy: "noeviction",
+            aof: true,
+            timeout: "0",
+            clients: format!(
+                "id={OWN} addr=127.0.0.1:50000 laddr=127.0.0.1:6379 fd=8 name=busbar-1.6 age=0 \
+                 idle=0 flags=N db=0 sub=0 psub=0 cmd=client|list\n"
+            ),
+            list_denied: false,
+            lease_busy: 0,
+            log: Vec::new(),
+            pauses: 0,
+            fenced: 0,
+            kill: None,
+            dead: false,
+            hook: None,
+        }
+    }
+    /// 1.5.5's markers alone: `busbar:schema` 6, a revision and a key index.
+    fn legacy(mut self) -> Self {
+        self.put("busbar:schema", str_item("6"));
+        self.put("busbar:revision", str_item("2"));
+        self.put("busbar:keys", Item::Set(BTreeSet::new()));
+        self
+    }
+    /// A 1.5.5 keyspace as store-valkey v1.0.7 writes it, with one row of every table and what
+    /// 1.5.5 never returns: a dangling credential member, a dangling metering member, a metering
+    /// row in no set, a headless usage cell and a negative counter.
+    fn fixture() -> Self {
+        let mut f = Self::fit();
+        f.put("busbar:schema", str_item("6"));
+        f.put("busbar:revision", str_item("7"));
+        f.put(
+            "busbar:keys",
+            Item::Set([s("vk_a"), s("vk_b")].into_iter().collect()),
+        );
+        f.put("busbar:keys:byrev", Item::Zset(vec![s("vk_a"), s("vk_b")]));
+        f.put("busbar:key:vk_a", str_item(&key_json("vk_a", "null")));
+        f.put("busbar:key:vk_b", str_item(&key_json("vk_b", "1700000500")));
+        f.put(
+            "busbar:creds:byrev",
+            Item::Zset(vec![
+                s("vk_a:sigv4:0"),
+                s("vk_a:sigv4:1"),
+                s("vk_gone:sigv4:0"),
+            ]),
+        );
+        f.put("busbar:cred:vk_a:sigv4:0", Item::Str(row("Recoverable")));
+        f.put("busbar:cred:vk_a:sigv4:1", Item::Str(row("Digest")));
+        f.put(
+            "busbar:cred:ids:vk_a",
+            Item::Set([s("sigv4:0"), s("sigv4:1")].into_iter().collect()),
+        );
+        f.put(
+            "busbar:denylist",
+            Item::Set([s("alice")].into_iter().collect()),
+        );
+        f.put("busbar:denylist:alice", str_item("left the company"));
+        f.put(
+            &format!("busbar:usage:{BUCKET}:{WINDOW}"),
+            hash(&[
+                ("requests", "5"),
+                ("billable_requests", "4"),
+                ("m:gpt-4o:input", "100"),
+                ("m:gpt-4o:output", "20"),
+                ("m:claude:cache_read", "-3"),
+            ]),
+        );
+        f.put(
+            "busbar:usage:grp:team:1700000060",
+            hash(&[("m:gpt-4o:input", "7")]),
+        );
+        f.put(
+            "busbar:metering:1700000000",
+            Item::Set(
+                [
+                    s("busbar:metering:1700000000:vk_a|gpt-4o|openai"),
+                    s("busbar:metering:1700000000:gone|x|y"),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        );
+        let metering = [
+            ("key_id", "vk_a"),
+            ("model", "gpt-4o"),
+            ("provider", "openai"),
+            ("tokens_input", "100"),
+            ("tokens_output", "20"),
+            ("tokens_cache_read", "0"),
+            ("tokens_cache_write", "0"),
+            ("requests", "5"),
+            ("billable_requests", "4"),
+            ("key_group_at_use", "team"),
+            ("pricing_version", "v1"),
+        ];
+        f.put(
+            "busbar:metering:1700000000:vk_a|gpt-4o|openai",
+            hash(&metering),
+        );
+        f.put("busbar:metering:1700000000:orphan|m|p", hash(&metering));
+        f.put(
+            "busbar:audit",
+            Item::Zset(vec![s(&audit_json(1, "")), s(&audit_json(2, "h1"))]),
+        );
+        f
+    }
+    fn put(&mut self, key: &str, item: Item) {
+        self.keys.insert(s(key), item);
+    }
+    /// The commands sent whose name is `name`.
+    fn sent(&self, name: &str) -> Vec<&Vec<Vec<u8>>> {
+        self.log
+            .iter()
+            .filter(|c| c[0].eq_ignore_ascii_case(name.as_bytes()))
+            .collect()
+    }
+    /// The commands only `server_fit` sends.
+    fn fit_calls(&self) -> usize {
+        self.sent("INFO").len() + self.sent("ROLE").len() + self.sent("CONFIG").len()
+    }
+    /// The keys under IMPORT's prefix.
+    fn import(&self) -> Vec<&Vec<u8>> {
+        let prefix = plan(true).import.into_bytes();
+        self.keys
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .collect()
+    }
+    /// The next boot: the dead process's lease has expired.
+    fn reboot(&mut self) {
+        self.dead = false;
+        self.kill = None;
+        self.keys.remove(LOCK);
+    }
+    fn matches(pattern: &[u8], key: &[u8]) -> bool {
+        if pattern == b"busbar:[^v]*" {
+            return key.len() > 7 && key.starts_with(b"busbar:") && key[7] != b'v';
+        }
+        key.starts_with(pattern.strip_suffix(b"*").expect("a prefix pattern"))
+    }
+    fn answer(&mut self, args: &[&[u8]]) -> Result<Value, Fail> {
+        self.log.push(args.iter().map(|a| a.to_vec()).collect());
+        if self.dead {
+            return Err(Fail {
+                text: "the connection was lost".into(),
+                ..Fail::default()
+            });
+        }
+        let up: Vec<String> = args
+            .iter()
+            .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase())
+            .collect();
+        let ok = || Value::Status("OK".into());
+        let count = |n: usize| Value::Int(i64::try_from(n).unwrap());
+        Ok(match (up[0].as_str(), up.get(1).map(String::as_str)) {
+            ("GET", _) => match self.keys.get(args[1]) {
+                None => Value::Nil,
+                Some(Item::Str(v)) => Value::Data(v.clone()),
+                Some(_) => return Err(wrongtype()),
+            },
+            ("EXISTS", _) => count(
+                args[1..]
+                    .iter()
+                    .filter(|k| self.keys.contains_key(**k))
+                    .count(),
+            ),
+            ("SCAN", _) => {
+                let keys = self
+                    .keys
+                    .keys()
+                    .filter(|k| Self::matches(args[3], k))
+                    .map(|k| Value::Data(k.clone()))
+                    .collect();
+                Value::Array(vec![data("0"), Value::Array(keys)])
+            }
+            ("SSCAN", _) => match self.keys.get(args[1]) {
+                None => Value::Array(vec![data("0"), Value::Array(Vec::new())]),
+                Some(Item::Set(m)) => Value::Array(vec![
+                    data("0"),
+                    Value::Array(m.iter().map(|m| Value::Data(m.clone())).collect()),
+                ]),
+                Some(_) => return Err(wrongtype()),
+            },
+            ("ZRANGE", _) => {
+                let members = match self.keys.get(args[1]) {
+                    None => Vec::new(),
+                    Some(Item::Zset(m)) => m.clone(),
+                    Some(_) => return Err(wrongtype()),
+                };
+                let start: usize = up[2].parse().unwrap();
+                let stop: usize = up[3].parse().unwrap();
+                Value::Array(
+                    members
+                        .iter()
+                        .skip(start)
+                        .take(stop + 1 - start)
+                        .map(|m| Value::Data(m.clone()))
+                        .collect(),
+                )
+            }
+            ("ZCARD", _) | ("SCARD", _) => count(match self.keys.get(args[1]) {
+                None => 0,
+                Some(Item::Zset(m)) => m.len(),
+                Some(Item::Set(m)) => m.len(),
+                Some(_) => return Err(wrongtype()),
+            }),
+            ("HGETALL", _) | ("HKEYS", _) => {
+                let fields = match self.keys.get(args[1]) {
+                    None => Vec::new(),
+                    Some(Item::Hash(f)) => f.clone(),
+                    Some(_) => return Err(wrongtype()),
+                };
+                let mut out = Vec::new();
+                for (f, v) in fields {
+                    out.push(Value::Data(f));
+                    if up[0] == "HGETALL" {
+                        out.push(Value::Data(v));
+                    }
+                }
+                Value::Array(out)
+            }
+            ("INFO", Some("SERVER")) => data(format!("# Server\r\n{}\r\n", self.version)),
+            ("INFO", Some("CLUSTER")) => data(format!(
+                "# Cluster\r\ncluster_enabled:{}\r\n",
+                u8::from(self.cluster)
+            )),
+            ("INFO", Some("PERSISTENCE")) => data(format!(
+                "# Persistence\r\naof_enabled:{}\r\naof_last_write_status:ok\r\n",
+                u8::from(self.aof)
+            )),
+            ("ROLE", _) => Value::Array(vec![data(if self.replica { "slave" } else { "master" })]),
+            ("CONFIG", Some("GET")) => {
+                let mut pairs = Vec::new();
+                for name in &args[2..] {
+                    let value = match *name {
+                        b"maxmemory-policy" => self.policy,
+                        b"appendonly" if self.aof => "yes",
+                        b"appendonly" => "no",
+                        b"appendfsync" => "always",
+                        b"no-appendfsync-on-rewrite" => "no",
+                        b"timeout" => self.timeout,
+                        other => panic!("CONFIG GET {other:?}"),
+                    };
+                    pairs.push(Value::Data(name.to_vec()));
+                    pairs.push(data(value));
+                }
+                Value::Array(pairs)
+            }
+            ("CLIENT", Some("SETNAME")) => ok(),
+            ("CLIENT", Some("ID")) => Value::Int(OWN),
+            ("CLIENT", Some("LIST")) if self.list_denied => {
+                return Err(Fail {
+                    denied: true,
+                    text: "NOPERM User default has no permissions to run the 'client|list' \
+                           command"
+                        .into(),
+                    ..Fail::default()
+                })
+            }
+            ("CLIENT", Some("LIST")) => data(self.clients.clone()),
+            ("SET", _) if self.lease_busy > 0 => {
+                self.lease_busy -= 1;
+                Value::Nil
+            }
+            ("SET", _) => {
+                assert_eq!(
+                    &up[3..],
+                    ["NX", "PX", "30000"],
+                    "the lease is SET NX PX 30000"
+                );
+                if self.keys.contains_key(args[1]) {
+                    Value::Nil
+                } else {
+                    self.keys
+                        .insert(args[1].to_vec(), Item::Str(args[2].to_vec()));
+                    ok()
+                }
+            }
+            ("EVAL", _) if args[1] == RELEASE => {
+                if self.keys.get(args[3]) == Some(&Item::Str(args[4].to_vec())) {
+                    self.keys.remove(args[3]);
+                    Value::Int(1)
+                } else {
+                    Value::Int(0)
+                }
+            }
+            ("EVAL", _) => {
+                assert_eq!(args[1], MOVE155, "every write is the fenced script");
+                assert_eq!((args[2], args[3]), (b"1".as_slice(), LOCK));
+                let call = self.fenced;
+                self.fenced += 1;
+                let dies = self.kill.filter(|(at, _)| *at == call);
+                let answer = match dies {
+                    Some((_, false)) => Value::Nil,
+                    _ => self.move155(args[4], args[5], &args[6..]),
+                };
+                if dies.is_some() {
+                    self.dead = true;
+                    return Err(Fail {
+                        text: "the connection was lost".into(),
+                        ..Fail::default()
+                    });
+                }
+                answer
+            }
+            _ => panic!("unexpected command {up:?}"),
+        })
+    }
+    /// `MOVE155`, as the script carries it out.
+    fn move155(&mut self, token: &[u8], mode: &[u8], rest: &[&[u8]]) -> Value {
+        if self.keys.get(LOCK) != Some(&Item::Str(token.to_vec())) {
+            return data("LEASE_LOST");
+        }
+        let saved = |k: &[u8]| [b"busbar155:".as_slice(), &k[7..]].concat();
+        match mode {
+            b"P" | b"F" => {
+                let mut old = Vec::new();
+                for k in STUBS {
+                    let is_old = match self.keys.get(k) {
+                        None => false,
+                        Some(Item::Str(v)) => v.as_slice() != SENTINEL,
+                        Some(_) => true,
+                    };
+                    if is_old && self.keys.contains_key(&saved(k)) {
+                        return data(format!("UNKNOWN {}", String::from_utf8_lossy(k)));
+                    }
+                    old.push(is_old);
+                }
+                for (k, is_old) in STUBS.iter().zip(old) {
+                    if is_old {
+                        let v = self.keys.remove(*k).unwrap();
+                        self.keys.insert(saved(*k), v);
+                    }
+                    self.keys.insert(k.to_vec(), Item::Str(SENTINEL.to_vec()));
+                }
+                if mode == b"F" {
+                    self.keys.insert(META.to_vec(), Item::Str(rest[0].to_vec()));
+                    self.keys.remove(LOCK);
+                }
+            }
+            b"M" => {
+                for k in rest {
+                    if self.keys.contains_key(*k) && self.keys.contains_key(&saved(*k)) {
+                        return data(format!("LIVE {}", String::from_utf8_lossy(k)));
+                    }
+                }
+                for k in rest {
+                    if let Some(v) = self.keys.remove(*k) {
+                        self.keys.insert(saved(*k), v);
+                    }
+                }
+            }
+            b"I" => {
+                let mut seen = BTreeSet::new();
+                for pair in rest.chunks(2) {
+                    if !seen.insert(pair[0]) || self.keys.contains_key(pair[0]) {
+                        return data(format!("EXISTS {}", String::from_utf8_lossy(pair[0])));
+                    }
+                }
+                for pair in rest.chunks(2) {
+                    self.keys
+                        .insert(pair[0].to_vec(), Item::Str(pair[1].to_vec()));
+                }
+                if let Some(hook) = self.hook.take() {
+                    hook(self);
+                }
+            }
+            b"D" => {
+                for k in rest {
+                    self.keys.remove(*k);
+                }
+            }
+            b"C" => {
+                self.keys.insert(META.to_vec(), Item::Str(rest[0].to_vec()));
+                self.keys.remove(LOCK);
+            }
+            b"R" => {}
+            other => panic!("MOVE155 mode {other:?}"),
+        }
+        data("OK")
+    }
+}
+
+impl Server for Fake {
+    fn call<'a>(&'a mut self, args: &'a [&'a [u8]]) -> Reply<'a, Value> {
+        let answer = self.answer(args);
+        Box::pin(async move { answer })
+    }
+    fn peek<'a, R: Send + 'a>(
+        &'a mut self,
+        key: &'a [u8],
+        read: fn(&[u8]) -> R,
+    ) -> Reply<'a, Option<R>> {
+        let args: [&[u8]; 2] = [b"GET", key];
+        let answer = match self.answer(&args) {
+            Ok(Value::Data(value)) => Ok(Some(read(&value))),
+            Ok(_) => Ok(None),
+            Err(fail) => Err(fail),
+        };
+        Box::pin(async move { answer })
+    }
+    fn pause(&mut self) -> Reply<'_, ()> {
+        self.pauses += 1;
+        Box::pin(async { Ok::<(), Fail>(()) })
+    }
+}
+
+/// Run a future the fake answers at once.
+fn block<F: std::future::Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(value) => value,
+        std::task::Poll::Pending => panic!("the fake server never pends"),
+    }
+}
+
+/// A gate that must not be asked.
+fn never(n: u64) -> Result<(), String> {
+    panic!("the recoverable gate was asked for {n}")
+}
+
+/// A gate that admits.
+fn admits(_: u64) -> Result<(), String> {
+    Ok(())
+}
+
+/// A 1.5.5 credential row as store-valkey v1.0.7 wrote it (serde of `CredentialSecret`, compact),
+/// its secret a fixed test-only value.
+fn row(form: &str) -> Vec<u8> {
+    cred(form, "vk_a", u8::from(form != "Recoverable"))
+}
+
+/// The same for `key`'s `slot` (its id `cred_<key>_<slot>`).
+fn cred(form: &str, key: &str, slot: u8) -> Vec<u8> {
+    format!(
+        "{{\"meta\":{{\"id\":\"cred_{key}_{slot}\",\"key_id\":\"{key}\",\"kind\":\"sigv4\",\"slot\":{slot},\
+         \"public_id\":\"test-only-public-{slot}\",\"secret_form\":\"{form}\",\
+         \"created_at\":1791956409,\"updated_at\":1791956409,\"expires_at\":null,\
+         \"revoked_at\":null,\"revoke_reason\":null,\"revision\":3}},\
+         \"secret\":\"v1:plain:test-only-secret-{slot}\"}}"
+    )
+    .into_bytes()
+}
+
+/// A 1.5.5 `VirtualKey` as v1.0.7 wrote it.
+fn key_json(id: &str, deleted_at: &str) -> String {
+    format!(
+        "{{\"id\":\"{id}\",\"generation_hash\":\"binding:{id}:1\",\"name\":\"key {id}\",\
+         \"allowed_pools\":[\"default\"],\"enabled\":true,\"created_at\":1700000000,\
+         \"group\":\"team\",\"labels\":{{\"team\":\"growth\"}},\"expires_at\":null,\
+         \"deleted_at\":{deleted_at},\"revision\":3}}"
+    )
+}
+
+/// A 1.5.5 `AuditRecord` as v1.0.7 wrote it.
+fn audit_json(seq: u64, prev: &str) -> String {
+    format!(
+        "{{\"seq\":{seq},\"ts\":1700000001,\"action\":\"key.create\",\"resource\":\"key:vk_a\",\
+         \"outcome\":\"applied\",\"principal\":\"admin\",\"prev_hash\":\"{prev}\",\"hash\":\"h{seq}\"}}"
+    )
+}
+
+fn native(physical_version: u32) -> Vec<u8> {
+    crate::meta::persisted(&InfoRec {
+        dataset: [1; 16],
+        atomic_domain: [2; 16],
+        clock_authority: [3; 16],
+        physical_version,
+        durability: DUR_EPHEMERAL,
+    })
+    .unwrap()
+    .to_vec()
+}
+
+/// The R0 row IMPORT holds under `key`, decoded.
+fn imported(fake: &Fake, tag: u8, key: &[Cell<'_>]) -> Vec<u8> {
+    let physical = format!("{}{}", plan(true).import, Hex(&cells::key(tag, key)));
+    match fake.keys.get(physical.as_bytes()) {
+        Some(Item::Str(v)) => {
+            assert_eq!(v[0], 1, "a live record");
+            v[1..].to_vec()
+        }
+        other => panic!("no IMPORT row {physical}: {other:?}"),
+    }
+}
+
+fn assert_nothing_written(fake: &Fake) {
+    for name in ["CLIENT", "SET", "EVAL", "DEL", "RENAME"] {
+        assert!(
+            fake.sent(name).is_empty(),
+            "{name} was sent: {:?}",
+            fake.log
+        );
+    }
+}
+
+/// (vk8) On the migrate arm a Redis 7 server, a cluster endpoint, a replica, an eviction policy
+/// other than `noeviction`, or AOF off with `durability: local` is refused by `server_fit` with
+/// its arm's text, before `CLIENT SETNAME`: no lease key, nothing written, the keyspace as 1.5.5
+/// left it.
+#[test]
+fn vk8_an_unfit_server_refuses_the_migrate_arm_before_client_setname() {
+    let cases: [(fn(&mut Fake), Word, &str); 5] = [
+        (
+            |f| f.version = "redis_version:7.2.4",
+            Word::Unsupported,
+            "this 1.5.5 keyspace is on redis/valkey 7; busbar 1.6 needs a single-node server 8+: \
+             upgrade the server (the data moves with it), then start 1.6.0; 1.5.5 still runs on \
+             it meanwhile",
+        ),
+        (
+            |f| f.cluster = true,
+            Word::Unsupported,
+            "this 1.5.5 keyspace is on a cluster endpoint; busbar 1.6 needs a single-node server 8+",
+        ),
+        (
+            |f| f.replica = true,
+            Word::Config,
+            "v4 requires an authoritative writable primary; point `url` at the primary, then \
+             start 1.6.0",
+        ),
+        (
+            |f| f.policy = "allkeys-lru",
+            Word::Config,
+            "maxmemory-policy is 'allkeys-lru', not 'noeviction'",
+        ),
+        (
+            |f| f.aof = false,
+            Word::Config,
+            "local durability requires healthy AOF with appendfsync always and no fsync \
+             suppression; fix the server setting, then start 1.6.0",
+        ),
+    ];
+    for (unfit, word, text) in cases {
+        let mut fake = Fake::fixture();
+        unfit(&mut fake);
+        let before = fake.keys.clone();
+        let refusal = block(run(&mut fake, &plan(true), &mut never)).expect_err("an unfit server");
+        assert_eq!(refusal.word, Some(word), "{refusal:?}");
+        assert!(refusal.text.contains(text), "{refusal:?}");
+        assert_nothing_written(&fake);
+        assert_eq!(fake.keys, before, "the keyspace is as 1.5.5 left it");
+    }
+}
+
+/// (vk8b) A pre-1.5.5 keyspace (the text-E arm: `busbar:schema` below 6, or absent with
+/// `busbar:*` keys) on Redis 7 or a cluster endpoint is refused with text E unchanged, and
+/// `server_fit` is never called (call counter 0).
+#[test]
+fn vk8b_text_e_on_redis_7_or_a_cluster_never_calls_server_fit() {
+    let servers: [fn(&mut Fake); 2] = [|f| f.version = "redis_version:7.2.4", |f| f.cluster = true];
+    for unfit in servers {
+        for found in ["5", "absent"] {
+            let mut fake = Fake::fit();
+            unfit(&mut fake);
+            if found == "absent" {
+                fake.put("busbar:keys", Item::Set(BTreeSet::new()));
+            } else {
+                fake.put("busbar:schema", str_item(found));
+            }
+            let refusal = block(run(&mut fake, &plan(true), &mut never)).expect_err("text E");
+            assert_eq!(
+                refusal.render(),
+                format!(
+                    "UNSUPPORTED: this valkey/redis keyspace has busbar:schema = {found}, from \
+                     before busbar 1.5.5's format 6 (store-redis v1.0.0 wrote 5). busbar 1.5.5 \
+                     deletes every busbar:* key when it opens it, so 'upgrade to 1.5.5 first' \
+                     would erase this data, and 1.6.0 cannot read it. Back up the keyspace now \
+                     (BGSAVE, or DUMP the busbar:* keys) and export what you need with your own \
+                     tools; then start 1.6.0 on an empty db"
+                )
+            );
+            assert_eq!(fake.fit_calls(), 0, "server_fit was called: {:?}", fake.log);
+            assert_nothing_written(&fake);
+        }
+    }
+}
+
+/// (8b) The current arm is one `GET busbar:v4:metadata`: no 1.5.5 name is read, and `server_fit`
+/// is not called from the migration (only `connected()` calls it).
+#[test]
+fn the_current_arm_is_one_get_of_the_native_marker() {
+    let mut fake = Fake::fit().legacy();
+    fake.put("busbar:v4:metadata", Item::Str(native(PHYSICAL_VERSION)));
+    assert_eq!(
+        block(run(&mut fake, &plan(true), &mut never)),
+        Ok((Arm::Current, None))
+    );
+    assert_eq!(fake.log, vec![vec![b"GET".to_vec(), META.to_vec()]]);
+}
+
+/// (3)-(5) A marker above the store's physical format is NEWER, below it UNSUPPORTED (the
+/// receipt era with its own text), and one that does not decode UNKNOWN naming it; each after the
+/// one marker read, with nothing written.
+#[test]
+fn the_native_marker_verdicts_refuse_newer_older_and_unreadable_formats() {
+    for (marker, word, text) in [
+        (
+            native(PHYSICAL_VERSION + 1),
+            Word::Newer,
+            "start the busbar release that wrote it",
+        ),
+        (
+            native(RECEIPT_ERA_VERSION),
+            Word::Unsupported,
+            RECEIPT_ERA_REFUSAL,
+        ),
+        (
+            b"not a marker".to_vec(),
+            Word::Unknown,
+            "busbar:v4:metadata",
+        ),
+    ] {
+        let mut fake = Fake::fit();
+        fake.put("busbar:v4:metadata", Item::Str(marker));
+        let refusal = block(run(&mut fake, &plan(true), &mut never)).expect_err("refused");
+        assert_eq!(refusal.word, Some(word), "{refusal:?}");
+        assert!(refusal.text.contains(text), "{refusal:?}");
+        assert_eq!(fake.log.len(), 1, "{:?}", fake.log);
+    }
+}
+
+/// (rg5) The count is exact: over v1.0.7's rows, two `Recoverable` and one `Digest` member give
+/// n0 = 2, and the gate is asked once with 2. A lowercase `recoverable` is not serde's variant.
+#[test]
+fn rg5_the_recoverable_count_is_exact() {
+    assert_eq!(form(&row("Recoverable")), Form::Recoverable);
+    assert_eq!(form(&row("Digest")), Form::Other);
+    assert_eq!(form(&row("recoverable")), Form::Other);
+    assert_eq!(form(b"{\"meta\":"), Form::Malformed);
+    let mut fake = Fake::fixture();
+    fake.put(
+        "busbar:cred:vk_b:sigv4:0",
+        Item::Str(cred("Recoverable", "vk_b", 0)),
+    );
+    let Some(Item::Zset(members)) = fake.keys.get_mut(b"busbar:creds:byrev".as_slice()) else {
+        panic!("the fixture's credential index")
+    };
+    members.push(s("vk_b:sigv4:0"));
+    assert!(String::from_utf8(row("Recoverable"))
+        .unwrap()
+        .contains("\"secret_form\":\"Recoverable\""));
+    let mut asked = Vec::new();
+    let (_, report) = block(run(&mut fake, &plan(true), &mut |n| {
+        asked.push(n);
+        Ok(())
+    }))
+    .expect("migrated");
+    assert_eq!(asked, [2]);
+    assert_eq!(report.expect("a report").tally.recoverable, 2);
+}
+
+/// (rg2, 18) Zero recoverable rows never ask the gate and the store migrates; a credential row
+/// whose JSON does not read is UNKNOWN naming its key, refused in the preflight before any write.
+#[test]
+fn rg2_no_recoverable_row_never_asks_the_gate_and_an_unreadable_row_writes_nothing() {
+    let mut fake = Fake::fixture();
+    fake.put(
+        "busbar:cred:vk_a:sigv4:0",
+        Item::Str(cred("Digest", "vk_a", 0)),
+    );
+    let (arm, _) = block(run(&mut fake, &plan(true), &mut never)).expect("migrated");
+    assert_eq!(arm, Arm::Migrate);
+
+    let mut fake = Fake::fixture();
+    fake.put("busbar:cred:vk_a:sigv4:1", str_item("{\"meta\":{"));
+    let before = fake.keys.clone();
+    let refusal = block(run(&mut fake, &plan(true), &mut never)).expect_err("malformed");
+    assert_eq!(refusal.word, Some(Word::Unknown));
+    assert!(
+        refusal.text.contains("busbar:cred:vk_a:sigv4:1"),
+        "{refusal:?}"
+    );
+    assert_eq!(fake.keys, before, "the lease came and went; nothing else");
+    assert_eq!(fake.fenced, 0, "no fenced write");
+}
+
+/// (19, 22, 34) A full migration: every table's R0 row is what 1.5.5's own read returns, SUMMARY
+/// carries the counts and the digest, the 1.5.5 names hold the sentinels or nothing, the saved
+/// copies are byte-identical to the source, the native marker is written last and the lease is
+/// gone; the report names the store, the arm and the counts, with the idle-client WARN.
+#[test]
+fn a_1_5_5_keyspace_migrates_into_import_with_its_summary_and_report() {
+    let mut fake = Fake::fixture();
+    fake.timeout = "300";
+    let source = fake.keys.clone();
+    let (arm, report) = block(run(&mut fake, &plan(true), &mut admits)).expect("migrated");
+    assert_eq!(arm, Arm::Migrate);
+    let report = report.expect("a report");
+    assert_eq!(
+        report.lines(),
+        [
+            "store busbar-store-valkey: arm migrate",
+            "rows imported of source rows: KEY 2 of 2, CREDENTIAL 2 of 2, REVISION 1 of 1, \
+             DENY 1 of 1, USAGE 4 of 4, METERING 1 of 1, AUDIT 2 of 2",
+            "recoverable credentials 1, usage cells without a head 1, ignored 3",
+            "WARN: this server closes clients idle for 300 s, so an idle 1.5.5 cannot be listed; \
+             confirm every 1.5.5 instance is stopped",
+        ]
+    );
+    let quiet = Report {
+        idle_timeout: None,
+        ..report
+    };
+    assert!(quiet.lines().iter().all(|line| !line.starts_with("WARN")));
+
+    // The 1.5.5 names: the four stubs hold the sentinel, every other one moved.
+    for (key, item) in &source {
+        let saved = [b"busbar155:".as_slice(), &key[7..]].concat();
+        assert_eq!(
+            fake.keys.get(&saved),
+            Some(item),
+            "{}",
+            String::from_utf8_lossy(key)
+        );
+        if STUBS.contains(&key.as_slice()) {
+            assert_eq!(fake.keys.get(key), Some(&Item::Str(SENTINEL.to_vec())));
+        } else {
+            assert!(
+                !fake.keys.contains_key(key),
+                "{}",
+                String::from_utf8_lossy(key)
+            );
+        }
+    }
+    assert_eq!(
+        fake.keys.get(META),
+        Some(&Item::Str(native(PHYSICAL_VERSION)))
+    );
+    assert!(!fake.keys.contains_key(LOCK));
+    assert_eq!(
+        fake.import().len(),
+        2 + 2 + 1 + 1 + 2 + 1 + 2 + 1,
+        "rows and SUMMARY"
+    );
+
+    use crate::cells::{decode, SUMMARY_CELLS};
+    let key = imported(&fake, table::KEY, &[Cell::Text("vk_b")]);
+    assert_eq!(
+        decode(&key).unwrap(),
+        [
+            Cell::Text("vk_b"),
+            Cell::Text("key vk_b"),
+            Cell::Text("team"),
+            Cell::Text("[\"default\"]"),
+            Cell::Text("{\"team\":\"growth\"}"),
+            Cell::Int(1),
+            Cell::Text("binding:vk_b:1"),
+            Cell::Int(1_700_000_000),
+            Cell::Int(1_700_000_000),
+            Cell::Null,
+            Cell::Int(1_700_000_500),
+            Cell::Int(3),
+        ]
+    );
+    let cred = imported(&fake, table::CREDENTIAL, &[Cell::Text("cred_vk_a_0")]);
+    let cred = decode(&cred).unwrap();
+    assert_eq!(cred[5], Cell::Text("v1:plain:test-only-secret-0"));
+    assert_eq!(cred[6], Cell::Text("recoverable"));
+    let digest = imported(&fake, table::CREDENTIAL, &[Cell::Text("cred_vk_a_1")]);
+    assert_eq!(decode(&digest).unwrap()[6], Cell::Text("digest"));
+    let revision = imported(&fake, table::REVISION, &[]);
+    assert_eq!(decode(&revision).unwrap(), [Cell::Int(7)]);
+    let deny = imported(&fake, table::DENY, &[Cell::Text("alice")]);
+    assert_eq!(
+        decode(&deny).unwrap(),
+        [
+            Cell::Text("alice"),
+            Cell::Text("left the company"),
+            Cell::Int(0)
+        ]
+    );
+    let usage = imported(
+        &fake,
+        table::USAGE,
+        &[Cell::Text(BUCKET), Cell::Int(WINDOW)],
+    );
+    assert_eq!(
+        decode(&usage).unwrap(),
+        [
+            Cell::Int(0),
+            Cell::Text(BUCKET),
+            Cell::Int(WINDOW),
+            Cell::Int(5),
+            Cell::Int(4),
+            Cell::Text("claude"),
+            Cell::Int(0),
+            Cell::Int(0),
+            Cell::Int(0),
+            Cell::Int(0),
+            Cell::Int(0),
+            Cell::Int(0),
+            Cell::Text("gpt-4o"),
+            Cell::Int(0),
+            Cell::Int(0),
+            Cell::Int(100),
+            Cell::Int(20),
+            Cell::Int(0),
+            Cell::Int(0),
+        ],
+        "the negative counter reads as 0, models sorted, per-model requests 0"
+    );
+    let headless = imported(
+        &fake,
+        table::USAGE,
+        &[Cell::Text("grp:team"), Cell::Int(1_700_000_060)],
+    );
+    assert_eq!(decode(&headless).unwrap()[0], Cell::Int(HEADLESS));
+    let metering = imported(
+        &fake,
+        table::METERING,
+        &[
+            Cell::Text("1700000000"),
+            Cell::Text("vk_a"),
+            Cell::Text("openai"),
+            Cell::Text("gpt-4o"),
+        ],
+    );
+    assert_eq!(
+        decode(&metering).unwrap()[4..],
+        [
+            Cell::Text("team"),
+            Cell::Text("v1"),
+            Cell::Int(5),
+            Cell::Int(4),
+            Cell::Int(100),
+            Cell::Int(20),
+            Cell::Int(0),
+            Cell::Int(0),
+        ]
+    );
+    let audit = imported(&fake, table::AUDIT, &[Cell::Int(2)]);
+    assert_eq!(
+        decode(&audit).unwrap()[6..],
+        [Cell::Text("h1"), Cell::Text("h2")]
+    );
+    let summary = imported(&fake, table::SUMMARY, &[]);
+    let summary = decode(&summary).unwrap();
+    assert_eq!(summary.len(), SUMMARY_CELLS);
+    assert_eq!(
+        summary[..2],
+        [Cell::Int(6), Cell::Int(i64::from(PHYSICAL_VERSION))]
+    );
+    assert_eq!(
+        summary[2 + 3 * 4..2 + 3 * 5],
+        [Cell::Int(4), Cell::Int(2), Cell::Int(0)],
+        "USAGE: 4 source rows, 2 cells, 0 consumed"
+    );
+    assert_eq!(summary[23..25], [Cell::Int(1), Cell::Int(3)]);
+    assert!(matches!(summary[25], Cell::Blob(d) if d.len() == 32));
+}
+
+/// (33) A kill at every step boundary converges: whichever fenced call the process dies at, before
+/// or after carrying it out, the next boot (migrate arm before the poison, redo after it, current
+/// after the record) ends in exactly the keyspace an uninterrupted migration leaves.
+#[test]
+fn a_kill_at_each_step_boundary_converges_on_the_next_boot() {
+    let mut whole = Fake::fixture();
+    block(run(&mut whole, &plan(true), &mut admits)).expect("uninterrupted");
+    let calls = whole.fenced;
+    assert!(
+        calls >= 5,
+        "renew, poison, move, rows, SUMMARY and record: {calls}"
+    );
+    for at in 0..calls {
+        for applied in [false, true] {
+            let mut fake = Fake::fixture();
+            fake.kill = Some((at, applied));
+            let died = block(run(&mut fake, &plan(true), &mut admits));
+            assert!(died.is_err() && fake.dead, "killed at {at} ({applied})");
+            fake.reboot();
+            let (arm, _) = block(run(&mut fake, &plan(true), &mut admits))
+                .unwrap_or_else(|r| panic!("resumed after a kill at {at} ({applied}): {r:?}"));
+            assert!(
+                matches!(arm, Arm::Migrate | Arm::Redo | Arm::Current),
+                "{arm:?}"
+            );
+            assert_eq!(
+                fake.keys, whole.keys,
+                "a kill at fenced call {at} ({applied}) converged"
+            );
+        }
+    }
+}
+
+/// (rg4, 33) The redo arm: on an unfit server it refuses with the redo text and writes nothing; a
+/// refusing gate comes back with core's text unchanged and leaves the store as the earlier
+/// attempt left it; once the gate admits, the same store completes.
+#[test]
+fn rg4_the_redo_arm_refused_by_the_gate_is_unchanged_and_resumes_once_admitted() {
+    let mut fake = Fake::fixture();
+    fake.kill = Some((2, true));
+    let _ = block(run(&mut fake, &plan(true), &mut admits));
+    fake.reboot();
+    assert_eq!(block(detect(&mut fake)), Ok(Arm::Redo));
+    let interrupted = fake.keys.clone();
+
+    let mut unfit = fake.clone();
+    unfit.version = "redis_version:7.0.15";
+    unfit.log.clear();
+    let refusal = block(run(&mut unfit, &plan(true), &mut never)).expect_err("unfit");
+    assert_eq!(refusal.word, Some(Word::Unsupported));
+    assert!(
+        refusal
+            .text
+            .contains("this interrupted upgrade's keyspace is on redis/valkey 7"),
+        "{refusal:?}"
+    );
+    assert_nothing_written(&unfit);
+
+    let core = "CONFIG: add credentials.at_rest.key, then start 1.6.0 again";
+    let refusal = block(run(&mut fake, &plan(true), &mut |_| Err(core.to_string())))
+        .expect_err("the gate refused");
+    assert_eq!(refusal.render(), core);
+    assert_eq!(fake.keys, interrupted, "as the earlier attempt left it");
+
+    let mut asked = Vec::new();
+    let (arm, _) = block(run(&mut fake, &plan(true), &mut |n| {
+        asked.push(n);
+        Ok(())
+    }))
+    .expect("completed");
+    assert_eq!((arm, asked), (Arm::Redo, vec![1]));
+    assert!(fake.keys.contains_key(META));
+
+    let mut fake = Fake::fit();
+    fake.put("busbar:schema", Item::Str(SENTINEL.to_vec()));
+    let refusal = block(detect(&mut fake)).expect_err("no saved schema");
+    assert_eq!(refusal.word, Some(Word::Unknown));
+}
+
+/// (29) A 1.5.5 that writes after the move is caught at the point of no return: LIVE_WRITER
+/// naming the key, IMPORT deleted, poison and move kept, the key kept, no marker. Once it is
+/// handled, the next boot redoes and completes.
+#[test]
+fn a_1_5_5_write_after_the_move_is_refused_and_the_next_boot_redoes() {
+    let mut fake = Fake::fixture();
+    fake.hook = Some(|f| f.put("busbar:usage:vk_a:1700000120", hash(&[("requests", "1")])));
+    let refusal = block(run(&mut fake, &plan(true), &mut admits)).expect_err("reappeared");
+    assert_eq!(refusal.word, Some(Word::LiveWriter));
+    assert!(
+        refusal.text.contains("busbar:usage:vk_a:1700000120"),
+        "{refusal:?}"
+    );
+    assert!(fake.import().is_empty(), "IMPORT deleted");
+    assert!(fake
+        .keys
+        .contains_key(b"busbar:usage:vk_a:1700000120".as_slice()));
+    assert!(fake.keys.contains_key(b"busbar155:schema".as_slice()));
+    assert!(!fake.keys.contains_key(META) && !fake.keys.contains_key(LOCK));
+
+    fake.keys.remove(b"busbar:usage:vk_a:1700000120".as_slice());
+    let (arm, _) = block(run(&mut fake, &plan(true), &mut admits)).expect("redone");
+    assert_eq!(arm, Arm::Redo);
+    let mut whole = Fake::fixture();
+    block(run(&mut whole, &plan(true), &mut admits)).expect("uninterrupted");
+    assert_eq!(fake.keys, whole.keys);
+}
+
+/// (20) Nothing invented: an IMPORT row altered after it is written fails the verify, and every
+/// IMPORT row is deleted; no marker is written.
+#[test]
+fn an_altered_import_row_fails_the_verify() {
+    let mut fake = Fake::fixture();
+    fake.hook = Some(|f| {
+        let key = f.import()[0].clone();
+        f.keys.insert(key, Item::Str(vec![1, 0, 0, 0]));
+    });
+    let refusal = block(run(&mut fake, &plan(true), &mut admits)).expect_err("verify");
+    assert_eq!(refusal.word, Some(Word::Verify), "{refusal:?}");
+    assert!(fake.import().is_empty(), "IMPORT deleted");
+    assert!(!fake.keys.contains_key(META));
+}
+
+/// (14) An idle 1.5.5 client on the store's db is a live writer, retried every second for 10 s;
+/// this connection, a `busbar-1.6` peer, a replica link and a client on another db are not.
+/// `CLIENT LIST` denied fails closed with the grant text.
+#[test]
+fn live_writers_are_listed_and_refused_after_ten_seconds() {
+    let list = format!(
+        "id={OWN} addr=127.0.0.1:50000 name=busbar-1.6 flags=N db=0\n\
+         id=8 addr=10.0.0.2:41000 name=busbar-1.6 flags=N db=0\n\
+         id=9 addr=10.0.0.3:6379 name= flags=S db=0\n\
+         id=10 addr=10.0.0.4:42000 name= flags=N db=1\n\
+         id=12 addr=10.0.0.5:43000 name= idle=4 flags=N db=0\n"
+    );
+    assert_eq!(
+        others(list.as_bytes(), 0, OWN),
+        ["id=12 addr=10.0.0.5:43000 name="]
+    );
+    let mut fake = Fake::fixture();
+    fake.clients = list;
+    let before = fake.keys.clone();
+    let refusal = block(run(&mut fake, &plan(true), &mut never)).expect_err("a live writer");
+    assert_eq!(refusal.word, Some(Word::LiveWriter));
+    assert!(
+        refusal.text.contains("id=12 addr=10.0.0.5:43000"),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        fake.sent("CLIENT").len(),
+        1 + 1 + 10,
+        "SETNAME, ID, then ten lists"
+    );
+    assert_eq!(fake.pauses, 9);
+    assert_eq!(fake.keys, before, "no lease taken");
+
+    let mut fake = Fake::fit();
+    fake.list_denied = true;
+    let refusal = block(live_writers(&mut fake, 0)).expect_err("denied");
+    assert_eq!(refusal.word, Some(Word::LiveWriter));
+    assert!(refusal.text.contains("grant +client|list"), "{refusal:?}");
+}
+
+/// (16) A peer's lease is waited on every second; once it is gone the store takes it.
+#[test]
+fn a_peer_lease_is_waited_on_then_taken() {
+    let mut fake = Fake::fit();
+    fake.lease_busy = 3;
+    let token = block(take_lease(&mut fake, &[7; 16])).expect("taken");
+    assert_eq!(fake.pauses, 3);
+    assert_eq!(token.len(), 32);
+    assert_eq!(fake.keys.get(LOCK), Some(&Item::Str(token.into_bytes())));
+}
+
+/// (9) and the fresh arm: 1.5.5 data under `durability: ephemeral` is CONFIG before any server
+/// check; an empty ephemeral db is left to `connected()`; an empty local db on an unfit server
+/// gets the fresh text, which makes no 1.5.5 claim; on a fit one it is one fenced call that
+/// writes the four sentinels and the native marker and drops the lease.
+#[test]
+fn ephemeral_guard_and_fresh_arm() {
+    let mut fake = Fake::fit().legacy();
+    let refusal = block(run(&mut fake, &plan(false), &mut never)).expect_err("guard");
+    assert_eq!(
+        refusal.render(),
+        "CONFIG: 1.5.5 data found, but this store is configured ephemeral; set durability: local"
+    );
+    assert_eq!(fake.fit_calls(), 0);
+    assert_nothing_written(&fake);
+
+    let mut fake = Fake::fit();
+    assert_eq!(
+        block(run(&mut fake, &plan(false), &mut never)),
+        Ok((Arm::Fresh, None))
+    );
+    assert_eq!(fake.fit_calls(), 0);
+    assert!(fake.keys.is_empty());
+
+    let mut fake = Fake::fit();
+    fake.version = "redis_version:7.2.4";
+    let refusal = block(run(&mut fake, &plan(true), &mut never)).expect_err("unfit");
+    assert_eq!(
+        refusal.render(),
+        "UNSUPPORTED: this redis/valkey server is 7; busbar 1.6 needs a single-node server 8+: \
+         point `url` at one, then start 1.6.0"
+    );
+    assert_nothing_written(&fake);
+
+    let mut fake = Fake::fit();
+    assert_eq!(
+        block(run(&mut fake, &plan(true), &mut never)),
+        Ok((Arm::Fresh, None))
+    );
+    let mut expected: BTreeMap<Vec<u8>, Item> = STUBS
+        .iter()
+        .map(|k| (k.to_vec(), Item::Str(SENTINEL.to_vec())))
+        .collect();
+    expected.insert(META.to_vec(), Item::Str(native(PHYSICAL_VERSION)));
+    assert_eq!(fake.keys, expected);
+    assert_eq!(fake.fenced, 1);
+}
+
+/// The gate fails closed: with no host to ask, recoverable rows refuse CONFIG.
+#[test]
+fn the_gate_without_a_host_refuses_config() {
+    let refused = admit(None, 2).expect_err("no host");
+    assert!(
+        refused.starts_with("CONFIG: this store holds 2 recoverable"),
+        "{refused}"
+    );
+}

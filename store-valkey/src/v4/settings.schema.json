@@ -1,37 +1,25 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "additionalProperties": false,
   "required": [
-    "url",
-    "input_budget",
-    "durability"
+    "url"
   ],
   "properties": {
     "url": {
       "type": "string",
-      "minLength": 1,
-      "writeOnly": true,
-      "x-busbar-secret": true
+      "minLength": 1
     },
-    "connect_timeout_ms": {
-      "type": [
-        "integer",
-        "null"
-      ],
-      "minimum": 1
+    "durability": {
+      "type": "string",
+      "description": "local (the default) requires verified healthy AOF, appendfsync always and no fsync suppression; ephemeral makes no crash-durable acknowledgement claim. A 1.5.5 bag has none: `open` states `local` back."
     },
     "input_budget": {
       "type": "integer",
       "minimum": 1,
-      "description": "Per-instance input and descriptor allocation budget in bytes."
+      "description": "Per-instance request and reply budget in bytes (default 67108864)."
     },
-    "durability": {
-      "enum": [
-        "local",
-        "ephemeral"
-      ],
-      "description": "Local requires verified healthy AOF, appendfsync always and no fsync suppression. Ephemeral makes no crash-durable acknowledgement claim."
+    "connect_timeout_ms": {
+      "description": "A 1.5.x setting: `open` moves it to core's limits and drops it from the bag."
     }
   }
 }
