@@ -1168,12 +1168,27 @@ fn ephemeral_guard_and_fresh_arm() {
     assert_eq!(fake.fenced, 1);
 }
 
-/// The gate fails closed: with no host to ask, recoverable rows refuse CONFIG.
+/// The gate fails closed: when core's gate refuses the recoverable rows, the store opens with
+/// core's text unchanged, having written nothing.
 #[test]
-fn the_gate_without_a_host_refuses_config() {
-    let refused = admit(None, 2).expect_err("no host");
-    assert!(
-        refused.starts_with("CONFIG: this store holds 2 recoverable"),
-        "{refused}"
+fn the_gate_refusing_recoverable_rows_refuses_config_and_writes_nothing() {
+    let mut fake = Fake::fixture();
+    fake.put(
+        "busbar:cred:vk_b:sigv4:0",
+        Item::Str(cred("Recoverable", "vk_b", 0)),
     );
+    let Some(Item::Zset(members)) = fake.keys.get_mut(b"busbar:creds:byrev".as_slice()) else {
+        panic!("the fixture's credential index")
+    };
+    members.push(s("vk_b:sigv4:0"));
+    let before = fake.keys.clone();
+    let core = "CONFIG: this store holds 2 recoverable credentials; add credentials.at_rest.key";
+    let refused = block(run(&mut fake, &plan(true), &mut |n| {
+        assert_eq!(n, 2);
+        Err(core.to_string())
+    }))
+    .expect_err("the gate refused");
+    assert_eq!(refused.word, None);
+    assert_eq!(refused.render(), core);
+    assert_eq!(fake.keys, before, "nothing written");
 }
