@@ -1,0 +1,1711 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE STORE'S OWN UPGRADE: a 1.5.5 keyspace brought to 1.6 by the store's own open
+//! (MIGRATE-ON-BOOT r41 §5, §A4, §A5 valkey, §A9 item 6).
+//!
+//! The order is fixed: **detect** (the current path is one `GET busbar:v4:metadata`) →
+//! **ephemeral guard** → **`server_fit`** (after the arm is chosen; never on text E or UNKNOWN) →
+//! `CLIENT SETNAME busbar-1.6` → **live-writer check** (the server's idle `timeout` goes into the
+//! report as a WARN) → **lease** (`busbar:migrate:lock`, a fencing token), re-detect under it →
+//! **preflight** (a discarding conversion of the live names, which counts the recoverable
+//! credentials) → **the recoverable gate** → clean `busbar:v4:*` → **poison** → **move** to
+//! `busbar155:*` → **convert** from the saved copies into IMPORT → **verify** both ways →
+//! live-writer check and **reappearance** → SUMMARY → **record** `busbar:v4:metadata` with the
+//! lease `DEL`. A fresh local db is one fenced call (mode F). Every write is one call of the fenced
+//! script `MOVE155`, so a stalled node can never write after another took the lease.
+//!
+//! A kill anywhere converges on the next boot: before the poison the keyspace is as 1.5.5 left it;
+//! after it, detect finds the redo arm (the sentinel, no metadata, `busbar155:schema` = 6), which
+//! deletes every `busbar:v4:*` key, finishes the move and converts again (P (33)).
+//!
+//! Off the request path: it runs once per open, before the first op, so this module carries no
+//! request-path marker.
+
+use crate::fit::{config_get, server_fit, Fail, Server, Unfit};
+use crate::resp::Value;
+use crate::Hex;
+use busbar_contract::abi::sdk::conn::Host;
+use busbar_contract::abi::sdk::digest::sha256;
+use busbar_contract::abi::sdk::store::cells::{self, table, Cell, HEADLESS, IMPORT_NS};
+use busbar_contract::abi::sdk::store::v4::metadata;
+use busbar_contract::abi::sdk::store::v4::slot::{
+    PHYSICAL_VERSION, RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION,
+};
+use busbar_contract::plugin::markers::StoreKind;
+use std::collections::{BTreeMap, BTreeSet};
+use zeroize::Zeroize;
+
+/// The native marker: present means current (the current path's one read).
+pub(crate) const META: &[u8] = b"busbar:v4:metadata";
+/// 1.5.5's schema marker (`6`), and its saved copy once the poison has run.
+const SCHEMA: &[u8] = b"busbar:schema";
+const SAVED_SCHEMA: &[u8] = b"busbar155:schema";
+/// The lease: a fencing token, `SET NX PX` with 16 random bytes.
+pub(crate) const LOCK: &[u8] = b"busbar:migrate:lock";
+/// The sentinel the poison leaves under 1.5.5's names, and every 1.6 connection's client name.
+pub(crate) const SENTINEL: &[u8] = b"busbar-1.6";
+/// The four 1.5.5 names the poison leaves holding the sentinel (1.5.5's own open fails on them).
+pub(crate) const STUBS: [&[u8]; 4] = [
+    b"busbar:schema",
+    b"busbar:revision",
+    b"busbar:denylist",
+    b"busbar:audit",
+];
+/// 1.5.5's names, and their saved copies once moved.
+const LIVE: &[u8] = b"busbar:";
+const SAVED: &[u8] = b"busbar155:";
+/// Every 1.5.5 family (native is `busbar:v4:*`).
+const OLD: &[u8] = b"busbar:[^v]*";
+const LEASE_MS: &[u8] = b"30000";
+/// The live-writer check: retried every second for 10 s.
+const LIVE_CHECKS: u32 = 10;
+/// A peer's lease is waited on every second for 15 minutes.
+const LEASE_POLLS: u32 = 900;
+/// Detects in a row that may find the keyspace changed under the lease before the store refuses.
+const DETECTS: u32 = 3;
+/// Members read, and IMPORT rows written, per page.
+const PAGE: usize = 512;
+/// The fenced release: deletes the lease only while it is still this attempt's.
+pub(crate) const RELEASE: &[u8] =
+    b"if redis.call('GET',KEYS[1])==ARGV[1] then redis.call('DEL',KEYS[1]) return 1 end return 0";
+/// THE FENCED SCRIPT. Mode P poisons (each stub's 1.5.5 value renamed to `busbar155:`, never over
+/// a saved copy, then the sentinel), F is P then the marker and the lease `DEL` (fresh), M moves a
+/// page of names, I inserts a page of IMPORT rows (none may exist), D deletes a page, C writes the
+/// marker and deletes the lease (record), R renews. Each first proves the lease is still its own.
+pub(crate) const MOVE155: &[u8] = br"if redis.call('GET',KEYS[1])~=ARGV[1] then return 'LEASE_LOST' end
+redis.call('PEXPIRE',KEYS[1],30000)
+local m=ARGV[2]
+local function saved(k) return 'busbar155:'..string.sub(k,8) end
+if m=='P' or m=='F' then
+  local stubs={'busbar:schema','busbar:revision','busbar:denylist','busbar:audit'}
+  local old={}
+  for i,k in ipairs(stubs) do
+    local t=redis.call('TYPE',k).ok
+    old[i]=t~='none' and not (t=='string' and redis.call('GET',k)=='busbar-1.6')
+    if old[i] and redis.call('EXISTS',saved(k))==1 then return 'UNKNOWN '..k end
+  end
+  for i,k in ipairs(stubs) do
+    if old[i] then redis.call('RENAME',k,saved(k)) end
+    redis.call('SET',k,'busbar-1.6')
+  end
+  if m=='P' then return 'OK' end
+end
+if m=='M' then
+  for i=3,#ARGV do
+    if redis.call('EXISTS',ARGV[i])==1 and redis.call('EXISTS',saved(ARGV[i]))==1 then return 'LIVE '..ARGV[i] end
+  end
+  for i=3,#ARGV do
+    if redis.call('EXISTS',ARGV[i])==1 then redis.call('RENAME',ARGV[i],saved(ARGV[i])) end
+  end
+  return 'OK'
+end
+if m=='I' then
+  local seen={}
+  for i=3,#ARGV,2 do
+    if seen[ARGV[i]] or redis.call('EXISTS',ARGV[i])==1 then return 'EXISTS '..ARGV[i] end
+    seen[ARGV[i]]=true
+  end
+  for i=3,#ARGV,2 do redis.call('SET',ARGV[i],ARGV[i+1]) end
+  return 'OK'
+end
+if m=='D' then
+  for i=3,#ARGV do redis.call('DEL',ARGV[i]) end
+  return 'OK'
+end
+if m=='F' or m=='C' then
+  redis.call('SET','busbar:v4:metadata',ARGV[3])
+  redis.call('DEL',KEYS[1])
+  return 'OK'
+end
+if m=='R' then return 'OK' end
+return redis.error_reply('MOVE155: unknown mode')";
+/// What a fenced call refuses with when another node holds the lease now.
+const LEASE_LOST: &str = "another busbar 1.6 node took busbar:migrate:lock from this one, so this \
+                          one wrote nothing more; start it again once that node is done";
+/// The R0 tables by tag, for the report.
+const TABLES: [&str; 8] = [
+    "SUMMARY",
+    "KEY",
+    "CREDENTIAL",
+    "REVISION",
+    "DENY",
+    "USAGE",
+    "METERING",
+    "AUDIT",
+];
+
+/// What detect found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Arm {
+    /// `busbar:v4:metadata` holds this store's physical format.
+    Current,
+    /// An empty keyspace.
+    Fresh,
+    /// 1.5.5's format 6.
+    Migrate,
+    /// An interrupted upgrade: the sentinel, no metadata, and the saved schema 6.
+    Redo,
+}
+
+impl Arm {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Fresh => "fresh",
+            Self::Migrate => "migrate",
+            Self::Redo => "redo",
+        }
+    }
+}
+
+/// The refusal's word (busbar-migrate's vocabulary).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Word {
+    Newer,
+    Unsupported,
+    Unknown,
+    Config,
+    LiveWriter,
+    Verify,
+    Store,
+}
+
+/// Why the store did not open. `word` is `None` for core's own text (the gate), returned unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub(crate) word: Option<Word>,
+    pub(crate) text: String,
+}
+
+impl Refusal {
+    /// `WORD: text`, or core's text as it came.
+    pub(crate) fn render(&self) -> String {
+        let word = match self.word {
+            None => return self.text.clone(),
+            Some(Word::Newer) => "NEWER",
+            Some(Word::Unsupported) => "UNSUPPORTED",
+            Some(Word::Unknown) => "UNKNOWN",
+            Some(Word::Config) => "CONFIG",
+            Some(Word::LiveWriter) => "LIVE_WRITER",
+            Some(Word::Verify) => "VERIFY",
+            Some(Word::Store) => "STORE",
+        };
+        format!("{word}: {}", self.text)
+    }
+}
+
+fn refuse(word: Word, text: impl Into<String>) -> Refusal {
+    Refusal {
+        word: Some(word),
+        text: text.into(),
+    }
+}
+
+fn store(what: &str) -> impl FnOnce(Fail) -> Refusal + '_ {
+    move |fail| refuse(Word::Store, format!("valkey {what}: {}", fail.text))
+}
+
+fn lossy(key: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(key)
+}
+
+/// A value 1.5.5's own read fails on: UNKNOWN naming its key.
+fn unread(key: &[u8], what: &str) -> Refusal {
+    refuse(
+        Word::Unknown,
+        format!("{} is not what 1.5.5 reads: {what}", lossy(key)),
+    )
+}
+
+/// The counts SUMMARY carries, by R0 tag (1-7), and what the report adds.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Tally {
+    /// The source's rows, counted from `busbar155:*` independently of the converter (§A4).
+    pub(crate) source: [u64; 8],
+    /// IMPORT rows written.
+    pub(crate) emitted: [u64; 8],
+    /// Σ fold of those rows: a usage cell its head (if read) plus its models, every other row 1.
+    pub(crate) fold: [u64; 8],
+    /// Usage cells with no head.
+    pub(crate) headless: u64,
+    /// What 1.5.5 never returns: dangling members and rows in no index.
+    pub(crate) ignored: u64,
+    /// Credential rows whose `secret_form` is `"Recoverable"`.
+    pub(crate) recoverable: u64,
+}
+
+/// What the attempt reports into MIGRATION_COMPLETED: the store, the arm, the per-tag counts, and
+/// the idle-client WARN when the server closes idle clients.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Report {
+    pub(crate) arm: Arm,
+    pub(crate) tally: Tally,
+    /// `CONFIG GET timeout` when it is not 0, in seconds.
+    pub(crate) idle_timeout: Option<String>,
+}
+
+impl Report {
+    /// The report's lines, in order.
+    pub(crate) fn lines(&self) -> Vec<String> {
+        let t = &self.tally;
+        let tables: Vec<String> = (1..TABLES.len())
+            .map(|tag| format!("{} {} of {}", TABLES[tag], t.fold[tag], t.source[tag]))
+            .collect();
+        let mut lines = vec![
+            format!("store {}: arm {}", crate::NAME, self.arm.as_str()),
+            format!("rows imported of source rows: {}", tables.join(", ")),
+            format!(
+                "recoverable credentials {}, usage cells without a head {}, ignored {}",
+                t.recoverable, t.headless, t.ignored
+            ),
+        ];
+        if let Some(seconds) = &self.idle_timeout {
+            lines.push(format!(
+                "WARN: this server closes clients idle for {seconds} s, so an idle 1.5.5 cannot \
+                 be listed; confirm every 1.5.5 instance is stopped"
+            ));
+        }
+        lines
+    }
+}
+
+/// What a 1.5.5 credential row says about its secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    Recoverable,
+    Other,
+    Malformed,
+}
+
+/// A credential row's form, read in place: `{"meta":{…,"secret_form":"Recoverable",…},"secret":…}`.
+/// The secret is skipped, never copied.
+pub(crate) fn form(row: &[u8]) -> Form {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        meta: Meta,
+    }
+    #[derive(serde::Deserialize)]
+    struct Meta {
+        #[serde(default)]
+        secret_form: Option<String>,
+    }
+    match busbar_contract::json::parse::<Row>(row) {
+        Err(_) => Form::Malformed,
+        Ok(row) if row.meta.secret_form.as_deref() == Some("Recoverable") => Form::Recoverable,
+        Ok(_) => Form::Other,
+    }
+}
+
+/// What the data step needs of the open.
+#[derive(Debug, Clone)]
+pub(crate) struct Plan {
+    /// `durability: local`.
+    pub(crate) local: bool,
+    /// The URL's database: the live-writer check counts clients on it.
+    pub(crate) db: i64,
+    /// The native marker the record writes: this open's proposed metadata, as it persists.
+    pub(crate) meta: Vec<u8>,
+    /// IMPORT's record prefix in that dataset: `busbar:v4:{<dataset>}:r:<IMPORT_NS>:`.
+    pub(crate) import: String,
+}
+
+/// The store's own upgrade, run before `connected()`. `Ok` is the arm `connected()` then serves,
+/// with the report of a migrate or redo arm.
+///
+/// # Errors
+/// The arm's refusal. Before the poison nothing is written but the lease, which is released.
+pub(crate) async fn run<S, G>(
+    s: &mut S,
+    plan: &Plan,
+    gate: &mut G,
+) -> Result<(Arm, Option<Report>), Refusal>
+where
+    S: Server,
+    G: FnMut(u64) -> Result<(), String> + Send,
+{
+    for _ in 0..DETECTS {
+        let arm = detect(s).await?;
+        if arm == Arm::Current {
+            return Ok((arm, None));
+        }
+        if !plan.local {
+            return match arm {
+                Arm::Fresh => Ok((arm, None)),
+                _ => Err(refuse(
+                    Word::Config,
+                    "1.5.5 data found, but this store is configured ephemeral; set durability: \
+                     local",
+                )),
+            };
+        }
+        if let Err(unfit) = server_fit(s, plan.local).await {
+            return Err(fit_refusal(arm, &unfit));
+        }
+        let mut report = Report {
+            arm,
+            tally: Tally::default(),
+            idle_timeout: None,
+        };
+        if arm != Arm::Fresh {
+            let name: [&[u8]; 3] = [b"CLIENT", b"SETNAME", SENTINEL];
+            s.call(&name).await.map_err(|f| {
+                refuse(
+                    Word::Config,
+                    format!(
+                        "CLIENT SETNAME was refused ({}): grant +client|setname for the upgrade",
+                        f.text
+                    ),
+                )
+            })?;
+            report.idle_timeout = idle_timeout(s).await?;
+            live_writers(s, plan.db).await?;
+        }
+        let lease = take_lease(s).await?;
+        match detect(s).await {
+            Ok(now) if now == arm => {}
+            Ok(_) => {
+                release(s, &lease).await;
+                continue;
+            }
+            Err(refusal) => {
+                release(s, &lease).await;
+                return Err(refusal);
+            }
+        }
+        let done = if arm == Arm::Fresh {
+            fenced(s, &lease, b"F", &[plan.meta.as_slice()]).await
+        } else {
+            upgrade(s, plan, &lease, &mut report, gate).await
+        };
+        if let Err(refusal) = done {
+            release(s, &lease).await;
+            return Err(refusal);
+        }
+        return Ok((arm, (arm != Arm::Fresh).then_some(report)));
+    }
+    Err(refuse(
+        Word::Unknown,
+        "the keyspace changed under the lease on three detects in a row; nothing was written",
+    ))
+}
+
+/// The migrate and redo arms under the lease.
+async fn upgrade<S, G>(
+    s: &mut S,
+    plan: &Plan,
+    lease: &str,
+    report: &mut Report,
+    gate: &mut G,
+) -> Result<(), Refusal>
+where
+    S: Server,
+    G: FnMut(u64) -> Result<(), String> + Send,
+{
+    if report.arm == Arm::Migrate {
+        // Every UNKNOWN the data can cause fires here, with the source untouched.
+        let mut seen = Tally::default();
+        let mut discard = Sink::new(Mode::Discard, lease, &plan.import);
+        convert(s, LIVE, &mut discard, &mut seen).await?;
+        report.tally.recoverable = seen.recoverable;
+    } else {
+        // Redo: an earlier attempt passed the preflight; the saved copies are counted first.
+        report.tally.recoverable = preflight(s).await?.recoverable;
+    }
+    if report.tally.recoverable > 0 {
+        gate(report.tally.recoverable).map_err(|text| Refusal { word: None, text })?;
+    }
+    // With no marker nothing under busbar:v4: was committed: an earlier attempt's IMPORT rows.
+    let native = scan_all(s, b"busbar:v4:*").await?;
+    delete(s, lease, &native).await?;
+    fenced(s, lease, b"P", &[]).await?;
+    sweep(s, lease, true).await?;
+    let done = data_step(s, plan, lease, report).await;
+    if let Err(refusal) = &done {
+        if refusal.text != LEASE_LOST {
+            // Poison, move and lease stay; the next boot redoes. A failed delete is redone there.
+            if let Ok(rows) = scan_all(s, format!("{}*", plan.import).as_bytes()).await {
+                let _ = delete(s, lease, &rows).await;
+            }
+        }
+    }
+    done
+}
+
+/// Convert from the saved copies, verify both ways, check for writers, write SUMMARY, record.
+async fn data_step<S: Server>(
+    s: &mut S,
+    plan: &Plan,
+    lease: &str,
+    report: &mut Report,
+) -> Result<(), Refusal> {
+    let mut sink = Sink::new(Mode::Write, lease, &plan.import);
+    let mut tally = Tally::default();
+    convert(s, SAVED, &mut sink, &mut tally).await?;
+    let digest = sink.digest;
+    // (i) Nothing invented: every IMPORT row re-derived byte for byte, and no other row.
+    let mut check = Sink::new(Mode::Check, lease, &plan.import);
+    let mut again = Tally::default();
+    convert(s, SAVED, &mut check, &mut again).await?;
+    let written = scan_all(s, format!("{}*", plan.import).as_bytes())
+        .await?
+        .len() as u64;
+    if written != tally.emitted.iter().sum::<u64>() || again.fold != tally.fold {
+        return Err(refuse(
+            Word::Verify,
+            format!(
+                "IMPORT holds {written} rows, but the conversion wrote {}; the IMPORT rows were \
+                 deleted",
+                tally.emitted.iter().sum::<u64>()
+            ),
+        ));
+    }
+    // (ii) Nothing dropped: per table, the rows imported equal the source's own count.
+    tally.source = source_rows(s).await?;
+    let counts = TABLES
+        .iter()
+        .zip(tally.source.iter().zip(&tally.fold))
+        .skip(1);
+    for (name, (source, fold)) in counts {
+        if fold != source {
+            return Err(refuse(
+                Word::Verify,
+                format!(
+                    "{name}: the source holds {source} rows, but {fold} were imported; the IMPORT \
+                     rows were deleted"
+                ),
+            ));
+        }
+    }
+    sink.row(s, cells::key(table::SUMMARY, &[]), summary(&tally, &digest))
+        .await?;
+    sink.flush(s).await?;
+    report.tally = Tally {
+        recoverable: report.tally.recoverable,
+        ..tally
+    };
+    // The point of no return: no 1.5.5 connected, and none wrote under its names since the move.
+    live_writers(s, plan.db).await?;
+    let (found, first) = sweep(s, lease, false).await?;
+    if let Some(first) = first {
+        return Err(refuse(
+            Word::LiveWriter,
+            format!(
+                "a 1.5.5 wrote {found} keys after the upgrade moved its data, e.g. {}; stop every \
+                 1.5.5 instance, export them with the guide's command to reconcile billing and \
+                 audit, delete them, and start 1.6.0 again. This attempt: {}",
+                lossy(&first),
+                report.lines().join("; ")
+            ),
+        ));
+    }
+    fenced(s, lease, b"C", &[plan.meta.as_slice()]).await
+}
+
+/// The SUMMARY row (§A4): from 6 to this store's format, per table source, emitted and consumed
+/// (0; core's), then headless, ignored and the digest of every row written.
+fn summary(t: &Tally, digest: &[u8; 32]) -> Vec<u8> {
+    let mut row = vec![Cell::Int(6), Cell::Int(i64::from(PHYSICAL_VERSION))];
+    for (source, emitted) in t.source.iter().zip(&t.emitted).skip(1) {
+        row.extend([int(*source), int(*emitted), Cell::Int(0)]);
+    }
+    row.extend([int(t.headless), int(t.ignored), Cell::Blob(digest)]);
+    cells::value(&row)
+}
+
+fn int<'a>(v: u64) -> Cell<'a> {
+    Cell::Int(i64::try_from(v).unwrap_or(i64::MAX))
+}
+
+fn opt_int<'a>(v: Option<u64>) -> Cell<'a> {
+    v.map_or(Cell::Null, int)
+}
+
+fn opt_text(v: Option<&str>) -> Cell<'_> {
+    v.map_or(Cell::Null, Cell::Text)
+}
+
+/// Where converted rows go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Nowhere: the preflight.
+    Discard,
+    /// Into IMPORT, a page per fenced call.
+    Write,
+    /// Compared with what IMPORT holds: the verify.
+    Check,
+}
+
+struct Sink<'a> {
+    mode: Mode,
+    lease: &'a str,
+    import: &'a str,
+    batch: Vec<Vec<u8>>,
+    /// The rows so far, chained: sha256(previous ‖ key ‖ value).
+    digest: [u8; 32],
+    /// Rows seen: a read-only pass renews the lease every page.
+    rows: usize,
+}
+
+impl<'a> Sink<'a> {
+    fn new(mode: Mode, lease: &'a str, import: &'a str) -> Self {
+        Self {
+            mode,
+            lease,
+            import,
+            batch: Vec::new(),
+            digest: [0; 32],
+            rows: 0,
+        }
+    }
+
+    /// One R0 row. The value is wiped once used: a credential row holds its secret.
+    async fn row<S: Server>(
+        &mut self,
+        s: &mut S,
+        key: Vec<u8>,
+        mut value: Vec<u8>,
+    ) -> Result<(), Refusal> {
+        let mut link = Vec::with_capacity(32 + key.len() + value.len());
+        link.extend_from_slice(&self.digest);
+        link.extend_from_slice(&key);
+        link.extend_from_slice(&value);
+        self.digest = sha256(&link);
+        link.zeroize();
+        let physical = format!("{}{}", self.import, Hex(&key)).into_bytes();
+        let mut stored = Vec::with_capacity(value.len() + 1);
+        stored.push(1);
+        stored.extend_from_slice(&value);
+        value.zeroize();
+        match self.mode {
+            Mode::Discard => stored.zeroize(),
+            Mode::Write => {
+                self.batch.push(physical);
+                self.batch.push(stored);
+                if self.batch.len() >= 2 * PAGE {
+                    self.flush(s).await?;
+                }
+            }
+            Mode::Check => {
+                let get: [&[u8]; 2] = [b"GET", &physical];
+                let held = s.call(&get).await.map_err(store("GET"))?;
+                let same = matches!(&held, Value::Data(v) if *v == stored);
+                if let Value::Data(mut v) = held {
+                    v.zeroize();
+                }
+                stored.zeroize();
+                if !same {
+                    return Err(refuse(
+                        Word::Verify,
+                        format!(
+                            "IMPORT row {} is not what busbar155:* converts to; the IMPORT rows \
+                             were deleted",
+                            lossy(&physical)
+                        ),
+                    ));
+                }
+            }
+        }
+        self.rows += 1;
+        if self.mode != Mode::Write && self.rows % PAGE == 0 {
+            self.flush(s).await?;
+        }
+        Ok(())
+    }
+
+    /// Writes the page (or renews the lease when nothing is written), then wipes it.
+    async fn flush<S: Server>(&mut self, s: &mut S) -> Result<(), Refusal> {
+        let page: Vec<&[u8]> = self.batch.iter().map(Vec::as_slice).collect();
+        let done = if self.mode != Mode::Write {
+            fenced(s, self.lease, b"R", &[]).await
+        } else if page.is_empty() {
+            Ok(())
+        } else {
+            fenced(s, self.lease, b"I", &page).await
+        };
+        drop(page);
+        for v in &mut self.batch {
+            v.zeroize();
+        }
+        self.batch.clear();
+        done
+    }
+}
+
+/// One fenced call of `MOVE155` in `mode`.
+async fn fenced<S: Server>(
+    s: &mut S,
+    lease: &str,
+    mode: &[u8],
+    args: &[&[u8]],
+) -> Result<(), Refusal> {
+    let head: [&[u8]; 6] = [b"EVAL", MOVE155, b"1", LOCK, lease.as_bytes(), mode];
+    let mut call: Vec<&[u8]> = Vec::with_capacity(head.len() + args.len());
+    call.extend_from_slice(&head);
+    call.extend_from_slice(args);
+    let answer = match s.call(&call).await.map_err(store("MOVE155"))? {
+        Value::Data(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Value::Status(text) => text,
+        other => {
+            return Err(refuse(
+                Word::Store,
+                format!("MOVE155 answered {}", other.shape()),
+            ))
+        }
+    };
+    let (what, key) = answer.split_once(' ').unwrap_or((answer.as_str(), ""));
+    match what {
+        "OK" => Ok(()),
+        "LEASE_LOST" => Err(refuse(Word::LiveWriter, LEASE_LOST)),
+        "LIVE" => Err(refuse(
+            Word::LiveWriter,
+            format!(
+                "a 1.5.5 wrote {key} again after the upgrade moved it; stop every 1.5.5 \
+                 instance, export it with the guide's command, delete it, and start 1.6.0 again"
+            ),
+        )),
+        "UNKNOWN" => Err(refuse(
+            Word::Unknown,
+            format!(
+                "{key} holds a 1.5.5 value and its saved busbar155: copy exists too, which no \
+                 busbar release writes; nothing more was written"
+            ),
+        )),
+        _ => Err(refuse(
+            Word::Unknown,
+            format!("two 1.5.5 rows convert to one IMPORT row ({key}); nothing more was written"),
+        )),
+    }
+}
+
+/// Every 1.5.5 key but the stubs and the lease: moved to `busbar155:` a page per fenced call
+/// (`apply`), or only counted (the reappearance rule). The count, and the first key found.
+async fn sweep<S: Server>(
+    s: &mut S,
+    lease: &str,
+    apply: bool,
+) -> Result<(u64, Option<Vec<u8>>), Refusal> {
+    let (mut found, mut first) = (0, None);
+    let mut cursor = b"0".to_vec();
+    loop {
+        let (next, keys) = page(
+            s,
+            &[b"SCAN".as_slice()],
+            &cursor,
+            &[
+                b"MATCH".as_slice(),
+                OLD,
+                b"COUNT".as_slice(),
+                b"1000".as_slice(),
+            ],
+        )
+        .await?;
+        let keys: Vec<Vec<u8>> = keys
+            .into_iter()
+            .filter(|k| k.as_slice() != LOCK && !STUBS.contains(&k.as_slice()))
+            .collect();
+        found += keys.len() as u64;
+        if first.is_none() {
+            first = keys.first().cloned();
+        }
+        if apply && !keys.is_empty() {
+            let names: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+            fenced(s, lease, b"M", &names).await?;
+        }
+        if next == b"0" {
+            return Ok((found, first));
+        }
+        cursor = next;
+    }
+}
+
+/// Deletes `keys` through the fence, a page per call.
+async fn delete<S: Server>(
+    s: &mut S,
+    lease: &str,
+    keys: &BTreeSet<Vec<u8>>,
+) -> Result<(), Refusal> {
+    let keys: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+    for batch in keys.chunks(PAGE) {
+        fenced(s, lease, b"D", batch).await?;
+    }
+    Ok(())
+}
+
+/// One page of a cursor command (`SCAN`, `SSCAN key`): `head`, the cursor, then `tail`.
+async fn page<S: Server>(
+    s: &mut S,
+    head: &[&[u8]],
+    cursor: &[u8],
+    tail: &[&[u8]],
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), Refusal> {
+    let mut args: Vec<&[u8]> = head.to_vec();
+    args.push(cursor);
+    args.extend_from_slice(tail);
+    let shape = || {
+        refuse(
+            Word::Store,
+            format!("{} answered something other than a page", lossy(head[0])),
+        )
+    };
+    let answer = match s.call(&args).await {
+        Ok(answer) => answer,
+        Err(fail) if fail.text.starts_with("WRONGTYPE") => {
+            return Err(unread(head[head.len() - 1], "it is not a set"))
+        }
+        Err(fail) => return Err(store("SCAN")(fail)),
+    };
+    let Value::Array(answer) = answer else {
+        return Err(shape());
+    };
+    let mut answer = answer.into_iter();
+    let (Some(Value::Data(next)), Some(Value::Array(items)), None) =
+        (answer.next(), answer.next(), answer.next())
+    else {
+        return Err(shape());
+    };
+    let mut keys = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Data(key) = item else {
+            return Err(shape());
+        };
+        keys.push(key);
+    }
+    Ok((next, keys))
+}
+
+/// Every item of a cursor command, each once.
+async fn cursor_all<S: Server>(
+    s: &mut S,
+    head: &[&[u8]],
+    tail: &[&[u8]],
+) -> Result<BTreeSet<Vec<u8>>, Refusal> {
+    let mut out = BTreeSet::new();
+    let mut cursor = b"0".to_vec();
+    loop {
+        let (next, keys) = page(s, head, &cursor, tail).await?;
+        out.extend(keys);
+        if next == b"0" {
+            return Ok(out);
+        }
+        cursor = next;
+    }
+}
+
+/// Every key matching `pattern`, each once.
+async fn scan_all<S: Server>(s: &mut S, pattern: &[u8]) -> Result<BTreeSet<Vec<u8>>, Refusal> {
+    cursor_all(
+        s,
+        &[b"SCAN".as_slice()],
+        &[
+            b"MATCH".as_slice(),
+            pattern,
+            b"COUNT".as_slice(),
+            b"1000".as_slice(),
+        ],
+    )
+    .await
+}
+
+/// `ZRANGE set start start+PAGE-1`.
+async fn zpage<S: Server>(s: &mut S, set: &[u8], start: usize) -> Result<Vec<Vec<u8>>, Refusal> {
+    let (from, to) = (start.to_string(), (start + PAGE - 1).to_string());
+    let range: [&[u8]; 4] = [b"ZRANGE", set, from.as_bytes(), to.as_bytes()];
+    let members = match s.call(&range).await {
+        Ok(Value::Array(members)) => members,
+        Err(fail) if !fail.text.starts_with("WRONGTYPE") => return Err(store("ZRANGE")(fail)),
+        Ok(_) | Err(_) => return Err(unread(set, "it is not a sorted set")),
+    };
+    members
+        .into_iter()
+        .map(|m| match m {
+            Value::Data(m) => Ok(m),
+            _ => Err(unread(set, "a member is not a string")),
+        })
+        .collect()
+}
+
+/// `HGETALL key` as text pairs (1.5.5 reads every field name as text).
+async fn hgetall<S: Server>(s: &mut S, key: &[u8]) -> Result<Vec<(String, String)>, Refusal> {
+    let args: [&[u8]; 2] = [b"HGETALL", key];
+    let items = match s.call(&args).await {
+        Ok(Value::Array(items)) => items,
+        Err(fail) if !fail.text.starts_with("WRONGTYPE") => return Err(store("HGETALL")(fail)),
+        Ok(_) | Err(_) => return Err(unread(key, "it is not a hash")),
+    };
+    let mut out = Vec::with_capacity(items.len() / 2);
+    for pair in items.chunks(2) {
+        let [Value::Data(field), Value::Data(value)] = pair else {
+            return Err(unread(key, "a field is not a string"));
+        };
+        match (std::str::from_utf8(field), std::str::from_utf8(value)) {
+            (Ok(f), Ok(v)) => out.push((f.to_owned(), v.to_owned())),
+            _ => return Err(unread(key, "a field is not text")),
+        }
+    }
+    Ok(out)
+}
+
+/// A count reply (`ZCARD`, `SCARD`, `EXISTS`).
+async fn count<S: Server>(s: &mut S, args: &[&[u8]]) -> Result<u64, Refusal> {
+    match s.call(args).await.map_err(store("count"))? {
+        Value::Int(n) => Ok(u64::try_from(n).unwrap_or(0)),
+        other => Err(refuse(
+            Word::Store,
+            format!("{} answered {}", lossy(args[0]), other.shape()),
+        )),
+    }
+}
+
+fn text<'k>(bytes: &'k [u8], key: &[u8]) -> Result<&'k str, Refusal> {
+    std::str::from_utf8(bytes).map_err(|_| unread(key, "a name is not text"))
+}
+
+/// A 1.5.5 credential pointer `<key_id>:<kind>:<slot>` (v1.0.7 `parse_slot_pointer`).
+fn pointer(member: &[u8]) -> Option<()> {
+    let (rest, slot) = std::str::from_utf8(member).ok()?.rsplit_once(':')?;
+    rest.rsplit_once(':')?;
+    slot.parse::<u8>().ok().map(drop)
+}
+
+/// THE CONVERTER: every R0 row of the keyspace under `root`, as 1.5.5's own reads return it.
+async fn convert<S: Server>(
+    s: &mut S,
+    root: &[u8],
+    sink: &mut Sink<'_>,
+    t: &mut Tally,
+) -> Result<(), Refusal> {
+    keys(s, root, sink, t).await?;
+    credentials(s, root, sink, t).await?;
+    let at = [root, b"revision".as_slice()].concat();
+    if let Some(v) = get(s, &at).await? {
+        let n = text(&v, &at)?
+            .parse::<i64>()
+            .map_err(|_| unread(&at, "it is not an integer"))?;
+        emit(s, sink, t, table::REVISION, &[], &[Cell::Int(n.max(0))], 1).await?;
+    }
+    let set = [root, b"denylist".as_slice()].concat();
+    for sub in &cursor_all(
+        s,
+        &[b"SSCAN".as_slice(), set.as_slice()],
+        &[b"COUNT".as_slice(), b"1000".as_slice()],
+    )
+    .await?
+    {
+        let at = [root, b"denylist:".as_slice(), sub.as_slice()].concat();
+        let reason = get(s, &at).await?.unwrap_or_default();
+        let (sub, reason) = (text(sub, &set)?, text(&reason, &at)?);
+        let row = [Cell::Text(sub), Cell::Text(reason), Cell::Int(0)];
+        emit(s, sink, t, table::DENY, &[Cell::Text(sub)], &row, 1).await?;
+    }
+    usage(s, root, sink, t).await?;
+    metering(s, root, sink, t).await?;
+    let set = [root, b"audit".as_slice()].concat();
+    let mut start = 0;
+    loop {
+        let members = zpage(s, &set, start).await?;
+        for member in &members {
+            let a: OldAudit = parse(member, &set)?;
+            let row = [
+                int(a.seq),
+                int(a.ts),
+                Cell::Text(&a.action),
+                Cell::Text(&a.resource),
+                Cell::Text(&a.outcome),
+                Cell::Text(&a.principal),
+                Cell::Text(&a.prev_hash),
+                Cell::Text(&a.hash),
+            ];
+            emit(s, sink, t, table::AUDIT, &[int(a.seq)], &row, 1).await?;
+        }
+        if members.len() < PAGE {
+            break;
+        }
+        start += PAGE;
+    }
+    sink.flush(s).await
+}
+
+/// One converted row into the sink, counted.
+async fn emit<S: Server>(
+    s: &mut S,
+    sink: &mut Sink<'_>,
+    t: &mut Tally,
+    tag: u8,
+    key: &[Cell<'_>],
+    value: &[Cell<'_>],
+    fold: u64,
+) -> Result<(), Refusal> {
+    t.emitted[usize::from(tag)] += 1;
+    t.fold[usize::from(tag)] += fold;
+    sink.row(s, cells::key(tag, key), cells::value(value)).await
+}
+
+fn parse<'j, T: serde::Deserialize<'j>>(json: &'j [u8], key: &[u8]) -> Result<T, Refusal> {
+    busbar_contract::json::parse(json).map_err(|_| unread(key, "its JSON does not read"))
+}
+
+/// v1.0.7's `VirtualKey` JSON (1.5.5 `crates/api/src/store.rs`).
+#[derive(serde::Deserialize)]
+struct OldKey {
+    id: String,
+    generation_hash: String,
+    name: String,
+    #[serde(default)]
+    allowed_pools: Option<Vec<String>>,
+    enabled: bool,
+    created_at: u64,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    #[serde(default)]
+    expires_at: Option<u64>,
+    #[serde(default)]
+    deleted_at: Option<u64>,
+    #[serde(default)]
+    revision: u64,
+}
+
+/// v1.0.7's `CredentialSecret` JSON. Never printed: `secret` is the credential.
+#[derive(serde::Deserialize)]
+struct OldCredential {
+    meta: OldMeta,
+    secret: String,
+}
+
+#[derive(serde::Deserialize)]
+struct OldMeta {
+    id: String,
+    key_id: String,
+    kind: String,
+    slot: u8,
+    public_id: String,
+    secret_form: String,
+    created_at: u64,
+    updated_at: u64,
+    expires_at: Option<u64>,
+    revoked_at: Option<u64>,
+    revoke_reason: Option<String>,
+    revision: u64,
+}
+
+/// v1.0.7's `AuditRecord` JSON.
+#[derive(serde::Deserialize)]
+struct OldAudit {
+    seq: u64,
+    ts: u64,
+    action: String,
+    resource: String,
+    outcome: String,
+    principal: String,
+    prev_hash: String,
+    hash: String,
+}
+
+/// KEY rows through `keys:byrev` (sqlite v1.0.6 `keys` order; valkey keeps no `updated_at`, so
+/// `created_at` stands there, which core reads and drops).
+async fn keys<S: Server>(
+    s: &mut S,
+    root: &[u8],
+    sink: &mut Sink<'_>,
+    t: &mut Tally,
+) -> Result<(), Refusal> {
+    let set = [root, b"keys:byrev".as_slice()].concat();
+    let mut start = 0;
+    loop {
+        let members = zpage(s, &set, start).await?;
+        for id in &members {
+            let at = [root, b"key:".as_slice(), id.as_slice()].concat();
+            let Some(json) = get(s, &at).await? else {
+                t.ignored += 1;
+                continue;
+            };
+            let k: OldKey = parse(&json, &at)?;
+            let encode = |e: String| unread(&at, &format!("a field does not re-encode ({e})"));
+            let pools = k
+                .allowed_pools
+                .as_ref()
+                .map(|p| busbar_contract::json::to_string(p).map_err(|e| encode(e.to_string())))
+                .transpose()?;
+            let labels =
+                busbar_contract::json::to_string(&k.labels).map_err(|e| encode(e.to_string()))?;
+            let row = [
+                Cell::Text(&k.id),
+                Cell::Text(&k.name),
+                opt_text(k.group.as_deref()),
+                opt_text(pools.as_deref()),
+                Cell::Text(&labels),
+                Cell::Int(i64::from(k.enabled)),
+                Cell::Text(&k.generation_hash),
+                int(k.created_at),
+                int(k.created_at),
+                opt_int(k.expires_at),
+                opt_int(k.deleted_at),
+                int(k.revision),
+            ];
+            emit(s, sink, t, table::KEY, &[Cell::Text(&k.id)], &row, 1).await?;
+        }
+        if members.len() < PAGE {
+            return Ok(());
+        }
+        start += PAGE;
+    }
+}
+
+/// CREDENTIAL rows through `creds:byrev`: members that parse as a pointer and whose row exists
+/// (v1.0.7 `list_credentials_since`); the rest are dangling and ignored.
+async fn credentials<S: Server>(
+    s: &mut S,
+    root: &[u8],
+    sink: &mut Sink<'_>,
+    t: &mut Tally,
+) -> Result<(), Refusal> {
+    let set = [root, b"creds:byrev".as_slice()].concat();
+    let mut start = 0;
+    loop {
+        let members = zpage(s, &set, start).await?;
+        for member in &members {
+            let at = [root, b"cred:".as_slice(), member.as_slice()].concat();
+            let read = match pointer(member) {
+                Some(()) => get(s, &at).await?,
+                None => None,
+            };
+            let Some(mut json) = read else {
+                t.ignored += 1;
+                continue;
+            };
+            let parsed: Result<OldCredential, _> = parse(&json, &at);
+            json.zeroize();
+            let mut c = parsed?;
+            // serde's variant names, exact (§0, r36); the R0 cell takes 1.6's lowercase words.
+            let form = match c.meta.secret_form.as_str() {
+                "None" => "none",
+                "Recoverable" => "recoverable",
+                "Digest" => "digest",
+                _ => "",
+            };
+            if form.is_empty() {
+                c.secret.zeroize();
+                return Err(unread(
+                    &at,
+                    "its secret_form is not None, Recoverable or Digest",
+                ));
+            }
+            t.recoverable += u64::from(form == "recoverable");
+            let m = &c.meta;
+            let row = [
+                Cell::Text(&m.id),
+                Cell::Text(&m.key_id),
+                Cell::Text(&m.kind),
+                Cell::Int(i64::from(m.slot)),
+                Cell::Text(&m.public_id),
+                if form == "none" {
+                    Cell::Null
+                } else {
+                    Cell::Text(&c.secret)
+                },
+                Cell::Text(form),
+                int(m.created_at),
+                int(m.updated_at),
+                opt_int(m.expires_at),
+                opt_int(m.revoked_at),
+                opt_text(m.revoke_reason.as_deref()),
+                int(m.revision),
+            ];
+            let done = emit(s, sink, t, table::CREDENTIAL, &[Cell::Text(&m.id)], &row, 1).await;
+            c.secret.zeroize();
+            done?;
+        }
+        if members.len() < PAGE {
+            return Ok(());
+        }
+        start += PAGE;
+    }
+}
+
+/// USAGE cells: one per `usage:<bucket>:<window>` hash, as v1.0.7 `get_usage` reads it (every
+/// value an integer, a negative read as 0, models sorted, tiers other than the four skipped).
+async fn usage<S: Server>(
+    s: &mut S,
+    root: &[u8],
+    sink: &mut Sink<'_>,
+    t: &mut Tally,
+) -> Result<(), Refusal> {
+    let base = [root, b"usage:".as_slice()].concat();
+    for name in &scan_all(s, &[base.as_slice(), b"*".as_slice()].concat()).await? {
+        let (bucket, window) = text(&name[base.len()..], name)?
+            .rsplit_once(':')
+            .and_then(|(b, w)| Some((b, i64::try_from(w.parse::<u64>().ok()?).ok()?)))
+            .ok_or_else(|| unread(name, "it is not usage:<bucket>:<window>"))?;
+        let fields = hgetall(s, name).await?;
+        let mut head = [None::<i64>; 2];
+        let mut models = BTreeMap::<&str, [i64; 4]>::new();
+        for (field, value) in &fields {
+            let v = value
+                .parse::<i64>()
+                .map_err(|_| unread(name, "a value is not an integer"))?
+                .max(0);
+            let model = field.strip_prefix("m:").and_then(|r| r.rsplit_once(':'));
+            match (field.as_str(), model) {
+                ("requests", _) => head[0] = Some(v),
+                ("billable_requests", _) => head[1] = Some(v),
+                (_, Some((model, tier))) => {
+                    let tiers = models.entry(model).or_default();
+                    match tier {
+                        "input" => tiers[0] = v,
+                        "output" => tiers[1] = v,
+                        "cache_read" => tiers[2] = v,
+                        "cache_write" => tiers[3] = v,
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        let read = head.iter().any(Option::is_some);
+        t.headless += u64::from(!read);
+        let mut row = vec![
+            Cell::Int(if read { 0 } else { HEADLESS }),
+            Cell::Text(bucket),
+            Cell::Int(window),
+            Cell::Int(head[0].unwrap_or(0)),
+            Cell::Int(head[1].unwrap_or(0)),
+        ];
+        for (model, [i, o, r, w]) in &models {
+            row.extend([Cell::Text(*model), Cell::Int(0), Cell::Int(0)]);
+            row.extend([Cell::Int(*i), Cell::Int(*o), Cell::Int(*r), Cell::Int(*w)]);
+        }
+        let key = [Cell::Text(bucket), Cell::Int(window)];
+        let fold = u64::from(read) + models.len() as u64;
+        emit(s, sink, t, table::USAGE, &key, &row, fold).await?;
+    }
+    Ok(())
+}
+
+/// METERING rows: each member of a `metering:<bucket>` set whose hash is non-empty, as v1.0.7
+/// `list_metering` reads it. Dangling members and row hashes in no set are ignored.
+async fn metering<S: Server>(
+    s: &mut S,
+    root: &[u8],
+    sink: &mut Sink<'_>,
+    t: &mut Tally,
+) -> Result<(), Refusal> {
+    let base = [root, b"metering:".as_slice()].concat();
+    let names = scan_all(s, &[base.as_slice(), b"*".as_slice()].concat()).await?;
+    let (sets, rows): (Vec<&Vec<u8>>, Vec<&Vec<u8>>) =
+        names.iter().partition(|n| !n[base.len()..].contains(&b':'));
+    let mut unread_rows: BTreeSet<&[u8]> = rows.into_iter().map(Vec::as_slice).collect();
+    for set in sets {
+        let bucket = text(&set[base.len()..], set)?;
+        for member in &cursor_all(
+            s,
+            &[b"SSCAN".as_slice(), set.as_slice()],
+            &[b"COUNT".as_slice(), b"1000".as_slice()],
+        )
+        .await?
+        {
+            let Some(rest) = member.strip_prefix(LIVE) else {
+                t.ignored += 1;
+                continue;
+            };
+            let at = [root, rest].concat();
+            unread_rows.remove(at.as_slice());
+            let fields = hgetall(s, &at).await?;
+            if fields.is_empty() {
+                t.ignored += 1;
+                continue;
+            }
+            let mut words = BTreeMap::<&str, &str>::new();
+            let mut n = [0_i64; 6];
+            for (field, value) in &fields {
+                let slot = [
+                    "requests",
+                    "billable_requests",
+                    "tokens_input",
+                    "tokens_output",
+                    "tokens_cache_read",
+                    "tokens_cache_write",
+                ]
+                .iter()
+                .position(|name| *name == field.as_str());
+                match slot {
+                    Some(i) => {
+                        n[i] = value
+                            .parse::<i64>()
+                            .map_err(|_| unread(&at, "a counter is not an integer"))?
+                            .max(0);
+                    }
+                    None => {
+                        words.insert(field.as_str(), value.as_str());
+                    }
+                }
+            }
+            let word = |name: &str| Cell::Text(words.get(name).copied().unwrap_or(""));
+            let key = [
+                Cell::Text(bucket),
+                word("key_id"),
+                word("provider"),
+                word("model"),
+            ];
+            let mut row = key.to_vec();
+            row.extend([word("key_group_at_use"), word("pricing_version")]);
+            row.extend(n.map(Cell::Int));
+            emit(s, sink, t, table::METERING, &key, &row, 1).await?;
+        }
+    }
+    t.ignored += unread_rows.len() as u64;
+    Ok(())
+}
+
+/// The source's own row counts per table, read from `busbar155:*` without the converter (§A4).
+async fn source_rows<S: Server>(s: &mut S) -> Result<[u64; 8], Refusal> {
+    let mut n = [0_u64; 8];
+    n[1] = count(
+        s,
+        &[b"ZCARD".as_slice(), b"busbar155:keys:byrev".as_slice()],
+    )
+    .await?;
+    let mut start = 0;
+    loop {
+        let members = zpage(s, b"busbar155:creds:byrev", start).await?;
+        let rows: Vec<Vec<u8>> = members
+            .iter()
+            .filter(|m| pointer(m).is_some())
+            .map(|m| [SAVED, b"cred:".as_slice(), m.as_slice()].concat())
+            .collect();
+        if !rows.is_empty() {
+            let mut exists: Vec<&[u8]> = vec![b"EXISTS".as_slice()];
+            exists.extend(rows.iter().map(Vec::as_slice));
+            n[2] += count(s, &exists).await?;
+        }
+        if members.len() < PAGE {
+            break;
+        }
+        start += PAGE;
+    }
+    n[3] = count(s, &[b"EXISTS".as_slice(), b"busbar155:revision".as_slice()]).await?;
+    n[4] = count(s, &[b"SCARD".as_slice(), b"busbar155:denylist".as_slice()]).await?;
+    for name in &scan_all(s, b"busbar155:usage:*").await? {
+        let args: [&[u8]; 2] = [b"HKEYS", name];
+        let Value::Array(fields) = s.call(&args).await.map_err(store("HKEYS"))? else {
+            return Err(unread(name, "it is not a hash"));
+        };
+        let mut head = 0;
+        let mut models = BTreeSet::new();
+        for field in &fields {
+            let Value::Data(field) = field else { continue };
+            if field.as_slice() == b"requests" || field.as_slice() == b"billable_requests" {
+                head = 1;
+            } else if let Some(rest) = field.strip_prefix(b"m:") {
+                if let Some(at) = rest.iter().rposition(|b| *b == b':') {
+                    models.insert(&rest[..at]);
+                }
+            }
+        }
+        n[5] += head + models.len() as u64;
+    }
+    for set in &scan_all(s, b"busbar155:metering:*").await? {
+        if set["busbar155:metering:".len()..].contains(&b':') {
+            continue;
+        }
+        let members = cursor_all(
+            s,
+            &[b"SSCAN".as_slice(), set.as_slice()],
+            &[b"COUNT".as_slice(), b"1000".as_slice()],
+        )
+        .await?;
+        let rows: Vec<Vec<u8>> = members
+            .iter()
+            .filter_map(|m| Some([SAVED, m.strip_prefix(LIVE)?].concat()))
+            .collect();
+        for batch in rows.chunks(PAGE) {
+            let mut exists: Vec<&[u8]> = vec![b"EXISTS".as_slice()];
+            exists.extend(batch.iter().map(Vec::as_slice));
+            n[6] += count(s, &exists).await?;
+        }
+    }
+    n[7] = count(s, &[b"ZCARD".as_slice(), b"busbar155:audit".as_slice()]).await?;
+    Ok(n)
+}
+
+/// The arm, from the markers alone: nothing is written and no lock is taken.
+///
+/// # Errors
+/// NEWER, UNSUPPORTED (text E, a pre-release format), UNKNOWN, or STORE (the server failed).
+pub(crate) async fn detect<S: Server>(s: &mut S) -> Result<Arm, Refusal> {
+    if let Some(marker) = get(s, META).await? {
+        return verdict(&marker);
+    }
+    match get(s, SCHEMA).await? {
+        Some(value) if value == SENTINEL => match get(s, SAVED_SCHEMA).await?.as_deref() {
+            Some(b"6") => Ok(Arm::Redo),
+            _ => Err(refuse(
+                Word::Unknown,
+                "busbar:schema is the 1.6 sentinel, but busbar:v4:metadata is absent and \
+                 busbar155:schema is not 1.5.5's 6; nothing was written",
+            )),
+        },
+        Some(value) => match std::str::from_utf8(&value)
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+        {
+            Some(6) => Ok(Arm::Migrate),
+            Some(n) if n < 6 => Err(text_e(&n.to_string())),
+            _ => Err(refuse(
+                Word::Unknown,
+                format!(
+                    "busbar:schema is {:?}, which no busbar release wrote (1.5.5 writes 6); \
+                     nothing was written",
+                    lossy(&value)
+                ),
+            )),
+        },
+        None => match first_key(s).await? {
+            None => Ok(Arm::Fresh),
+            Some(_) => Err(text_e("absent")),
+        },
+    }
+}
+
+/// The native marker's verdict (the current path).
+fn verdict(marker: &[u8]) -> Result<Arm, Refusal> {
+    let Ok(info) = metadata::decode(marker) else {
+        return Err(refuse(
+            Word::Unknown,
+            "busbar:v4:metadata is not a v4 metadata record; nothing was written",
+        ));
+    };
+    match info.physical_version {
+        PHYSICAL_VERSION => Ok(Arm::Current),
+        v if v > PHYSICAL_VERSION => Err(refuse(
+            Word::Newer,
+            format!(
+                "busbar:v4:metadata names physical format {v}, newer than the {PHYSICAL_VERSION} \
+                 this {} reads: start the busbar release that wrote it",
+                crate::NAME
+            ),
+        )),
+        RECEIPT_ERA_VERSION => Err(refuse(Word::Unsupported, RECEIPT_ERA_REFUSAL)),
+        v => Err(refuse(
+            Word::Unsupported,
+            format!(
+                "busbar:v4:metadata names physical format {v}, a 1.6 pre-release format no \
+                 release reads: start 1.6.0 on an empty db and restore from 1.5.5"
+            ),
+        )),
+    }
+}
+
+/// UNSUPPORTED text E: a keyspace from before 1.5.5's format 6, which 1.5.5 itself would delete.
+fn text_e(found: &str) -> Refusal {
+    refuse(
+        Word::Unsupported,
+        format!(
+            "this valkey/redis keyspace has busbar:schema = {found}, from before busbar 1.5.5's \
+             format 6 (store-redis v1.0.0 wrote 5). busbar 1.5.5 deletes every busbar:* key when \
+             it opens it, so 'upgrade to 1.5.5 first' would erase this data, and 1.6.0 cannot \
+             read it. Back up the keyspace now (BGSAVE, or DUMP the busbar:* keys) and export \
+             what you need with your own tools; then start 1.6.0 on an empty db"
+        ),
+    )
+}
+
+/// `server_fit`'s refusal, its text chosen by the arm: version or cluster → UNSUPPORTED; role,
+/// eviction or AOF → CONFIG with `connected()`'s own text.
+fn fit_refusal(arm: Arm, unfit: &Unfit) -> Refusal {
+    let (server, keyspace) = match unfit {
+        Unfit::Version(n) => (n.to_string(), format!("on redis/valkey {n}")),
+        Unfit::Cluster => ("a cluster endpoint".into(), "on a cluster endpoint".into()),
+        Unfit::Role => {
+            return refuse(
+                Word::Config,
+                format!(
+                    "{}; point `url` at the primary, then start 1.6.0",
+                    unfit.text()
+                ),
+            )
+        }
+        _ => {
+            return refuse(
+                Word::Config,
+                format!("{}; fix the server setting, then start 1.6.0", unfit.text()),
+            )
+        }
+    };
+    let text = match arm {
+        Arm::Fresh | Arm::Current => format!(
+            "this redis/valkey server is {server}; busbar 1.6 needs a single-node server 8+: \
+             point `url` at one, then start 1.6.0"
+        ),
+        Arm::Migrate => format!(
+            "this 1.5.5 keyspace is {keyspace}; busbar 1.6 needs a single-node server 8+: \
+             upgrade the server (the data moves with it), then start 1.6.0; 1.5.5 still runs on \
+             it meanwhile"
+        ),
+        Arm::Redo => format!(
+            "this interrupted upgrade's keyspace is {keyspace}; busbar 1.6 needs a single-node \
+             server 8+: upgrade the server (the data moves with it), then start 1.6.0 to finish \
+             the upgrade"
+        ),
+    };
+    refuse(Word::Unsupported, text)
+}
+
+/// `CONFIG GET timeout`: `Some(seconds)` when the server closes idle clients.
+async fn idle_timeout<S: Server>(s: &mut S) -> Result<Option<String>, Refusal> {
+    let pairs = config_get(s, &[b"timeout".as_slice()])
+        .await
+        .ok_or_else(|| {
+            refuse(
+                Word::Config,
+                "CONFIG GET timeout was refused: grant +config|get for the upgrade (1.5.5 already \
+                 needed it)",
+            )
+        })?;
+    Ok(pairs
+        .iter()
+        .find(|(k, _)| k.as_slice() == b"timeout")
+        .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+        .filter(|v| v.trim() != "0"))
+}
+
+/// Refuses LIVE_WRITER while another client is connected to the store's db, retried every
+/// second for 10 s.
+async fn live_writers<S: Server>(s: &mut S, db: i64) -> Result<(), Refusal> {
+    let denied = |f: Fail| {
+        if f.denied {
+            refuse(
+                Word::LiveWriter,
+                "CLIENT LIST was refused (NOPERM), so a running 1.5.5 cannot be ruled out: grant \
+                 +client|list for the upgrade",
+            )
+        } else {
+            refuse(Word::Store, format!("valkey CLIENT LIST: {}", f.text))
+        }
+    };
+    let id: [&[u8]; 2] = [b"CLIENT", b"ID"];
+    let own = match s.call(&id).await.map_err(denied)? {
+        Value::Int(own) => own,
+        other => {
+            return Err(refuse(
+                Word::Store,
+                format!("CLIENT ID answered {}", other.shape()),
+            ))
+        }
+    };
+    let list: [&[u8]; 2] = [b"CLIENT", b"LIST"];
+    let mut found = Vec::new();
+    for check in 0..LIVE_CHECKS {
+        if check > 0 {
+            s.pause().await.map_err(store("pause"))?;
+        }
+        found = match s.call(&list).await.map_err(denied)? {
+            Value::Data(bytes) => others(&bytes, db, own),
+            Value::Status(text) => others(text.as_bytes(), db, own),
+            other => {
+                return Err(refuse(
+                    Word::Store,
+                    format!("CLIENT LIST answered {}", other.shape()),
+                ))
+            }
+        };
+        if found.is_empty() {
+            return Ok(());
+        }
+    }
+    Err(refuse(
+        Word::LiveWriter,
+        format!(
+            "stop every 1.5.5 instance; close the listed sessions on db {db}: {}",
+            found.join(", ")
+        ),
+    ))
+}
+
+/// The clients in a `CLIENT LIST` answer that count as a live writer: connected to `db`, not
+/// this connection (`own`), not named `busbar-1.6`, and not a replica or master link (`S`, `M`).
+pub(crate) fn others(list: &[u8], db: i64, own: i64) -> Vec<String> {
+    let text = String::from_utf8_lossy(list);
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let field = |name: &str| {
+            line.split(' ')
+                .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+        };
+        let Some(id) = field("id").and_then(|v| v.parse::<i64>().ok()) else {
+            continue;
+        };
+        let name = field("name").unwrap_or("");
+        if field("db").and_then(|v| v.parse::<i64>().ok()) != Some(db)
+            || id == own
+            || name.as_bytes() == SENTINEL
+            || field("flags").unwrap_or("").contains(['S', 'M'])
+        {
+            continue;
+        }
+        found.push(format!(
+            "id={id} addr={} name={name}",
+            field("addr").unwrap_or("?")
+        ));
+    }
+    found
+}
+
+/// Takes the lease, waiting every second for a peer's to go (15 minutes at most).
+async fn take_lease<S: Server>(s: &mut S) -> Result<String, Refusal> {
+    let token = crate::setup::identity().map_err(|e| refuse(Word::Store, e))?;
+    let token = format!("{}", Hex(&token));
+    for poll in 0..=LEASE_POLLS {
+        if poll > 0 {
+            s.pause().await.map_err(store("pause"))?;
+        }
+        let set: [&[u8]; 6] = [b"SET", LOCK, token.as_bytes(), b"NX", b"PX", LEASE_MS];
+        match s
+            .call(&set)
+            .await
+            .map_err(store("SET busbar:migrate:lock"))?
+        {
+            Value::Nil => {}
+            _ => return Ok(token),
+        }
+    }
+    Err(refuse(
+        Word::LiveWriter,
+        "another busbar 1.6 node has held busbar:migrate:lock for 15 minutes; stop it or let it \
+         finish, then start this one again",
+    ))
+}
+
+/// Deletes the lease if it is still this attempt's (a lost lease is left to its holder).
+async fn release<S: Server>(s: &mut S, token: &str) {
+    let eval: [&[u8]; 5] = [b"EVAL", RELEASE, b"1", LOCK, token.as_bytes()];
+    // A failed release leaves a lease that expires in 30 s; the refusal already stands.
+    let _ = s.call(&eval).await;
+}
+
+/// The redo arm's count of 1.5.5 credential rows (read-only, under the lease): the saved copies
+/// first, then any not moved yet.
+pub(crate) async fn preflight<S: Server>(s: &mut S) -> Result<Tally, Refusal> {
+    let roots: [&[u8]; 2] = [SAVED, LIVE];
+    let mut set = Vec::new();
+    for root in roots {
+        set = [root, b"creds:byrev".as_slice()].concat();
+        if count(s, &[b"EXISTS".as_slice(), set.as_slice()]).await? == 1 {
+            break;
+        }
+    }
+    let mut t = Tally::default();
+    let mut start = 0;
+    loop {
+        let members = zpage(s, &set, start).await?;
+        for member in &members {
+            let mut seen = None;
+            for root in roots {
+                let key = [root, b"cred:".as_slice(), member.as_slice()].concat();
+                if let Some(read) = s.peek(&key, form).await.map_err(store("GET"))? {
+                    seen = Some((read, key));
+                    break;
+                }
+            }
+            match seen {
+                None => t.ignored += 1,
+                Some((Form::Malformed, key)) => {
+                    return Err(unread(&key, "its JSON does not read"));
+                }
+                Some((Form::Recoverable, _)) => t.recoverable += 1,
+                Some((Form::Other, _)) => {}
+            }
+        }
+        if members.len() < PAGE {
+            return Ok(t);
+        }
+        start += PAGE;
+    }
+}
+
+/// `GET key`: `None` when absent.
+async fn get<S: Server>(s: &mut S, key: &[u8]) -> Result<Option<Vec<u8>>, Refusal> {
+    let args: [&[u8]; 2] = [b"GET", key];
+    match s.call(&args).await {
+        Ok(Value::Nil) => Ok(None),
+        Ok(Value::Data(value)) => Ok(Some(value)),
+        Err(fail) if !fail.text.starts_with("WRONGTYPE") => Err(store("GET")(fail)),
+        Ok(_) | Err(_) => Err(unread(key, "it is not a string key")),
+    }
+}
+
+/// The first `busbar:*` key other than the lease, if any.
+async fn first_key<S: Server>(s: &mut S) -> Result<Option<Vec<u8>>, Refusal> {
+    let mut cursor = b"0".to_vec();
+    loop {
+        let (next, keys) = page(
+            s,
+            &[b"SCAN".as_slice()],
+            &cursor,
+            &[
+                b"MATCH".as_slice(),
+                b"busbar:*".as_slice(),
+                b"COUNT".as_slice(),
+                b"1000".as_slice(),
+            ],
+        )
+        .await?;
+        if let Some(key) = keys.into_iter().find(|k| k.as_slice() != LOCK) {
+            return Ok(Some(key));
+        }
+        if next == b"0" {
+            return Ok(None);
+        }
+        cursor = next;
+    }
+}
+
+/// The recoverable gate's production answer: core's, through `migrate.admit`.
+fn admit(host: Option<&Host<StoreKind>>, n: u64) -> Result<(), String> {
+    match host {
+        Some(host) => busbar_contract::abi::sdk::store::admit_recoverable(host, n).map_err(|r| {
+            r.text()
+                .unwrap_or("CONFIG: the host refused the recoverable credentials")
+                .to_string()
+        }),
+        None => Err(format!(
+            "CONFIG: this store holds {n} recoverable credentials (SigV4 secret keys) stored in \
+             the clear, and no host was handed to its open to admit them for sealing; nothing \
+             was written"
+        )),
+    }
+}
+
+impl crate::v4::OwnBackend {
+    /// The store's own upgrade on `c`, before `connected()` (module doc).
+    ///
+    /// # Errors
+    /// The refusal's text, its URL secret redacted.
+    pub(crate) async fn migrate(
+        &self,
+        c: &mut crate::resp::Conn,
+        host: Option<Host<StoreKind>>,
+    ) -> Result<(), String> {
+        let proposed = self.0.proposed;
+        let plan = Plan {
+            local: self.0.local,
+            db: self.0.transport.db(),
+            meta: crate::v4::persisted(proposed).to_vec(),
+            import: format!(
+                "{}r:{}:",
+                crate::v4::Prefix(proposed.dataset.0),
+                Hex(&IMPORT_NS.0)
+            ),
+        };
+        let mut gate = move |n: u64| admit(host.as_ref(), n);
+        run(c, &plan, &mut gate)
+            .await
+            .map(drop)
+            .map_err(|refusal| self.0.transport.redact(&refusal.render()))
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/migrate_tests.rs"]
+mod tests;

@@ -432,3 +432,17 @@ fn userinfo_percent_decoding_table() {
         assert_eq!(percent_decode_utf8(input).as_deref(), decoded, "{input}");
     }
 }
+
+/// (tls1, MIGRATE-ON-BOOT r41 §9 item 5) A 1.5.5 `rediss://…#insecure` URL is refused with a fix
+/// the operator can follow (BUSBAR-3143: remove `#insecure`, list the CA under
+/// `advanced.tls.destinations`), and the text names no retired `--migrate-config` flag.
+#[test]
+fn tls1_insecure_is_refused_with_a_fix_the_operator_can_follow() {
+    let refused = parse_url("rediss://h:6380#insecure")
+        .expect_err("refused")
+        .to_string();
+    for needed in ["BUSBAR-3143", "#insecure", "advanced.tls.destinations"] {
+        assert!(refused.contains(needed), "{needed}: {refused}");
+    }
+    assert!(!refused.contains("--migrate-config"), "{refused}");
+}
