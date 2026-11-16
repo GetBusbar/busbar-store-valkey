@@ -138,7 +138,7 @@ impl std::fmt::Debug for Target {
 /// The refusal of 1.5.5's `#insecure` fragment (BUSBAR-3143).
 const INSECURE_REFUSED: &str = "BUSBAR-3143: #insecure is refused: busbar never skips certificate \
      verification. Remove it and list the server's CA under advanced.tls.destinations (match: the \
-     valkey host); busbar --migrate-config removes it from a literal URL";
+     valkey host)";
 
 /// The refusal of `redis://` to a host that is not loopback (BUSBAR-3141), or of a password sent
 /// that way (BUSBAR-3146).
@@ -432,42 +432,19 @@ impl ValkeyStore {
     }
 
     async fn assert_noeviction(&self, c: &mut Conn) -> TransportResult<()> {
-        let pairs: Vec<(String, String)> = cmd("CONFIG")
-            .arg("GET")
-            .arg("maxmemory-policy")
-            .query(c)
+        crate::fit::eviction(c)
             .await
-            .map_err(|e| self.err(e, "inspect eviction policy"))?;
-        let policy = pairs
-            .iter()
-            .find(|(k, _)| k == "maxmemory-policy")
-            .map(|(_, v)| v.as_str());
-        match policy {
-            Some("noeviction") => Ok(()),
-            Some(other) => Err(TransportError(format!(
-                "maxmemory-policy is '{other}', not 'noeviction': an eviction policy \
-                 can silently drop a denylist entry (un-revoking a key) or a metering row \
-                 (destroying billing evidence) under memory pressure with no error anywhere. \
-                 Refusing to start. Run `CONFIG SET maxmemory-policy noeviction` (and persist it in \
-                 the server's own config, since CONFIG SET does not survive a restart) before \
-                 pointing busbar at this instance."
-            ))),
-            None => Err(TransportError(
-                "CONFIG GET maxmemory-policy returned no value — either this server \
-                 restricts CONFIG GET via ACL, or something unexpected happened. Refusing to start: \
-                 cannot verify the noeviction invariant governance data durability depends on."
-                    .to_string(),
-            )),
-        }
+            .map_err(|text| TransportError(self.redact(&text)))
     }
 
-    fn err(&self, e: RedisError, ctx: &str) -> TransportError {
-        let text = if e.is_refusal() {
-            e.to_string()
-        } else {
-            format!("valkey {ctx}: {e}")
-        };
-        TransportError(self.inner.url.redact_echo(&text))
+    /// `text` with the URL secret redacted.
+    pub(crate) fn redact(&self, text: &str) -> String {
+        self.inner.url.redact_echo(text)
+    }
+
+    /// The URL's database (`SELECT`), which the live-writer check counts clients on.
+    pub(crate) fn db(&self) -> i64 {
+        self.inner.target.db
     }
 }
 
@@ -645,6 +622,9 @@ mod cold;
 // request-path marker.
 mod reply;
 mod setup;
+// Off the request path: the server fit runs once per connect and once per migration, never per
+// op, so this module carries no request-path marker.
+mod fit;
 // Off the request path: the store's own upgrade runs once per open, before the first op, so this
 // module carries no request-path marker.
 mod migrate;

@@ -4,7 +4,8 @@
 //! Normal primitive backend. Legacy decoding and migration are independent.
 //! Every candidate publishes exactly one native MSET after read-only preparation.
 
-use crate::resp::{cmd, Args, Cmd, Conn, Value};
+use crate::fit::server_fit;
+use crate::resp::{cmd, Args, Cmd, Conn};
 use crate::{Hex, ValkeyStore};
 use busbar_contract::abi::sdk::conn::Host;
 use busbar_contract::abi::sdk::store::v4::{
@@ -306,73 +307,9 @@ impl OwnBackend {
         Ok(info)
     }
     pub(crate) async fn connected(&self, c: &mut Conn) -> Result<(), String> {
-        self.0
-            .transport
-            .assert_noeviction(c)
+        server_fit(c, self.0.local)
             .await
-            .map_err(|e| e.0)?;
-        let server: String = cmd("INFO")
-            .arg("server")
-            .query(c)
-            .await
-            .map_err(|_| "cannot inspect Valkey version")?;
-        let version = server
-            .lines()
-            .find_map(|line| line.strip_prefix("valkey_version:"))
-            .or_else(|| {
-                server
-                    .lines()
-                    .find_map(|line| line.strip_prefix("redis_version:"))
-            })
-            .and_then(|v| v.trim().split('.').next()?.parse::<u32>().ok())
-            .ok_or("cannot establish Valkey version")?;
-        if version < 8 {
-            return Err("Valkey v4 requires server 8 or newer".into());
-        }
-        let cluster: String = cmd("INFO")
-            .arg("cluster")
-            .query(c)
-            .await
-            .map_err(|_| "cannot inspect cluster topology")?;
-        if !cluster
-            .lines()
-            .any(|line| line.trim() == "cluster_enabled:0")
-        {
-            return Err("Valkey Cluster unsupported: endpoint routing and complete legacy namespace inspection are required".into());
-        }
-        let role: Value = cmd("ROLE")
-            .query(c)
-            .await
-            .map_err(|_| "cannot inspect authoritative role")?;
-        if !matches!(&role, Value::Array(rows) if matches!(rows.first(), Some(Value::Data(name)) if name == b"master"))
-        {
-            return Err("v4 requires an authoritative writable primary".into());
-        }
-        let config: Vec<(String, String)> = cmd("CONFIG")
-            .arg("GET")
-            .arg("appendonly")
-            .arg("appendfsync")
-            .arg("no-appendfsync-on-rewrite")
-            .query(c)
-            .await
-            .map_err(|_| "cannot inspect durability configuration")?;
-        let configured =
-            |k: &str, v: &str| config.iter().any(|(key, value)| key == k && value == v);
-        let persistence: String = cmd("INFO")
-            .arg("persistence")
-            .query(c)
-            .await
-            .map_err(|_| "cannot inspect persistence status")?;
-        let durable = configured("appendonly", "yes")
-            && configured("appendfsync", "always")
-            && configured("no-appendfsync-on-rewrite", "no")
-            && persistence.lines().any(|v| v.trim() == "aof_enabled:1")
-            && persistence
-                .lines()
-                .any(|v| v.trim() == "aof_last_write_status:ok");
-        if self.0.local && !durable {
-            return Err("local durability requires healthy AOF with appendfsync always and no fsync suppression".into());
-        }
+            .map_err(|unfit| self.0.transport.redact(&unfit.text()))?;
         let mut args = Args::new();
         args.bulk(&persisted(self.0.proposed));
         args.bulk_fmt(format_args!("{}", Prefix(self.0.proposed.dataset.0)));
@@ -563,11 +500,16 @@ impl Backend for OwnBackend {
     }
     fn connect(&self, op: &mut Op<'_>) -> Step<Result<(), String>> {
         let me = self.clone();
+        let host = op.host().copied();
         let pool = me.0.transport.pool().clone();
         drive_kept(op, &pool, move |wire| {
             Box::pin(async move {
                 let mut c = me.0.transport.conn(wire, None).await.map_err(|e| e.0)?;
-                let result = me.connected(&mut c).await;
+                // The store's own upgrade first (MIGRATE-ON-BOOT r41 §5): current is one read.
+                let result = match me.migrate(&mut c, host).await {
+                    Ok(()) => me.connected(&mut c).await,
+                    Err(refusal) => Err(refusal),
+                };
                 c.settle();
                 result
             })
