@@ -112,17 +112,23 @@ impl Open for ValkeyStore {
 
     fn check(_h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         let settled = settings::settle(config)?;
-        let tls = if settled.target.tls {
-            need_flag::TLS_REQUIRED
-        } else {
-            need_flag::TLS_NONE
-        };
+        let tls = tls_of(&settled.target);
         ends.open(&settled.target.addr, tls, egress::OPERATOR_INFRASTRUCTURE);
         Ok(())
     }
 
     fn describe(d: &mut Describe<'_>) {
         d.schema(settings::SCHEMA).ref_path("/url").max_out(OUT_MAX);
+    }
+}
+
+/// The TLS mode the OPEN states: `rediss://` and `valkeys://` are required (verified by core), every other scheme and
+/// every unix socket is none, for core to judge (no loopback, unix or plaintext rule here).
+pub(crate) fn tls_of(target: &crate::target::Target) -> u32 {
+    if target.tls {
+        need_flag::TLS_REQUIRED
+    } else {
+        need_flag::TLS_NONE
     }
 }
 

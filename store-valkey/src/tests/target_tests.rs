@@ -262,3 +262,49 @@ fn insecure_is_refused_with_a_fix_the_operator_can_follow() {
     }
     assert!(!refused.contains("--migrate-config"), "{refused}");
 }
+
+/// TRANSPORT-SECURITY-POLICY §5 and §8 valkey P arm: the scheme to ENDPOINT table `check` declares.
+/// `rediss://` and `valkeys://` are TLS_REQUIRED; `redis://` and `valkey://` are TLS_NONE; every unix
+/// spelling is a `unix:` dest with TLS_NONE (core refuses each plaintext one without `accept: plaintext`;
+/// loopback and unix get no exemption from the store either).
+#[test]
+fn the_scheme_table_states_each_endpoint_mode() {
+    use busbar_plugin_abi::need::need_flag::{TLS_NONE, TLS_REQUIRED};
+    for (url, addr, tls) in [
+        (
+            "rediss://cache.internal:6380/0",
+            "cache.internal:6380",
+            TLS_REQUIRED,
+        ),
+        (
+            "valkeys://cache.internal",
+            "cache.internal:6379",
+            TLS_REQUIRED,
+        ),
+        (
+            "redis://cache.internal:6379/0",
+            "cache.internal:6379",
+            TLS_NONE,
+        ),
+        ("valkey://cache.internal", "cache.internal:6379", TLS_NONE),
+        ("redis://127.0.0.1:6379/0", "127.0.0.1:6379", TLS_NONE),
+        (
+            "redis+unix:///run/valkey.sock",
+            "unix:/run/valkey.sock",
+            TLS_NONE,
+        ),
+        (
+            "valkey+unix:///run/valkey.sock",
+            "unix:/run/valkey.sock",
+            TLS_NONE,
+        ),
+        ("unix:///run/valkey.sock", "unix:/run/valkey.sock", TLS_NONE),
+    ] {
+        let t = parse_target(url).unwrap_or_else(|e| panic!("{url}: {e}"));
+        assert_eq!(
+            (t.addr.as_str(), crate::door::tls_of(&t)),
+            (addr, tls),
+            "{url}"
+        );
+    }
+}
