@@ -645,6 +645,9 @@ mod cold;
 // request-path marker.
 mod reply;
 mod setup;
+// Off the request path: the store's own upgrade runs once per open, before the first op, so this
+// module carries no request-path marker.
+mod migrate;
 
 // Off the request path: legacy source interpretation runs only while a migration reads its
 // source (boot), so this module carries no request-path marker.
