@@ -3,29 +3,13 @@
 pub mod support;
 use busbar_contract::persistence::PersistenceBackend;
 use busbar_contract::{persistence as p, Secret};
-use busbar_plugin_loader::dispatch::kinds::{
-    secret::Secret as SecretKind, store_v4::StoreV4 as Store,
-};
+use busbar_plugin_loader::dispatch::kinds::store_v4::StoreV4 as Store;
 use busbar_plugin_loader::dispatch::{
     load_dropped, load_linked, Bind, ConnTable, LinkedRow, Plugin,
 };
 use busbar_plugin_loader::store_v4::LoadedPersistence;
 use std::sync::Arc;
 use support::*;
-#[test]
-fn a_store_library_asked_for_as_a_secret_is_refused() {
-    let lib = cdylib();
-    let stated = packed_rendering(&lib);
-    let d = dispatcher();
-    let e = match load_dropped::<SecretKind>(&lib, &stated, bind(&d)) {
-        Ok(_) => panic!("a store library loaded as secret"),
-        Err(e) => e.to_string(),
-    };
-    assert!(
-        e.contains("the manifest states kind Store, not Secret"),
-        "{e}"
-    );
-}
 
 /// RED ARM: a manifest whose Statement is one byte off the library's own is refused.
 #[test]

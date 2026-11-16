@@ -30,6 +30,10 @@ busbar-contract = { workspace = true }
 # open) and the linked row through the same registry — dev-only, never in the shipped artifact. Same
 # pinned rev as the logic crate's busbar-contract, so one busbar source resolves.
 busbar-plugin-loader = { workspace = true , features = ["test-support"] }
+# The SDK's safe test host (SDK-SAFE-TEST-HOST): the tests ported to it load and drive the door
+# with no `unsafe` (tests/safe_host.rs, settings_schema.rs, abi_scan.rs). The loader, connector,
+# kernel and contract test-seal rows stay until the SDK rows the other tests need exist.
+busbar-plugin-test = { workspace = true }
 url = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
