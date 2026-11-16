@@ -95,7 +95,7 @@ fn valkeys_scheme_selects_tls_and_insecure_is_refused() {
             .expect_err("#insecure is refused")
             .to_string();
         assert!(
-            e.starts_with("BUSBAR-3143: #insecure is refused"),
+            e.starts_with("BUSBAR-3143: #insecure is no longer read"),
             "{url}: {e}"
         );
     }
@@ -211,6 +211,36 @@ fn plaintext_reaches_only_loopback_and_never_carries_a_password_elsewhere() {
 fn settings_refuse_insecure_with_its_code() {
     let e = settings_err(r#"{"url":"rediss://cache.internal:6380/0#insecure"}"#);
     assert!(e.contains("BUSBAR-3143"), "{e}");
+}
+
+/// TRANSPORT-SECURITY-POLICY §5 (D4: a 1.5.5 opt-in is never converted): `#insecure` is refused
+/// with the text that names the secure options for this host and the one explicit acceptance,
+/// whatever scheme carries it; the settings refusal carries the same text.
+#[test]
+fn insecure_is_refused_with_the_policy_text() {
+    let text = |host: &str| {
+        format!(
+            "BUSBAR-3143: #insecure is no longer read: busbar, not the store URL, decides \
+             certificate verification. Remove #insecure. Then either make the server verifiable \
+             (its CA under advanced.tls.trust_anchors, or pin its key under \
+             advanced.tls.destinations, match: {host}, verify: pin), or accept the risk with \
+             insecure_transport: {{ accept: unverified_tls, reason: \"<why>\" }} on this instance."
+        )
+    };
+    for (url, host) in [
+        ("rediss://cache.internal:6380/0#insecure", "cache.internal"),
+        ("valkeys://10.0.0.7#insecure", "10.0.0.7"),
+        ("redis://127.0.0.1:6379/#insecure", "127.0.0.1"),
+    ] {
+        let e = parse_url(url).expect_err(url).to_string();
+        assert_eq!(e, text(host), "{url}");
+    }
+    let e = settings_err(r#"{"url":"rediss://u:zq9pw@cache.internal:6380/0#insecure"}"#);
+    assert!(e.contains(&text("cache.internal")), "{e}");
+    assert!(
+        !e.contains("zq9pw") && !e.contains("--migrate-config"),
+        "{e}"
+    );
 }
 
 fn settings_err(json: &str) -> String {

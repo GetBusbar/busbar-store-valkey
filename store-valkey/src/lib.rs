@@ -110,7 +110,7 @@ struct Target {
     /// The host name (for connection security's name check).
     host: String,
     /// `rediss://` / `valkeys://`: secure the connection before its first byte (always verified
-    /// against busbar's trust store, `advanced.tls`; 1.5.5's `#insecure` is refused).
+    /// against busbar's trust store, `advanced.tls`; 1.5.5's `#insecure` is refused, BUSBAR-3143).
     tls: bool,
     /// `AUTH` (`user`, `password`), when the URL carries a password.
     auth: Option<(Option<String>, Cred)>,
@@ -134,11 +134,17 @@ impl std::fmt::Debug for Target {
     }
 }
 
-/// The upstream driver's refusal of a URL, word for word.
-/// The refusal of 1.5.5's `#insecure` fragment (BUSBAR-3143).
-const INSECURE_REFUSED: &str = "BUSBAR-3143: #insecure is refused: busbar never skips certificate \
-     verification. Remove it and list the server's CA under advanced.tls.destinations (match: the \
-     valkey host); busbar --migrate-config removes it from a literal URL";
+/// The refusal of 1.5.5's `#insecure` fragment (BUSBAR-3143; TRANSPORT-SECURITY-POLICY §5, D4: a
+/// 1.5.5 opt-in is never converted): the secure options for `host` and the one explicit acceptance.
+fn insecure_refused(host: &str) -> RedisError {
+    RedisError::refused(format!(
+        "BUSBAR-3143: #insecure is no longer read: busbar, not the store URL, decides certificate \
+         verification. Remove #insecure. Then either make the server verifiable (its CA under \
+         advanced.tls.trust_anchors, or pin its key under advanced.tls.destinations, match: \
+         {host}, verify: pin), or accept the risk with insecure_transport: {{ accept: \
+         unverified_tls, reason: \"<why>\" }} on this instance."
+    ))
+}
 
 /// The refusal of `redis://` to a host that is not loopback (BUSBAR-3141), or of a password sent
 /// that way (BUSBAR-3146).
@@ -163,6 +169,7 @@ fn is_loopback(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// The upstream driver's refusal of a URL, word for word.
 fn url_refused(why: &'static str) -> RedisError {
     RedisError::from((ErrorKind::InvalidClientConfig, why))
 }
@@ -249,7 +256,7 @@ fn parse_target(input: &ValkeyUrl) -> RedisResult<Target> {
     let tls = matches!(url.scheme(), "rediss" | "valkeys");
     match url.fragment() {
         None => {}
-        Some("insecure") => return Err(url_refused(INSECURE_REFUSED)),
+        Some("insecure") => return Err(insecure_refused(&host)),
         Some(_) => return Err(url_refused("a URL fragment is not supported")),
     }
     check_protocol(&url)?;
