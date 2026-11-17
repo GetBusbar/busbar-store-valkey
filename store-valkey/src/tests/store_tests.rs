@@ -803,10 +803,100 @@ fn commit_with_command_denied(live: &mut Live, cand: &Cand, command: &str) {
         cand,
         &[format!("-{command}")],
         &[format!("+{command}")],
+        command,
+        false,
     );
 }
 
-fn commit_with_acl(live: &mut Live, cand: &Cand, deny: &[String], restore: &[String]) {
+fn acl_probe(conn: &mut redis::Connection, command: &str, args: &[String], allowed: bool) {
+    let answer = redis::cmd("ACL")
+        .args(["DRYRUN", "default", command])
+        .arg(args)
+        .query::<String>(conn);
+    if allowed {
+        assert_eq!(
+            answer.unwrap(),
+            "OK",
+            "prerequisite {command} must be permitted"
+        );
+    } else {
+        let error = answer.expect_err("the intended native write must be denied");
+        assert!(
+            error.to_string().contains("permission"),
+            "expected ACL denial for {command}: {error}"
+        );
+    }
+}
+
+fn candidate_acl_probes(conn: &mut redis::Connection, cand: &Cand, denied: &str, last_close: bool) {
+    let record_key =
+        |ns: &[u8; 16], key: &[u8]| format!("{}r:{}:{}", Prefix(DATASET), Hex(ns), Hex(key));
+    let slot_key = |writer: &[u8; 16]| format!("{}s:{}", Prefix(DATASET), Hex(writer));
+    let mut read_keys = vec![META.to_string()];
+    let mut writes = Vec::new();
+    let mut namespaces = BTreeSet::new();
+    let mut closed = Vec::new();
+    for (ns, mutation) in &cand.mutations {
+        namespaces.insert(*ns);
+        match mutation {
+            M::Put(key, _) => {
+                let key = record_key(ns, key);
+                read_keys.push(key.clone());
+                // ACL key/command rules do not inspect the value bytes.
+                writes.extend([key, "value".into()]);
+            }
+            M::Range(writer, 20) if *ns == wire::SLOT_NS => {
+                closed.push(slot_key(&(*writer).try_into().unwrap()));
+            }
+            _ => panic!("this ACL fixture has an unexpected mutation"),
+        }
+    }
+    if let Some(writer) = cand.closes {
+        namespaces.insert(wire::SLOT_NS);
+        closed.push(slot_key(&writer));
+    }
+    for ns in namespaces {
+        let key = record_key(&wire::GENERATION_NS, &ns);
+        read_keys.push(key.clone());
+        writes.extend([key, "generation".into()]);
+    }
+    for key in read_keys {
+        acl_probe(conn, "TYPE", std::slice::from_ref(&key), true);
+        acl_probe(conn, "GET", &[key], true);
+    }
+    acl_probe(conn, "TIME", &[], true);
+    if cand.slot != wire::SLOT_SELF_FENCED {
+        let key = slot_key(&cand.writer);
+        acl_probe(conn, "TYPE", std::slice::from_ref(&key), true);
+        acl_probe(conn, "HGET", &[key.clone(), cand.slot.to_string()], true);
+        acl_probe(
+            conn,
+            "HSET",
+            &[key, cand.slot.to_string(), "slot".into()],
+            denied != "hset",
+        );
+    }
+    if !writes.is_empty() {
+        acl_probe(conn, "MSET", &writes, denied != "mset");
+    }
+    for (index, key) in closed.iter().enumerate() {
+        acl_probe(
+            conn,
+            "DEL",
+            std::slice::from_ref(key),
+            denied != "del" || (last_close && index + 1 < closed.len()),
+        );
+    }
+}
+
+fn commit_with_acl(
+    live: &mut Live,
+    cand: &Cand,
+    deny: &[String],
+    restore: &[String],
+    denied: &str,
+    last_close: bool,
+) {
     let bytes = cand.encode();
     let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
     let args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
@@ -827,6 +917,7 @@ fn commit_with_acl(live: &mut Live, cand: &Cand, deny: &[String], restore: &[Str
         .query(&mut live.server.conn)
         .unwrap();
     assert_eq!(admission, "OK");
+    candidate_acl_probes(&mut live.server.conn, cand, denied, last_close);
     let answer = live.try_run(&EVAL_COMMIT, &args);
     redis::cmd("ACL")
         .arg("SETUSER")
@@ -876,6 +967,8 @@ fn denied_mset_key_leaves_slot_and_data_unpublished() {
         &candidate,
         &rules,
         &["resetkeys".into(), "~*".into()],
+        "mset",
+        false,
     );
     assert_eq!(live.raw(NS, b"k").as_deref(), Some(b"before".as_slice()));
     assert_eq!(
@@ -920,6 +1013,8 @@ fn denied_later_closure_key_leaves_both_closed_writers_and_effects_unchanged() {
         &candidate,
         &rules,
         &["resetkeys".into(), "~*".into()],
+        "del",
+        true,
     );
     assert_eq!(live.raw(NS, b"k").as_deref(), Some(b"before".as_slice()));
     assert_eq!(
