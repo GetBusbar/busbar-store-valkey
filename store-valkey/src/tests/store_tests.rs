@@ -816,6 +816,17 @@ fn commit_with_acl(live: &mut Live, cand: &Cand, deny: &[String], restore: &[Str
         .arg(deny)
         .query::<()>(&mut live.server.conn)
         .unwrap();
+    // A refusal at EVAL admission would not exercise any publication boundary.
+    let admission: String = redis::cmd("ACL")
+        .arg("DRYRUN")
+        .arg("default")
+        .arg("EVALSHA")
+        .arg("0000000000000000000000000000000000000000")
+        .arg(1)
+        .arg(META)
+        .query(&mut live.server.conn)
+        .unwrap();
+    assert_eq!(admission, "OK");
     let answer = live.try_run(&EVAL_COMMIT, &args);
     redis::cmd("ACL")
         .arg("SETUSER")
@@ -856,6 +867,7 @@ fn denied_mset_key_leaves_slot_and_data_unpublished() {
     let rules = [
         "resetkeys".to_string(),
         "%R~*".to_string(),
+        format!("%RW~{META}"),
         format!("%W~{}s:*", Prefix(DATASET)),
         format!("%W~{}r:{}:*", Prefix(DATASET), Hex(&wire::GENERATION_NS)),
     ];
@@ -898,6 +910,7 @@ fn denied_later_closure_key_leaves_both_closed_writers_and_effects_unchanged() {
     let rules = [
         "resetkeys".to_string(),
         "%R~*".to_string(),
+        format!("%RW~{META}"),
         format!("%W~{}r:*", Prefix(DATASET)),
         format!("%W~{}s:{}", Prefix(DATASET), Hex(&WRITER)),
         format!("%W~{}s:{}", Prefix(DATASET), Hex(&OTHER_WRITER)),
@@ -948,7 +961,7 @@ fn publication_at_emit_boundaries_applies_once_and_keeps_duplicate_order() {
     for count in [62, 63, 64] {
         let mut live = live();
         // One namespace adds one generation pair: 126, 128 and 130 MSET arguments.
-        let keys: Vec<_> = (0..count).map(|i| (i as u32).to_le_bytes()).collect();
+        let keys: Vec<_> = (0u32..count).map(u32::to_le_bytes).collect();
         let mut candidate = Cand::new(0, 1);
         for key in &keys {
             candidate = candidate.put(NS, key, b"value");
