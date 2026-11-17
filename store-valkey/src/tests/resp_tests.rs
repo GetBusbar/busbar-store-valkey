@@ -60,7 +60,7 @@ fn encodes_a_command_as_bulk_strings() {
     let mut set = cmd("SET");
     set.arg(["k", "v"]);
     assert_eq!(
-        set.args.encoded(),
+        set.args.encoded().unwrap(),
         b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"
     );
 }
@@ -231,18 +231,51 @@ fn i128_quantity_arguments_are_exact_decimal_bulk_strings() {
     for count in [i128::MIN, i128::MAX, i128::from(u64::MAX) + 1] {
         assert_eq!(args_of(count).bulks(), vec![count.to_string().into_bytes()]);
         let expected = format!("*1\r\n${}\r\n{count}\r\n", count.to_string().len());
-        assert_eq!(args_of(count).encoded(), expected.as_bytes());
+        assert_eq!(args_of(count).encoded().unwrap(), expected.as_bytes());
     }
 }
 
 #[test]
 fn resp_auth_is_one_whole_command() {
     assert_eq!(
-        &*auth_message(b"pw", None),
+        &*auth_message(b"pw", None).unwrap(),
         b"*2\r\n$4\r\nAUTH\r\n$2\r\npw\r\n"
     );
     assert_eq!(
-        &*auth_message(b"pw", Some("u")),
+        &*auth_message(b"pw", Some("u")).unwrap(),
         b"*3\r\n$4\r\nAUTH\r\n$1\r\nu\r\n$2\r\npw\r\n"
     );
+}
+
+#[test]
+fn failed_command_encoding_wipes_and_never_exposes_a_partial_command() {
+    let mut args = Args::new();
+    args.bulk(b"secret-canary");
+    args.count = usize::MAX;
+    args.bulk(b"overflow");
+    assert!(args.encoded().unwrap_err().is_allocation());
+    assert!(args.buf.is_empty());
+    args.bulk(b"later");
+    assert!(args.encoded().is_err());
+    assert!(args.buf.is_empty());
+    let mut command = cmd("EVALSHA");
+    command.arg(&args);
+    assert!(command.args.encoded().is_err());
+    assert!(command.args.buf.is_empty());
+}
+
+#[test]
+fn a_formatter_error_wipes_command_bytes_before_submission() {
+    struct Fails;
+    impl std::fmt::Display for Fails {
+        fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("formatter-canary")?;
+            Err(std::fmt::Error)
+        }
+    }
+    let mut args = Args::new();
+    args.bulk(b"prior-canary");
+    args.bulk_fmt(format_args!("{Fails}"));
+    assert!(args.encoded().is_err());
+    assert!(args.buf.is_empty());
 }

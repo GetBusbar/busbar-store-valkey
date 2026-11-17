@@ -7,7 +7,8 @@ contract's door macros. MIN-3 removes all of that surface; a test now reaches th
 logic, through the store's request builders, answer decoders and scripts with no host at all.
 
 The disposable-server tests (`store_tests.rs`) run the store's scripts through the store's own argument builders and
-answer decoders over a socket (`Wire::tcp`, compiled for tests only) against a real `valkey-server`
+answer decoders over a shared `busbar_plugin_test::sockets::SocketSession` (`Wire::socket`,
+compiled for tests only) against a real `valkey-server`
 (`BUSBAR_VALKEY_SERVER`, else `PATH`), and read what landed back with the upstream `redis` client, independently of
 the store. The host's own steps (`need::open`, pooling, TLS) belong to the SDK suites.
 

@@ -4,14 +4,18 @@
 //! The store's scripts and its request and answer codecs against a disposable `valkey-server`
 //! (`BUSBAR_VALKEY_SERVER`, else `valkey-server` on `PATH`): STORE-TRANSACTIONS §2.5 M1 end to end on the real
 //! engine. The scripts run through the store's own argument builders and answer decoders over a socket (the
-//! `Wire::tcp` test wire); what landed in the server is read back independently with the upstream client.
+//! shared `SocketSession` test wire); what landed in the server is read back independently with the upstream client.
 //! The host's connection steps (`need::open`, pooling) are the SDK suites' (`busbar-plugin-test`).
 
 use super::*;
 use crate::meta::PHYSICAL_VERSION;
 use busbar_plugin_abi::fail::refused as codes;
+use busbar_plugin_test::sockets::{
+    InstanceLimits, KindCode, Limits, OpenNeed, Security, SocketCaller, SocketSession,
+    SocketTargets, TlsMode,
+};
 use sha2::{Digest, Sha256};
-use std::net::TcpStream;
+use std::time::{Duration, Instant};
 
 #[path = "../../../test-support/server.rs"]
 mod server;
@@ -28,16 +32,6 @@ const NO_GUARD: wire::TimeGuard = wire::TimeGuard {
     not_before: 0,
     before: 0,
 };
-
-/// Run a future whose I/O is a blocking socket: it never pends.
-fn block<F: std::future::Future>(future: F) -> F::Output {
-    let mut future = std::pin::pin!(future);
-    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    match future.as_mut().poll(&mut cx) {
-        std::task::Poll::Ready(value) => value,
-        std::task::Poll::Pending => panic!("a socket wire never pends"),
-    }
-}
 
 fn store(port: u16, budget: usize) -> ValkeyStore {
     let info = wire::InfoRec {
@@ -78,17 +72,55 @@ fn live() -> Live {
 }
 
 impl Live {
-    fn conn(&self) -> Conn {
-        let stream = TcpStream::connect(("127.0.0.1", self.server.port)).unwrap();
-        Conn::new(Wire::tcp(stream))
-    }
-
     fn run(&self, script: &Script, args: &Args) -> Vec<Vec<u8>> {
-        let mut c = self.conn();
-        block(run_script(&mut c, script, args, |rows| {
-            rows.iter().map(|r| r.to_vec()).collect::<Vec<_>>()
-        }))
-        .unwrap()
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut targets = SocketTargets::new(Limits {
+                connect: Duration::from_secs(5),
+                io: Duration::from_secs(10),
+                live: 1,
+                idle: 1,
+                idle_lifetime: Duration::from_secs(1),
+                read: 64 * 1024,
+            })
+            .unwrap();
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], self.server.port));
+            // The disposable server is explicitly plaintext; this is no TLS fallback.
+            targets
+                .allow("native", address, Security::Plaintext)
+                .unwrap();
+            let session = SocketSession::open(
+                targets,
+                SocketCaller {
+                    plugin: crate::NAME.into(),
+                    kind: KindCode::Store,
+                    name: "native".into(),
+                    limits: InstanceLimits::default(),
+                },
+                Instant::now() + Duration::from_secs(30),
+                OpenNeed {
+                    dest: &address.to_string(),
+                    tls: TlsMode::None,
+                    egress: 2,
+                },
+            )
+            .await
+            .unwrap();
+            let report = session.report();
+            let mut c = Conn::new(Wire::socket(session));
+            let answer = run_script(&mut c, script, args, |rows| {
+                rows.iter().map(|r| r.to_vec()).collect::<Vec<_>>()
+            })
+            .await;
+            drop(c);
+            report
+                .finish()
+                .expect("the native session closes without leaks");
+            answer.unwrap()
+        })
     }
 
     fn read(&self, request: &Reply) -> Reply {
@@ -621,6 +653,53 @@ fn a_generation_condition_reads_the_namespaces_counter() {
     let mut never = Cand::new(0, 4).put(NS, b"k4", b"v");
     never.predicates.push((wire::GENERATION_NS, &NS2, None));
     assert_eq!(live.commit(&never).code, wire::COMMIT_APPLIED);
+}
+
+#[test]
+fn lua_generation_targets_match_the_shared_mutation_only_plan() {
+    const CONDITION_ONLY: [u8; 16] = [77; 16];
+    let empty = Cand::new(0, 1);
+    let mut mixed = Cand::new(0, 1)
+        .put(NS2, b"other", b"v")
+        .put(NS, b"first", b"v")
+        .put(NS2, b"again", b"v");
+    mixed.fences.push((CONDITION_ONLY, b"fence", None));
+    mixed
+        .predicates
+        .push((wire::GENERATION_NS, &CONDITION_ONLY, None));
+    let mut close = Cand::new(0, 1);
+    close.closes = Some(OTHER_WRITER);
+    for candidate in [empty, mixed, close] {
+        let mut live = live();
+        let request = candidate.encode();
+        let decoded = slot::decode_commit(Records::new(request.as_bytes())).unwrap();
+        let plan = slot::prelude_order(
+            decoded
+                .head
+                .fences
+                .iter()
+                .chain(&decoded.predicates)
+                .map(|c| (&c.namespace, c.key, slot::Use::Condition))
+                .chain(
+                    decoded
+                        .mutations
+                        .iter()
+                        .map(|m| (&m.namespace, m.key, slot::Use::Mutation)),
+                ),
+        );
+        assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+        for ns in [NS, NS2, CONDITION_ONLY, wire::SLOT_NS] {
+            let mutated = plan
+                .iter()
+                .any(|(planned, exclusive)| *planned == ns && *exclusive);
+            let expected = mutated.then(|| 1u64.to_le_bytes().to_vec());
+            assert_eq!(
+                live.raw(wire::GENERATION_NS, &ns),
+                expected,
+                "namespace {ns:?}"
+            );
+        }
+    }
 }
 
 #[test]
