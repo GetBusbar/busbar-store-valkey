@@ -308,3 +308,25 @@ fn the_scheme_table_states_each_endpoint_mode() {
         );
     }
 }
+
+/// DES-store-zeroizing-residual T3 (store-valkey #11): the AUTH password is held by the SDK's wiping
+/// `SecureVec`, not a `zeroize::Zeroizing` wrapper, on both the userinfo and the unix `?pass=` paths;
+/// percent-decoding still yields the decoded bytes, and a password that is not UTF-8 keeps the
+/// upstream driver's refusal text.
+#[test]
+fn the_auth_password_is_held_by_the_sdk_secure_vec() {
+    use busbar_plugin_abi::secure::SecureVec;
+    let t = parse_target("redis://u:p%40ss@host").expect("parses");
+    let (_, pass): &(Option<String>, SecureVec) = t.auth.as_ref().expect("AUTH configured");
+    assert_eq!(pass.as_slice(), b"p@ss");
+    let u = parse_target("valkey+unix:///run/v.sock?pass=p%40ss").expect("parses");
+    let (_, pass): &(Option<String>, SecureVec) = u.auth.as_ref().expect("AUTH configured");
+    assert_eq!(pass.as_slice(), b"p@ss");
+    let decoded: Option<SecureVec> =
+        password(&url::Url::parse("redis://u:p%40ss@host").unwrap()).expect("UTF-8");
+    assert_eq!(decoded.as_deref(), Some(&b"p@ss"[..]));
+    assert_eq!(
+        password(&url::Url::parse("redis://u:%ff@host").unwrap()).err(),
+        Some("Password is not valid UTF-8 string")
+    );
+}

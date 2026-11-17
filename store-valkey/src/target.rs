@@ -13,7 +13,7 @@
 //! Off the request path: the URL is parsed once, at `check` and `open`.
 
 use crate::resp::{ErrorKind, RedisError, RedisResult};
-use zeroize::Zeroizing;
+use busbar_plugin_abi::secure::SecureVec;
 
 /// What the store connects to, parsed once from its settings' URL.
 #[derive(Clone)]
@@ -25,7 +25,7 @@ pub(crate) struct Target {
     /// `rediss://` / `valkeys://`: the host secures the connection before its first byte, always verified.
     pub(crate) tls: bool,
     /// `AUTH` (`user`, `password`), when the URL carries a password.
-    pub(crate) auth: Option<(Option<String>, Zeroizing<Vec<u8>>)>,
+    pub(crate) auth: Option<(Option<String>, SecureVec)>,
     /// `SELECT`, when the URL names a database other than 0.
     pub(crate) db: i64,
 }
@@ -116,15 +116,25 @@ fn check_protocol(url: &url::Url) -> RedisResult<()> {
     }
 }
 
-/// The URL's password, percent-decoded into a wiping buffer; `Err` when it is not UTF-8 (the upstream
-/// driver's refusal, reported after the URL's other checks).
-fn password(url: &url::Url) -> Result<Option<Zeroizing<Vec<u8>>>, &'static str> {
+/// The URL's password, percent-decoded in place into a wiping buffer (decoding never lengthens it, so
+/// the buffer is sized once and truncated); `Err` when it is not UTF-8 (the upstream driver's refusal,
+/// reported after the URL's other checks). The refused bytes wipe as the buffer drops.
+fn password(url: &url::Url) -> Result<Option<SecureVec>, &'static str> {
     match url.password() {
         None | Some("") => Ok(None),
-        Some(p) => percent_encoding::percent_decode_str(p)
-            .decode_utf8()
-            .map(|text| Some(Zeroizing::new(text.as_bytes().to_vec())))
-            .map_err(|_| "Password is not valid UTF-8 string"),
+        Some(p) => {
+            let mut out = SecureVec::zeroed(p.len());
+            let mut n = 0;
+            for (slot, b) in out.iter_mut().zip(percent_encoding::percent_decode_str(p)) {
+                *slot = b;
+                n += 1;
+            }
+            out.truncate(n);
+            match std::str::from_utf8(&out) {
+                Ok(_) => Ok(Some(out)),
+                Err(_) => Err("Password is not valid UTF-8 string"),
+            }
+        }
     }
 }
 
@@ -228,7 +238,7 @@ fn parse_unix(url: &url::Url) -> RedisResult<Target> {
     let secret = query
         .get("pass")
         .filter(|p| !p.is_empty())
-        .map(|p| Zeroizing::new(p.as_bytes().to_vec()));
+        .map(|p| SecureVec::from(p.as_bytes()));
     Ok(Target {
         addr: format!("unix:{}", path.display()),
         host: String::new(),
