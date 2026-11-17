@@ -4,7 +4,8 @@
 //! A disposable Valkey server of a test's own, shared by the logic and plugin test binaries.
 //! `BUSBAR_V4_TEST_TMP` names the disposable task directory each server lives under (`std::env::temp_dir()` when unset);
 //! `BUSBAR_VALKEY_SERVER` names the server binary (`valkey-server` on `PATH` otherwise).
-//! The server persists nothing, so its dataset is gone with it.
+//! `start()` remains ephemeral. `persistent()` opts into AOF with appendfsync always for
+//! process-crash recovery tests; this is not a power-loss or storage-device durability claim.
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
