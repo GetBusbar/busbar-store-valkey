@@ -74,6 +74,10 @@ fn live() -> Live {
 
 impl Live {
     fn run(&self, script: &Script, args: &Args) -> Vec<Vec<u8>> {
+        self.try_run(script, args).unwrap()
+    }
+
+    fn try_run(&self, script: &Script, args: &Args) -> Result<Vec<Vec<u8>>, RedisError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -120,7 +124,7 @@ impl Live {
             report
                 .finish()
                 .expect("the native session closes without leaks");
-            answer.unwrap()
+            answer
         })
     }
 
@@ -1030,4 +1034,459 @@ fn a_dataset_without_the_index_is_indexed_once_at_open() {
     ranged.mutations.push((NS, M::Range(b"k", 2)));
     assert_eq!(live.commit(&ranged).code, wire::COMMIT_APPLIED);
     assert_eq!((live.raw(NS, b"ka"), live.raw(NS, b"kc")), (None, None));
+}
+
+/// Deny one command on this test's isolated server, run the production commit script, then restore access
+/// before inspecting the answer or state. The admin connection retains ACL permission throughout.
+fn commit_with_command_denied(live: &mut Live, cand: &Cand, command: &str) {
+    commit_with_acl(
+        live,
+        cand,
+        &[format!("-{command}")],
+        &[format!("+{command}")],
+        command,
+        false,
+    );
+}
+
+fn acl_probe(conn: &mut redis::Connection, command: &str, args: &[String], allowed: bool) {
+    let answer = redis::cmd("ACL")
+        .args(["DRYRUN", "default", command])
+        .arg(args)
+        .query::<String>(conn);
+    if allowed {
+        assert_eq!(
+            answer.unwrap(),
+            "OK",
+            "prerequisite {command} must be permitted"
+        );
+    } else {
+        let error = answer.expect_err("the intended native write must be denied");
+        assert!(
+            error.to_string().contains("permission"),
+            "expected ACL denial for {command}: {error}"
+        );
+    }
+}
+
+fn candidate_acl_probes(conn: &mut redis::Connection, cand: &Cand, denied: &str, last_close: bool) {
+    let record_key =
+        |ns: &[u8; 16], key: &[u8]| format!("{}r:{}:{}", Prefix(DATASET), Hex(ns), Hex(key));
+    let slot_key = |writer: &[u8; 16]| format!("{}s:{}", Prefix(DATASET), Hex(writer));
+    let mut read_keys = vec![META.to_string()];
+    let mut writes = Vec::new();
+    let mut namespaces = BTreeSet::new();
+    let mut closed = Vec::new();
+    for (ns, mutation) in &cand.mutations {
+        namespaces.insert(*ns);
+        match mutation {
+            M::Put(key, _) => {
+                let key = record_key(ns, key);
+                read_keys.push(key.clone());
+                // ACL key/command rules do not inspect the value bytes.
+                writes.extend([key, "value".into()]);
+            }
+            M::Range(writer, 20) if *ns == wire::SLOT_NS => {
+                closed.push(slot_key(&(*writer).try_into().unwrap()));
+            }
+            _ => panic!("this ACL fixture has an unexpected mutation"),
+        }
+    }
+    if let Some(writer) = cand.closes {
+        namespaces.insert(wire::SLOT_NS);
+        closed.push(slot_key(&writer));
+    }
+    for ns in namespaces {
+        let key = record_key(&wire::GENERATION_NS, &ns);
+        read_keys.push(key.clone());
+        writes.extend([key, "generation".into()]);
+    }
+    for key in read_keys {
+        acl_probe(conn, "TYPE", std::slice::from_ref(&key), true);
+        acl_probe(conn, "GET", &[key], true);
+    }
+    acl_probe(conn, "TIME", &[], true);
+    if cand.slot != wire::SLOT_SELF_FENCED {
+        let key = slot_key(&cand.writer);
+        acl_probe(conn, "TYPE", std::slice::from_ref(&key), true);
+        acl_probe(conn, "HGET", &[key.clone(), cand.slot.to_string()], true);
+        acl_probe(
+            conn,
+            "HSET",
+            &[key, cand.slot.to_string(), "slot".into()],
+            denied != "hset",
+        );
+    }
+    if !writes.is_empty() {
+        acl_probe(conn, "MSET", &writes, denied != "mset");
+    }
+    for (index, key) in closed.iter().enumerate() {
+        acl_probe(
+            conn,
+            "DEL",
+            std::slice::from_ref(key),
+            denied != "del" || (last_close && index + 1 < closed.len()),
+        );
+    }
+}
+
+fn commit_with_acl(
+    live: &mut Live,
+    cand: &Cand,
+    deny: &[String],
+    restore: &[String],
+    denied: &str,
+    last_close: bool,
+) {
+    let bytes = cand.encode();
+    let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+    let args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+    redis::cmd("ACL")
+        .arg("SETUSER")
+        .arg("default")
+        .arg(deny)
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+    // A refusal at EVAL admission would not exercise any publication boundary.
+    let admission: String = redis::cmd("ACL")
+        .arg("DRYRUN")
+        .arg("default")
+        .arg("EVALSHA")
+        .arg("0000000000000000000000000000000000000000")
+        .arg(1)
+        .arg(META)
+        .query(&mut live.server.conn)
+        .unwrap();
+    assert_eq!(admission, "OK");
+    candidate_acl_probes(&mut live.server.conn, cand, denied, last_close);
+    let answer = live.try_run(&EVAL_COMMIT, &args);
+    redis::cmd("ACL")
+        .arg("SETUSER")
+        .arg("default")
+        .arg(restore)
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+    let error = answer.expect_err("a denied native command cannot apply a commit");
+    let text = error.to_string();
+    assert!(
+        text.contains("NOPERM") || text.contains("permission") || text.contains("can't run"),
+        "the production script must fail at the configured command permission boundary: {text}"
+    );
+}
+
+#[test]
+fn denied_hset_leaves_no_success_slot_or_effects_before_retry() {
+    let mut live = live();
+    let candidate = Cand::new(0, 1).put(NS, b"k", b"after");
+    commit_with_command_denied(&mut live, &candidate, "hset");
+    assert_eq!(live.raw(NS, b"k"), None);
+    assert_eq!(live.raw(wire::GENERATION_NS, &NS), None);
+    assert_eq!(live.slot_rows(WRITER), 0);
+    assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+    assert_eq!(live.raw(NS, b"k").as_deref(), Some(b"after".as_slice()));
+    assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS).as_deref(),
+        Some(&1u64.to_le_bytes()[..])
+    );
+}
+
+#[test]
+fn denied_mset_key_leaves_slot_and_data_unpublished() {
+    let mut live = live();
+    live.commit(&Cand::new(0, 1).put(NS, b"k", b"before"));
+    let candidate = Cand::new(1, 1).put(NS, b"k", b"after");
+    let rules = [
+        "resetkeys".to_string(),
+        "%R~*".to_string(),
+        format!("%RW~{META}"),
+        format!("%W~{}s:*", Prefix(DATASET)),
+        format!("%W~{}r:{}:*", Prefix(DATASET), Hex(&wire::GENERATION_NS)),
+    ];
+    commit_with_acl(
+        &mut live,
+        &candidate,
+        &rules,
+        &["resetkeys".into(), "~*".into()],
+        "mset",
+        false,
+    );
+    assert_eq!(live.raw(NS, b"k").as_deref(), Some(b"before".as_slice()));
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS).as_deref(),
+        Some(&1u64.to_le_bytes()[..])
+    );
+    assert_eq!(live.slot_rows(WRITER), 1);
+    assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+    assert_eq!(live.raw(NS, b"k").as_deref(), Some(b"after".as_slice()));
+    assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS).as_deref(),
+        Some(&2u64.to_le_bytes()[..])
+    );
+}
+
+#[test]
+fn denied_later_closure_key_leaves_both_closed_writers_and_effects_unchanged() {
+    const THIRD_WRITER: [u8; 16] = [9; 16];
+    let mut live = live();
+    live.commit(&Cand::new(0, 1).put(NS, b"k", b"before"));
+    for writer in [OTHER_WRITER, THIRD_WRITER] {
+        let mut target = Cand::new(0, 1);
+        target.writer = writer;
+        live.commit(&target);
+    }
+    let mut candidate = Cand::new(1, 1).put(NS, b"k", b"after");
+    candidate
+        .mutations
+        .push((wire::SLOT_NS, M::Range(&OTHER_WRITER, 20)));
+    candidate.closes = Some(THIRD_WRITER);
+    let rules = [
+        "resetkeys".to_string(),
+        "%R~*".to_string(),
+        format!("%RW~{META}"),
+        format!("%W~{}r:*", Prefix(DATASET)),
+        // The namespace indexes are the record family's own writes (V-RANGE): granted with it, so the closure
+        // DEL stays the boundary this test denies.
+        format!("%W~{}i:*", Prefix(DATASET)),
+        format!("%W~{}s:{}", Prefix(DATASET), Hex(&WRITER)),
+        format!("%W~{}s:{}", Prefix(DATASET), Hex(&OTHER_WRITER)),
+    ];
+    commit_with_acl(
+        &mut live,
+        &candidate,
+        &rules,
+        &["resetkeys".into(), "~*".into()],
+        "del",
+        true,
+    );
+    assert_eq!(live.raw(NS, b"k").as_deref(), Some(b"before".as_slice()));
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS).as_deref(),
+        Some(&1u64.to_le_bytes()[..])
+    );
+    assert_eq!(live.raw(wire::GENERATION_NS, &wire::SLOT_NS), None);
+    assert_eq!(
+        (
+            live.slot_rows(WRITER),
+            live.slot_rows(OTHER_WRITER),
+            live.slot_rows(THIRD_WRITER)
+        ),
+        (1, 1, 1)
+    );
+    assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+    assert_eq!(
+        (
+            live.slot_rows(WRITER),
+            live.slot_rows(OTHER_WRITER),
+            live.slot_rows(THIRD_WRITER)
+        ),
+        (2, 0, 0)
+    );
+    assert_eq!(live.raw(NS, b"k").as_deref(), Some(b"after".as_slice()));
+    assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS).as_deref(),
+        Some(&2u64.to_le_bytes()[..])
+    );
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &wire::SLOT_NS).as_deref(),
+        Some(&1u64.to_le_bytes()[..])
+    );
+}
+
+#[test]
+fn publication_at_emit_boundaries_applies_once_and_keeps_duplicate_order() {
+    for count in [62, 63, 64] {
+        let mut live = live();
+        // One namespace adds one generation pair: 126, 128 and 130 MSET arguments.
+        let keys: Vec<_> = (0u32..count).map(u32::to_le_bytes).collect();
+        let mut candidate = Cand::new(0, 1);
+        for key in &keys {
+            candidate = candidate.put(NS, key, b"value");
+        }
+        assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+        for key in &keys {
+            assert_eq!(live.raw(NS, key).as_deref(), Some(b"value".as_slice()));
+        }
+        assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+        assert_eq!(
+            live.raw(wire::GENERATION_NS, &NS).as_deref(),
+            Some(&1u64.to_le_bytes()[..])
+        );
+        assert_eq!(live.slot_rows(WRITER), 1);
+        let repeated = Cand::new(1, 1)
+            .put(NS, b"same", b"first")
+            .put(NS, b"same", b"last");
+        assert_eq!(live.commit(&repeated).code, wire::COMMIT_APPLIED);
+        assert_eq!(live.raw(NS, b"same").as_deref(), Some(b"last".as_slice()));
+        assert_eq!(
+            live.raw(wire::GENERATION_NS, &NS).as_deref(),
+            Some(&2u64.to_le_bytes()[..])
+        );
+    }
+}
+
+#[test]
+fn empty_and_self_fenced_candidates_preserve_slot_behavior() {
+    let mut live = live();
+    let empty = Cand::new(0, 1);
+    assert_eq!(live.commit(&empty).code, wire::COMMIT_APPLIED);
+    assert_eq!(live.commit(&empty).code, wire::COMMIT_APPLIED);
+    assert_eq!(live.slot_rows(WRITER), 1);
+    assert_eq!(live.raw(wire::GENERATION_NS, &NS), None);
+    let mut once = Cand::new(u32::MAX, 0).put(NS, b"k", b"once");
+    once.predicates.push((NS, b"k", None));
+    commit_with_command_denied(&mut live, &once, "mset");
+    assert_eq!(live.raw(NS, b"k"), None);
+    assert_eq!(live.raw(wire::GENERATION_NS, &NS), None);
+    assert_eq!(live.slot_rows(WRITER), 1);
+    assert_eq!(live.commit(&once).code, wire::COMMIT_APPLIED);
+    assert_eq!(live.commit(&once).code, wire::COMMIT_CONDITION_CONFLICT);
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS).as_deref(),
+        Some(&1u64.to_le_bytes()[..])
+    );
+    assert_eq!(live.slot_rows(WRITER), 1);
+}
+
+#[test]
+fn native_memory_pressure_refuses_before_any_authoritative_write() {
+    let mut live = live();
+    // Warm the production script before putting the isolated server over maxmemory.
+    live.commit(&Cand::new(0, 1).put(NS, b"k", b"before"));
+    let candidate = Cand::new(1, 1).put(NS, b"k", b"after");
+    let bytes = candidate.encode();
+    let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+    let args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+    redis::cmd("CONFIG")
+        .args(["SET", "maxmemory-policy", "noeviction", "maxmemory", "1"])
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+    let answer = live.try_run(&EVAL_COMMIT, &args);
+    redis::cmd("CONFIG")
+        .args(["SET", "maxmemory", "0"])
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+    let error = answer.expect_err("native memory pressure must refuse the allocating write");
+    assert!(
+        error.to_string().contains("OOM"),
+        "expected the native memory refusal: {error}"
+    );
+    assert_eq!(live.raw(NS, b"k").as_deref(), Some(b"before".as_slice()));
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS).as_deref(),
+        Some(&1u64.to_le_bytes()[..])
+    );
+    assert_eq!(live.slot_rows(WRITER), 1);
+    assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+    assert_eq!(live.raw(NS, b"k").as_deref(), Some(b"after".as_slice()));
+    assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS).as_deref(),
+        Some(&2u64.to_le_bytes()[..])
+    );
+}
+
+#[test]
+fn replay_and_nonapplied_verdicts_do_not_require_effect_write_permission() {
+    let mut live = live();
+    let applied = Cand::new(0, 1).put(NS, b"k", b"before");
+    assert_eq!(live.commit(&applied).code, wire::COMMIT_APPLIED);
+    redis::cmd("ACL")
+        .args(["SETUSER", "default", "-mset", "-del"])
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+    assert_eq!(live.commit(&applied).code, wire::COMMIT_APPLIED);
+    let mut conflict = Cand::new(1, 1).put(NS, b"k", b"after");
+    conflict.predicates.push((NS, b"k", None));
+    assert_eq!(live.commit(&conflict).code, wire::COMMIT_CONDITION_CONFLICT);
+    let mut early = Cand::new(2, 1).put(NS, b"k", b"after");
+    early.guard.flags = wire::TIME_NOT_BEFORE;
+    early.guard.not_before = u64::MAX;
+    assert_eq!(live.commit(&early).code, wire::COMMIT_TIME_GUARD_FAILED);
+    let mut fenced = Cand::new(3, 1).put(NS, b"k", b"after");
+    fenced
+        .fences
+        .push((NS, b"missing", Some(b"required".to_vec())));
+    assert_eq!(live.commit(&fenced).code, wire::COMMIT_FENCED);
+    assert_eq!(live.slot_rows(WRITER), 3);
+    assert_eq!(live.commit(&Cand::new(3, 1)).code, wire::COMMIT_APPLIED);
+    redis::cmd("ACL")
+        .args(["SETUSER", "default", "+mset", "+del"])
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+    assert_eq!(live.raw(NS, b"k").as_deref(), Some(b"before".as_slice()));
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS).as_deref(),
+        Some(&1u64.to_le_bytes()[..])
+    );
+    assert_eq!(live.slot_rows(WRITER), 4);
+}
+
+#[test]
+fn denied_mset_leaves_no_success_slot_or_effects_before_retry() {
+    let mut live = live();
+    live.commit(&Cand::new(0, 1).put(NS, b"k", b"before"));
+    let generation = live.raw(wire::GENERATION_NS, &NS);
+    let candidate = Cand::new(1, 1).put(NS, b"k", b"after");
+    commit_with_command_denied(&mut live, &candidate, "mset");
+    assert_eq!(live.raw(NS, b"k").as_deref(), Some(b"before".as_slice()));
+    assert_eq!(live.raw(wire::GENERATION_NS, &NS), generation);
+    assert_eq!(
+        live.slot_rows(WRITER),
+        1,
+        "failed effects cannot publish an Applied slot"
+    );
+    assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+    assert_eq!(live.raw(NS, b"k").as_deref(), Some(b"after".as_slice()));
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS).as_deref(),
+        Some(&2u64.to_le_bytes()[..])
+    );
+    assert_eq!(live.slot_rows(WRITER), 2);
+    assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS).as_deref(),
+        Some(&2u64.to_le_bytes()[..])
+    );
+}
+
+#[test]
+fn denied_closure_delete_leaves_all_candidate_effects_unpublished() {
+    let mut live = live();
+    live.commit(&Cand::new(0, 1).put(NS, b"k", b"before"));
+    let mut target = Cand::new(0, 1).put(NS2, b"target", b"v");
+    target.writer = OTHER_WRITER;
+    target.operation = 2;
+    live.commit(&target);
+    let generation = live.raw(wire::GENERATION_NS, &NS);
+    let slot_generation = live.raw(wire::GENERATION_NS, &wire::SLOT_NS);
+    let mut candidate = Cand::new(1, 1).put(NS, b"k", b"after");
+    candidate.closes = Some(OTHER_WRITER);
+    commit_with_command_denied(&mut live, &candidate, "del");
+    assert_eq!(live.raw(NS, b"k").as_deref(), Some(b"before".as_slice()));
+    assert_eq!(live.raw(wire::GENERATION_NS, &NS), generation);
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &wire::SLOT_NS),
+        slot_generation
+    );
+    assert_eq!(
+        (live.slot_rows(WRITER), live.slot_rows(OTHER_WRITER)),
+        (1, 1)
+    );
+    assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+    assert_eq!(live.raw(NS, b"k").as_deref(), Some(b"after".as_slice()));
+    assert_eq!(
+        (live.slot_rows(WRITER), live.slot_rows(OTHER_WRITER)),
+        (2, 0)
+    );
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS).as_deref(),
+        Some(&2u64.to_le_bytes()[..])
+    );
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &wire::SLOT_NS).as_deref(),
+        Some(&1u64.to_le_bytes()[..])
+    );
 }
