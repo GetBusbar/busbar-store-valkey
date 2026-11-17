@@ -10,6 +10,7 @@
 //! one is the plain byte plumbing under them.
 
 use busbar_plugin_abi::need::need::{self, NeedErr};
+use busbar_plugin_abi::secure::SecureVec;
 use std::fmt;
 use zeroize::Zeroize;
 
@@ -46,60 +47,6 @@ impl WireError {
     }
 }
 
-/// A byte buffer that wipes what it held when it is dropped and whenever it outgrows an allocation: a command
-/// may carry a password, a stored value or a record, and none of it stays behind in freed memory.
-pub(crate) struct Wiping {
-    pub(crate) bytes: Vec<u8>,
-}
-
-impl Wiping {
-    pub(crate) fn with_capacity(n: usize) -> Self {
-        Self {
-            bytes: Vec::with_capacity(n),
-        }
-    }
-
-    pub(crate) fn extend_from_slice(&mut self, more: &[u8]) {
-        if self.bytes.capacity() - self.bytes.len() < more.len() {
-            let want = self
-                .bytes
-                .len()
-                .saturating_add(more.len())
-                .max(self.bytes.capacity().saturating_mul(2));
-            let mut grown = Vec::with_capacity(want);
-            grown.extend_from_slice(&self.bytes);
-            self.bytes.zeroize();
-            self.bytes = grown;
-        }
-        self.bytes.extend_from_slice(more);
-    }
-}
-
-impl std::ops::Deref for Wiping {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
-impl std::ops::DerefMut for Wiping {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.bytes
-    }
-}
-
-impl Drop for Wiping {
-    fn drop(&mut self) {
-        self.bytes.zeroize();
-    }
-}
-
-impl fmt::Debug for Wiping {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Wiping([REDACTED])")
-    }
-}
-
 /// The connection of one op: the host's `Conn` and the bytes read so far and not yet consumed. A connection the
 /// op could not prove clean is discarded, so the host never pools it for the next op.
 /// What the bytes travel over: the host's connection, or (tests only) a socket to a disposable server.
@@ -112,7 +59,7 @@ enum Io {
 pub(crate) struct Wire {
     conn: Option<Io>,
     /// Bytes read from the server, not yet consumed by a reply.
-    input: Wiping,
+    input: SecureVec,
     clean: bool,
     pooled: u64,
 }
@@ -127,7 +74,7 @@ impl Wire {
     pub(crate) fn new(conn: need::Conn, pooled: u64) -> Self {
         Self {
             conn: Some(Io::Host(conn)),
-            input: Wiping::with_capacity(4096),
+            input: SecureVec::new(),
             clean: true,
             pooled,
         }
@@ -138,7 +85,7 @@ impl Wire {
     pub(crate) fn socket(session: busbar_plugin_test::sockets::SocketSession) -> Self {
         Self {
             conn: Some(Io::Socket(session)),
-            input: Wiping::with_capacity(4096),
+            input: SecureVec::new(),
             clean: true,
             pooled: 0,
         }
@@ -152,6 +99,14 @@ impl Wire {
     /// Not kept for the next op: the host closes it instead of pooling it.
     pub(crate) fn discard(&mut self) {
         self.clean = false;
+        self.input.zeroize();
+    }
+
+    /// A command ends with no retained response bytes; unexpected trailing input prevents pooling.
+    pub(crate) fn finish_reply(&mut self) {
+        if !self.input.is_empty() {
+            self.discard();
+        }
     }
 
     /// Whether the op left the connection fit for the pool.
@@ -176,26 +131,32 @@ impl Wire {
 
     /// Read what has arrived, appending it to the buffer; the bytes added (0 = the server closed).
     pub(crate) async fn fill(&mut self) -> Result<usize, WireError> {
-        let before = self.input.bytes.len();
+        let before = self.input.len();
         match self.conn.as_mut() {
             Some(Io::Host(conn)) => {
                 // `read_into` appends in place and wipes any block it outgrows (IF §6.3, I11).
-                need::read_into(conn, READ_MAX, &mut self.input.bytes)
+                need::read_into(conn, READ_MAX, &mut self.input)
                     .await
                     .map_err(|e| WireError::step("read", e))?;
             }
             #[cfg(test)]
             Some(Io::Socket(session)) => {
-                let mut chunk = vec![0; READ_MAX as usize];
+                let mut chunk = SecureVec::with_capacity(4096)
+                    .map_err(|_| WireError("read: over a limit".into()))?;
+                chunk
+                    .extend(&[0; 4096])
+                    .map_err(|_| WireError("read: over a limit".into()))?;
                 let n = session
                     .read_into(&mut chunk)
                     .await
                     .map_err(|e| WireError::step("read", e))?;
-                self.input.bytes.extend_from_slice(&chunk[..n]);
+                self.input
+                    .extend(&chunk[..n])
+                    .map_err(|_| WireError("read: over a limit".into()))?;
             }
             None => return Err(WireError("read: the connection is closed".into())),
         }
-        Ok(self.input.bytes.len() - before)
+        Ok(self.input.len() - before)
     }
 
     /// The buffered input, for a reply to be measured, parsed and drained in place.
@@ -219,24 +180,10 @@ impl Wire {
     }
 }
 
-impl Wiping {
-    /// Drop the first `n` bytes, wiping the room they held.
-    fn consume(&mut self, n: usize) {
-        if n == 0 {
-            return;
-        }
-        let n = n.min(self.bytes.len());
-        self.bytes.copy_within(n.., 0);
-        let keep = self.bytes.len() - n;
-        self.bytes[keep..].zeroize();
-        self.bytes.truncate(keep);
-    }
-}
-
 /// The unread bytes of a connection: a view that can be sliced and drained (`drain(..n)` marks the first `n`
 /// bytes consumed once the view is released).
 pub(crate) struct Input<'a> {
-    bytes: &'a mut Wiping,
+    bytes: &'a mut SecureVec,
     drained: usize,
 }
 

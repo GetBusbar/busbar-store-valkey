@@ -64,7 +64,7 @@ impl Script {
                 _ => None,
             })
             .await
-            .map_err(|_| unavailable())?
+            .map_err(|e| if e.is_allocation() { e } else { unavailable() })?
             .ok_or_else(unavailable)?;
         if !sha.iter().all(u8::is_ascii_hexdigit) || *self.sha.get_or_init(|| sha) != sha {
             return Err(unavailable());
@@ -81,6 +81,7 @@ pub(crate) async fn run_script<R>(
     args: &Args,
     read: impl FnOnce(&[&[u8]]) -> R,
 ) -> Result<R, RedisError> {
+    args.check()?;
     let unavailable = || RedisError::refused(SCRIPT_UNAVAILABLE);
     let mut read = Some(read);
     let mut reload = false;
@@ -152,7 +153,9 @@ pub(crate) fn corrupt() -> Fail {
 /// publication instruction; anything else means the commit is unevaluated or unknown (core resolves it by
 /// readback), which is FAILED.
 pub(crate) fn fault(error: &RedisError, op: &str) -> Fail {
-    if error.mentions("V4_CORRUPT") {
+    if error.is_allocation() {
+        Fail::failed(failed::F_LIMIT)
+    } else if error.mentions("V4_CORRUPT") {
         corrupt()
     } else if error.mentions("V4_RESOURCE") {
         invalid("the request exceeds a bound of the valkey store")
@@ -360,6 +363,7 @@ impl ValkeyStore {
             ));
             count += 1;
         }
+        args.check().map_err(|e| fault(&e, "encode"))?;
         Ok((args, count))
     }
 
@@ -434,9 +438,10 @@ impl ValkeyStore {
     /// The `commit` request as the script's arguments (the layout `commit.lua` states).
     fn commit_args(&self, req: &[u8], fingerprint: &[u8; 32]) -> Result<Args, Fail> {
         self.admit(req)?;
-        let c = slot::decode_commit(Records::new(req)).map_err(|e| match e {
-            CommitErr::Fault(e) => Fail::from(e),
-            CommitErr::Refused => invalid(
+        let c = slot::try_decode_commit(Records::new(req)).map_err(|e| match e {
+            slot::PrepareErr::Commit(CommitErr::Fault(e)) => Fail::from(e),
+            slot::PrepareErr::Allocation => Fail::failed(failed::F_LIMIT),
+            slot::PrepareErr::Commit(CommitErr::Refused) => invalid(
                 "a commit names a slot below 65,536 with a sequence of 1 or more, or the self-fenced \
                  slot with 0",
             ),
@@ -475,6 +480,7 @@ impl ValkeyStore {
         for m in &c.mutations {
             self.mutation(&mut args, m)?;
         }
+        args.check().map_err(|e| fault(&e, "encode"))?;
         Ok(args)
     }
 
@@ -522,6 +528,7 @@ impl ValkeyStore {
         op: &str,
         read: impl FnOnce(&[&[u8]]) -> Result<R, Fail>,
     ) -> Result<R, Fail> {
+        args.check().map_err(|e| fault(&e, op))?;
         let mut c = self.conn().await?;
         let out = run_script(&mut c, script, args, read).await;
         self.finish(c).await;
@@ -595,19 +602,15 @@ impl ValkeyStore {
                     },
                 )?;
                 let mut input: &[u8] = bytes;
-                let mut row = Vec::new();
+                let mut row = busbar_plugin_abi::secure::SecureVec::new();
                 while !input.is_empty() {
                     let key = framed(&mut input)?;
                     let value = framed(&mut input)?;
-                    let head = wire::RowRec {
-                        key_len: u32::try_from(key.len()).map_err(|_| corrupt())?,
-                        _r: 0,
-                    };
-                    // One body buffer, reused for every row of the page.
-                    row.clear();
-                    row.extend_from_slice(key);
-                    row.extend_from_slice(value);
-                    reply.put_pod_tail(wire::tag::ROW, &head, &row)?;
+                    slot::write_row(reply, &mut row, key, value).map_err(|e| match e {
+                        slot::RowErr::Full(e) => Fail::from(e),
+                        slot::RowErr::Size => corrupt(),
+                        slot::RowErr::Allocation => Fail::failed(failed::F_LIMIT),
+                    })?;
                 }
                 if more {
                     reply.put(wire::tag::NEXT, next)?;
