@@ -1012,6 +1012,44 @@ fn empty_and_self_fenced_candidates_preserve_slot_behavior() {
 }
 
 #[test]
+fn native_memory_pressure_refuses_before_any_authoritative_write() {
+    let mut live = live();
+    // Warm the production script before putting the isolated server over maxmemory.
+    live.commit(&Cand::new(0, 1).put(NS, b"k", b"before"));
+    let candidate = Cand::new(1, 1).put(NS, b"k", b"after");
+    let bytes = candidate.encode();
+    let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+    let args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+    redis::cmd("CONFIG")
+        .args(["SET", "maxmemory-policy", "noeviction", "maxmemory", "1"])
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+    let answer = live.try_run(&EVAL_COMMIT, &args);
+    redis::cmd("CONFIG")
+        .args(["SET", "maxmemory", "0"])
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+    let error = answer.expect_err("native memory pressure must refuse the allocating write");
+    assert!(
+        error.to_string().contains("OOM"),
+        "expected the native memory refusal: {error}"
+    );
+    assert_eq!(live.raw(NS, b"k").as_deref(), Some(b"before".as_slice()));
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS).as_deref(),
+        Some(&1u64.to_le_bytes()[..])
+    );
+    assert_eq!(live.slot_rows(WRITER), 1);
+    assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+    assert_eq!(live.raw(NS, b"k").as_deref(), Some(b"after".as_slice()));
+    assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS).as_deref(),
+        Some(&2u64.to_le_bytes()[..])
+    );
+}
+
+#[test]
 fn denied_mset_leaves_no_success_slot_or_effects_before_retry() {
     let mut live = live();
     live.commit(&Cand::new(0, 1).put(NS, b"k", b"before"));
