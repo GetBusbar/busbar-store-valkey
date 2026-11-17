@@ -1,20 +1,52 @@
 -- KEYS[1] metadata; ARGV[1] proposed exact metadata, ARGV[2] dataset prefix.
 -- The store's own upgrade (src/migrate.rs) has already run: a 1.5.5 keyspace is converted and the marker written,
 -- or the keyspace is fresh. This script only binds to the dataset the marker names, or initializes a fresh one.
+-- Marker format 2 is the indexed dataset (common.lua's namespace index, no tombstones). A format-1 dataset of the
+-- current physical version is brought to format 2 here, once, in this one atomic step (ARC-5 self-migration):
+-- every tombstone removed, every present record indexed, then the marker rewritten. A crash before the step
+-- leaves format 1 and the next open redoes it; after it, the marker names format 2 and nothing is redone. A node
+-- still running format 1 is fenced: every script it sends binds to the old marker bytes and is refused.
+local indexed='BSP4'..string.char(2,0,0,0)
+local unindexed='BSP4'..string.char(1,0,0,0)
 local existing=get(KEYS[1])
 if existing then
-    if #existing~=64 or string.sub(existing,1,8)~='BSP4'..string.char(1,0,0,0) then return {'refused'} end
+    local format=string.sub(existing,1,8)
+    if #existing~=64 or (format~=indexed and format~=unindexed) then return {'refused'} end
     local prefix='busbar:v4:{'..hex(string.sub(existing,9,24))..'}:'
     -- The poison's stubs under 1.5.5's names (src/migrate.rs), each holding the sentinel.
     local stubs={['busbar:schema']=true,['busbar:revision']=true,['busbar:denylist']=true,['busbar:audit']=true}
-    for _,k in ipairs(keys('busbar:*')) do
-        -- Records and per-writer slot-row hashes are a current dataset's keys. Receipt keys ('o:') are admitted
-        -- here only so a receipt-era dataset reaches the explained physical-version refusal.
+    local all=keys('busbar:*')
+    for _,k in ipairs(all) do
+        -- Records, namespace indexes and per-writer slot-row hashes are a current dataset's keys. Receipt keys
+        -- ('o:') are admitted here only so a receipt-era dataset reaches the explained physical-version refusal.
         local family=string.sub(k,1,#prefix+2)
         local stub=stubs[k] and redis.call('TYPE',k).ok=='string' and redis.call('GET',k)=='busbar-1.6'
-        if k~=KEYS[1] and not stub and family~=prefix..'r:' and family~=prefix..'s:' and family~=prefix..'o:' then return {'refused'} end
+        if k~=KEYS[1] and not stub and family~=prefix..'r:' and family~=prefix..'i:' and family~=prefix..'s:'
+            and family~=prefix..'o:' then return {'refused'} end
     end
-    return {'metadata',existing}
+    -- Only a dataset of the physical version this store reads is upgraded; any other is refused by the open.
+    if format==indexed or string.sub(existing,57,60)~=string.sub(ARGV[1],57,60) then
+        return {'metadata',existing}
+    end
+    for _,k in ipairs(all) do
+        if string.sub(k,1,#prefix+2)==prefix..'i:' then redis.call('DEL',k) end
+    end
+    for _,k in ipairs(all) do
+        if string.sub(k,1,#prefix+2)==prefix..'r:' then
+            if not string.match(string.sub(k,#prefix+3),'^'..string.rep('[0-9a-f]',32)..':[0-9a-f]*$') then
+                error('V4_CORRUPT')
+            end
+            local v=get(k)
+            if v==string.char(0) then
+                redis.call('DEL',k)
+            else
+                local idx,h=index_of(prefix,k); redis.call('ZADD',idx,0,h)
+            end
+        end
+    end
+    local upgraded=indexed..string.sub(existing,9)
+    redis.call('SET',KEYS[1],upgraded)
+    return {'metadata',upgraded}
 end
 -- A fresh name must never silently detach old or partially initialized data.
 local all=keys('busbar:*')

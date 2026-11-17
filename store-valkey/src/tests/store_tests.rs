@@ -15,6 +15,7 @@ use busbar_plugin_test::sockets::{
     SocketTargets, TlsMode,
 };
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 #[path = "../../../test-support/server.rs"]
@@ -607,7 +608,7 @@ fn an_exact_length_range_delete_removes_only_keys_of_that_length() {
         live.raw(NS2, b"abc").is_some(),
         "another namespace is untouched"
     );
-    // A plain delete tombstones one key.
+    // A plain delete removes one key.
     let mut deleted = Cand::new(0, 3);
     deleted.mutations.push((NS, M::Delete(b"ab")));
     assert_eq!(live.commit(&deleted).code, wire::COMMIT_APPLIED);
@@ -793,6 +794,246 @@ fn a_commit_names_the_writers_slot_hash_and_a_closure_is_a_close_mutation() {
     assert_eq!(bulks[4], b"2");
     assert_eq!(bulks[5], 9u64.to_le_bytes());
     assert!(bulks.iter().any(|b| b == b"close"));
+}
+
+/// The data commands the server ran since the last `CONFIG RESETSTAT`, by name, with their call counts (the
+/// commands a script calls are counted like any client's). The connection's and the script's own plumbing
+/// (EVALSHA, SCRIPT, CONFIG, INFO, CLIENT, HELLO, AUTH, SELECT) is not data access and is left out.
+fn data_commands(live: &mut Live) -> BTreeMap<String, u64> {
+    let info: String = redis::cmd("INFO")
+        .arg("commandstats")
+        .query(&mut live.server.conn)
+        .unwrap();
+    let plumbing = [
+        "evalsha", "eval", "script", "config", "info", "client", "hello", "auth", "select",
+    ];
+    info.lines()
+        .filter_map(|line| {
+            let (name, stats) = line.strip_prefix("cmdstat_")?.split_once(':')?;
+            let calls = stats
+                .strip_prefix("calls=")?
+                .split(',')
+                .next()?
+                .parse()
+                .ok()?;
+            let family = name.split('|').next()?;
+            (!plumbing.contains(&family)).then(|| (name.to_owned(), calls))
+        })
+        .collect()
+}
+
+/// The commands one exact-length range delete over `matched` keys runs, in a dataset that also holds
+/// `unrelated` other keys (half in the same namespace under another prefix, half in another namespace).
+fn range_delete_profile(matched: usize, unrelated: usize) -> BTreeMap<String, u64> {
+    let mut live = live();
+    let hits: Vec<Vec<u8>> = (0..matched)
+        .map(|i| format!("m{i:04}").into_bytes())
+        .collect();
+    let others: Vec<Vec<u8>> = (0..unrelated)
+        .map(|i| format!("u{i:04}").into_bytes())
+        .collect();
+    let mut seq = 0;
+    let mut next = || {
+        seq += 1;
+        seq
+    };
+    let mut cand = Cand::new(0, next());
+    for k in &hits {
+        cand = cand.put(NS, k, b"v");
+    }
+    assert_eq!(live.commit(&cand).code, wire::COMMIT_APPLIED);
+    for (half, ns) in others.chunks(unrelated.div_ceil(2).max(1)).zip([NS, NS2]) {
+        for page in half.chunks(500) {
+            let mut cand = Cand::new(0, next());
+            for k in page {
+                cand = cand.put(ns, k, b"v");
+            }
+            assert_eq!(live.commit(&cand).code, wire::COMMIT_APPLIED);
+        }
+    }
+    let _: () = redis::cmd("CONFIG")
+        .arg("RESETSTAT")
+        .query(&mut live.server.conn)
+        .unwrap();
+    let mut ranged = Cand::new(0, next());
+    ranged.mutations.push((NS, M::Range(b"m", 5)));
+    assert_eq!(live.commit(&ranged).code, wire::COMMIT_APPLIED);
+    let profile = data_commands(&mut live);
+    for k in &hits {
+        assert_eq!(live.raw(NS, k), None, "every matched key is deleted");
+    }
+    for (i, k) in others.iter().enumerate() {
+        let ns = if i < unrelated.div_ceil(2) { NS } else { NS2 };
+        assert!(live.raw(ns, k).is_some(), "no unrelated key is touched");
+    }
+    profile
+}
+
+/// V-RANGE (DES-264 r3 §3.4 backend obligation): a range delete costs O(matched keys). The server runs the
+/// same commands, the same number of times, whether the dataset holds 8 or 4,008 keys; no keyspace SCAN runs;
+/// and the work grows with the matched keys only.
+#[test]
+fn a_range_delete_touches_only_the_keys_it_matches() {
+    let small = range_delete_profile(8, 0);
+    let large = range_delete_profile(8, 4000);
+    assert!(
+        !large.contains_key("scan") && !large.contains_key("keys"),
+        "a range delete never walks the keyspace: {large:?}"
+    );
+    assert_eq!(
+        small, large,
+        "4,000 unrelated keys change nothing a range delete over 8 keys does"
+    );
+    let wider = range_delete_profile(16, 0);
+    let calls = |p: &BTreeMap<String, u64>| p.values().sum::<u64>();
+    assert!(
+        calls(&wider) - calls(&small) <= 8 * 8,
+        "each further matched key costs a bounded number of commands: {small:?} {wider:?}"
+    );
+}
+
+/// V-RANGE: a decided delete removes the key itself, and its index entry. No tombstone, no per-key residue,
+/// whether the key went by a plain delete or by a range delete.
+#[test]
+fn a_deleted_key_leaves_no_residue() {
+    let mut live = live();
+    live.commit(
+        &Cand::new(0, 1)
+            .put(NS, b"gone", b"1")
+            .put(NS, b"r1", b"2")
+            .put(NS, b"r2", b"3")
+            .put(NS, b"kept", b"4"),
+    );
+    let mut deleted = Cand::new(0, 2);
+    deleted.mutations.push((NS, M::Delete(b"gone")));
+    deleted.mutations.push((NS, M::Range(b"r", 2)));
+    assert_eq!(live.commit(&deleted).code, wire::COMMIT_APPLIED);
+    let base = Prefix(DATASET).to_string();
+    let index = format!("{base}i:{}", Hex(&NS));
+    for key in [&b"gone"[..], &b"r1"[..], &b"r2"[..]] {
+        let name = format!("{base}r:{}:{}", Hex(&NS), Hex(key));
+        let exists: u64 = redis::cmd("EXISTS")
+            .arg(&name)
+            .query(&mut live.server.conn)
+            .unwrap();
+        assert_eq!(exists, 0, "{name} is removed, not tombstoned");
+        let member: Option<f64> = redis::cmd("ZSCORE")
+            .arg(&index)
+            .arg(Hex(key).to_string())
+            .query(&mut live.server.conn)
+            .unwrap();
+        assert_eq!(member, None, "{name} has no index entry left");
+    }
+    // What is left of the namespace is exactly its one live record.
+    let rows: Vec<String> = redis::cmd("KEYS")
+        .arg(format!("{base}r:{}:*", Hex(&NS)))
+        .query(&mut live.server.conn)
+        .unwrap();
+    assert_eq!(rows, vec![format!("{base}r:{}:{}", Hex(&NS), Hex(b"kept"))]);
+    // Deleting a key that is already gone writes nothing for it either.
+    let mut again = Cand::new(0, 3);
+    again.mutations.push((NS, M::Delete(b"gone")));
+    assert_eq!(live.commit(&again).code, wire::COMMIT_APPLIED);
+    let name = format!("{base}r:{}:{}", Hex(&NS), Hex(b"gone"));
+    let exists: u64 = redis::cmd("EXISTS")
+        .arg(&name)
+        .query(&mut live.server.conn)
+        .unwrap();
+    assert_eq!(exists, 0);
+}
+
+/// ARC-5 self-migration: a dataset written before the namespace index (marker format 1, tombstones, no index)
+/// is brought to format 2 by its first open, in one atomic step: every tombstone removed, every live record
+/// indexed, the marker rewritten. A second open changes nothing, and the store serves the upgraded dataset.
+#[test]
+fn a_dataset_without_the_index_is_indexed_once_at_open() {
+    let server = Server::start();
+    let mut live = Live {
+        store: store(server.port, 64 << 20),
+        server,
+    };
+    let mut legacy = live.store.marker;
+    legacy[4] = 1;
+    let mut indexed = live.store.marker;
+    indexed[4] = 2;
+    let base = Prefix(DATASET).to_string();
+    let row = |ns: &[u8], key: &[u8]| format!("{base}r:{}:{}", Hex(ns), Hex(key));
+    let mut seed = |name: String, value: &[u8]| {
+        let _: () = redis::cmd("SET")
+            .arg(name)
+            .arg(value)
+            .query(&mut live.server.conn)
+            .unwrap();
+    };
+    seed(META.to_owned(), &legacy);
+    seed(row(&NS, b"ka"), &b"\x01one"[..]);
+    seed(row(&NS, b"kb"), &b"\0"[..]);
+    seed(row(&NS, b"kc"), &b"\x01three"[..]);
+    seed(row(&NS2, b"ka"), &b"\0"[..]);
+    seed(
+        row(&wire::GENERATION_NS, &NS),
+        &[&[1u8][..], &4u64.to_le_bytes()[..]].concat(),
+    );
+
+    let mut args = Args::new();
+    args.bulk(&live.store.marker);
+    args.bulk_fmt(format_args!("{}", Prefix(DATASET)));
+    let answer = live.run(&EVAL_CONNECT, &args);
+    assert_eq!(answer, vec![b"metadata".to_vec(), indexed.to_vec()]);
+    let marker: Vec<u8> = redis::cmd("GET")
+        .arg(META)
+        .query(&mut live.server.conn)
+        .unwrap();
+    assert_eq!(marker, indexed, "the marker names the indexed format");
+    let mut all: Vec<String> = redis::cmd("KEYS")
+        .arg("busbar:*")
+        .query(&mut live.server.conn)
+        .unwrap();
+    all.sort();
+    let mut expected = vec![
+        META.to_owned(),
+        row(&NS, b"ka"),
+        row(&NS, b"kc"),
+        row(&wire::GENERATION_NS, &NS),
+        format!("{base}i:{}", Hex(&NS)),
+        format!("{base}i:{}", Hex(&wire::GENERATION_NS)),
+    ];
+    expected.sort();
+    assert_eq!(
+        all, expected,
+        "every tombstone is gone; one index per namespace"
+    );
+    let members: Vec<String> = redis::cmd("ZRANGE")
+        .arg(format!("{base}i:{}", Hex(&NS)))
+        .arg(0)
+        .arg(-1)
+        .query(&mut live.server.conn)
+        .unwrap();
+    assert_eq!(
+        members,
+        vec![Hex(b"ka").to_string(), Hex(b"kc").to_string()]
+    );
+
+    // Idempotent: a second open binds to the upgraded marker and writes nothing.
+    let before: u64 = redis::cmd("DBSIZE").query(&mut live.server.conn).unwrap();
+    assert_eq!(live.run(&EVAL_CONNECT, &args), answer);
+    let after: u64 = redis::cmd("DBSIZE").query(&mut live.server.conn).unwrap();
+    assert_eq!(before, after);
+
+    // The store serves it: a scan finds the indexed rows, a range delete removes them.
+    live.store.marker = indexed;
+    let (_, rows, _) = page(&live.scan(&scan_request(NS, b"", None, 10, None, false)));
+    assert_eq!(
+        rows,
+        vec![
+            (b"ka".to_vec(), b"one".to_vec()),
+            (b"kc".to_vec(), b"three".to_vec())
+        ]
+    );
+    let mut ranged = Cand::new(0, 1);
+    ranged.mutations.push((NS, M::Range(b"k", 2)));
+    assert_eq!(live.commit(&ranged).code, wire::COMMIT_APPLIED);
+    assert_eq!((live.raw(NS, b"ka"), live.raw(NS, b"kc")), (None, None));
 }
 
 /// Deny one command on this test's isolated server, run the production commit script, then restore access
@@ -1005,6 +1246,9 @@ fn denied_later_closure_key_leaves_both_closed_writers_and_effects_unchanged() {
         "%R~*".to_string(),
         format!("%RW~{META}"),
         format!("%W~{}r:*", Prefix(DATASET)),
+        // The namespace indexes are the record family's own writes (V-RANGE): granted with it, so the closure
+        // DEL stays the boundary this test denies.
+        format!("%W~{}i:*", Prefix(DATASET)),
         format!("%W~{}s:{}", Prefix(DATASET), Hex(&WRITER)),
         format!("%W~{}s:{}", Prefix(DATASET), Hex(&OTHER_WRITER)),
     ];

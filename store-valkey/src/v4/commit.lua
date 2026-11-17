@@ -70,40 +70,63 @@ for p=1,np do
     if not holds(ARGV[i],ARGV[i+1]) then record(2,n); return {'condition',n} end
     i=i+2
 end
--- Step 5: stage every effect, then write the slot row, publish with one MSET, drop closed writers' slot rows.
+-- Step 5: stage every effect against the pre-mutation state, in order (a later effect on a key replaces an
+-- earlier one; a range selects its keys from the namespace index now), then write the slot row, publish the
+-- puts with one MSET, keep the namespace indexes exact, remove the deleted keys and drop closed writers' slot
+-- rows. A range walks only the index members under its prefix, never the keyspace.
 local nm=tonumber(ARGV[i]); i=i+1
-local writes,spaces,closed={},{},{}
-local function put(k,v) writes[#writes+1]=k; writes[#writes+1]=v end
+local base=ARGV[2]
+local staged,order,present,spaces,closed={},{},{},{},{}
+local function stage(k,v,was)
+    if staged[k]==nil then order[#order+1]=k; present[k]=was end
+    staged[k]=v
+end
 for m=1,nm do
     local kind,k,v,ns=ARGV[i],ARGV[i+1],ARGV[i+2],ARGV[i+3]; i=i+4
     if string.sub(k,1,#ARGV[9])==ARGV[9] then return {'refused'} end
     if kind=='put' then
-        live(k); put(k,string.char(1)..v)
+        stage(k,string.char(1)..v,live(k)~=nil)
     elseif kind=='delete' then
-        live(k); put(k,string.char(0))
+        stage(k,false,live(k)~=nil)
     elseif kind=='range' then
-        local matches=keys(k..'*'); local exact=tonumber(v)
-        for _,at in ipairs(matches) do
-            local h=string.sub(at,#ARGV[2]+36)
+        local p=string.sub(k,#base+36); local width=tonumber(v)-#base-35
+        for _,h in ipairs(members(base..'i:'..ns,'['..p,'('..p..'g')) do
             if #h%2~=0 or not string.match(h,'^[0-9a-f]*$') then return {'corrupt'} end
-            if #at==exact then live(at); put(at,string.char(0)) end
+            if #h==width then
+                local at=base..'r:'..ns..':'..h
+                if live(at)==nil then error('V4_CORRUPT') end
+                stage(at,false,true)
+            end
         end
     elseif kind=='close' then
         closed[#closed+1]=k
     else return {'refused'} end
     spaces[ns]=true
 end
+local writes,added,removed={},{},{}
+local function put(k,v) writes[#writes+1]=k; writes[#writes+1]=v end
+for _,k in ipairs(order) do
+    if staged[k] then
+        put(k,staged[k]); if not present[k] then added[#added+1]=k end
+    elseif present[k] then removed[#removed+1]=k end
+end
 for ns,_ in pairs(spaces) do
     local k=ARGV[9]..ns; local old=generation(k)
     local next=inc(old or zero); if not next then return {'refused'} end
     put(k,string.char(1)..next)
+    if not old then added[#added+1]=k end
 end
--- Stage the slot bytes, reply and complete MSET arguments before publication. Tail calls avoid unpack's
--- stack cap; native command allocation and crash recovery still require separate qualification.
+-- No authoritative write has occurred. Stage the slot bytes, reply and complete MSET arguments before
+-- publication. Tail calls avoid unpack's stack cap; native command allocation and crash recovery still require
+-- separate qualification.
 local packed
 if not fenced_self then packed='BVS1'..ARGV[6]..ARGV[4]..string.char(1)..n end
 local applied={'applied',n}
 local write_count,close_count=#writes,#closed
+-- The namespace index entries the new records add and the deleted records drop, named before publication.
+local adds,drops={},{}
+for j,k in ipairs(added) do local idx,h=index_of(base,k); adds[j]={idx,h} end
+for j,k in ipairs(removed) do local idx,h=index_of(base,k); drops[j]={idx,h,k} end
 local function emit(i, ...)
     if i==0 then
         -- Exact command/argument checks preserve ACL selector correlation. Check EVERY closure before
@@ -114,6 +137,14 @@ local function emit(i, ...)
         if write_count>0 and not redis.acl_check_cmd('MSET',...) then
             error('NOPERM store publication MSET denied')
         end
+        for _,a in ipairs(adds) do
+            if not redis.acl_check_cmd('ZADD',a[1],'0',a[2]) then error('NOPERM store publication ZADD denied') end
+        end
+        for _,d in ipairs(drops) do
+            if not redis.acl_check_cmd('ZREM',d[1],d[2]) or not redis.acl_check_cmd('DEL',d[3]) then
+                error('NOPERM store publication record removal denied')
+            end
+        end
         for j=1,close_count do
             if not redis.acl_check_cmd('DEL',closed[j]) then
                 error('NOPERM store publication DEL denied')
@@ -122,6 +153,8 @@ local function emit(i, ...)
         -- Preserve the D299 physical publication order and reuse the already materialized varargs.
         if not fenced_self then redis.call('HSET',ARGV[3],ARGV[5],packed) end
         if write_count>0 then redis.call('MSET',...) end
+        for _,a in ipairs(adds) do redis.call('ZADD',a[1],'0',a[2]) end
+        for _,d in ipairs(drops) do redis.call('ZREM',d[1],d[2]); redis.call('DEL',d[3]) end
         for j=1,close_count do redis.call('DEL',closed[j]) end
         return applied
     end

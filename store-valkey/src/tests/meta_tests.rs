@@ -39,3 +39,18 @@ fn an_incomplete_or_foreign_marker_does_not_decode() {
     bytes[60] = 9;
     assert!(decode(&bytes).is_none());
 }
+
+/// V-RANGE: the store writes marker format 2 (indexed). Format 1, the same dataset before the namespace index,
+/// still decodes so `connect.lua` can upgrade it at open, but is not the indexed format.
+#[test]
+fn the_marker_names_the_indexed_format_and_format_one_still_decodes() {
+    let bytes = persisted(&info()).unwrap();
+    assert_eq!(&bytes[..8], b"BSP4\x02\0\0\0");
+    assert!(indexed(&bytes));
+    let mut legacy = bytes;
+    legacy[4] = 1;
+    assert!(!indexed(&legacy));
+    assert_eq!(decode(&legacy).unwrap().dataset, [1; 16]);
+    legacy[4] = 3;
+    assert!(decode(&legacy).is_none());
+}
