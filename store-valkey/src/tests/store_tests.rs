@@ -1271,6 +1271,7 @@ fn aof_crash_restart_preserves_records_receipt_and_original_replay() {
     let applied = live.commit(&candidate);
     assert_eq!(applied.code, wire::COMMIT_APPLIED);
     let before = receipt(&mut live, WRITER);
+    let generation = live.raw(wire::GENERATION_NS, &NS);
     assert!(!before.is_empty());
     live.server.crash_restart();
     assert_eq!(live.raw(NS, b"durable").as_deref(), Some(&b"original"[..]));
@@ -1281,6 +1282,11 @@ fn aof_crash_restart_preserves_records_receipt_and_original_replay() {
         (applied.code, applied.observed_at)
     );
     assert_eq!(receipt(&mut live, WRITER), before);
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS),
+        generation,
+        "replay must not advance generations"
+    );
     let conflict = Cand::new(9, 17).put(NS, b"durable", b"replacement");
     assert_eq!(live.commit(&conflict).code, wire::COMMIT_OPID_CONFLICT);
     assert_eq!(live.raw(NS, b"durable").as_deref(), Some(&b"original"[..]));
@@ -1381,6 +1387,7 @@ fn lost_native_commit_response_recovers_original_receipt_after_aof_restart() {
     fault.join().unwrap();
     assert_eq!(live.raw(NS, b"unknown").as_deref(), Some(&b"original"[..]));
     let before = receipt(&mut live, WRITER);
+    let generation = live.raw(wire::GENERATION_NS, &NS);
     live.server.crash_restart();
     assert_eq!(receipt(&mut live, WRITER), before);
     let replay = live.commit(&candidate);
@@ -1391,4 +1398,9 @@ fn lost_native_commit_response_recovers_original_receipt_after_aof_restart() {
         "recovery must not mint another receipt"
     );
     assert_eq!(live.raw(NS, b"unknown").as_deref(), Some(&b"original"[..]));
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS),
+        generation,
+        "unknown-outcome replay must not reapply effects"
+    );
 }
