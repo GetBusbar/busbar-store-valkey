@@ -45,6 +45,26 @@ impl WireError {
         };
         Self(format!("{step}: {why}"))
     }
+
+    /// The same sentence for a step the test host's socket session failed (its `NeedErr` mirrors the SDK one).
+    #[cfg(test)]
+    pub(crate) fn host_step(step: &str, e: busbar_plugin_test::sockets::NeedErr) -> Self {
+        use busbar_plugin_test::sockets::NeedErr as H;
+        Self::step(
+            step,
+            match e {
+                H::Denied => NeedErr::Denied,
+                H::Unavailable => NeedErr::Unavailable,
+                H::Timeout => NeedErr::Timeout,
+                H::Absent => NeedErr::Absent,
+                H::Taken => NeedErr::Taken,
+                H::Limit => NeedErr::Limit,
+                H::Tls => NeedErr::Tls,
+                H::Closed => NeedErr::Closed,
+                H::Invalid => NeedErr::Invalid,
+            },
+        )
+    }
 }
 
 /// The connection of one op: the host's `Conn` and the bytes read so far and not yet consumed. A connection the
@@ -124,7 +144,7 @@ impl Wire {
             Some(Io::Socket(session)) => session
                 .write_all(bytes)
                 .await
-                .map_err(|e| WireError::step("write", e)),
+                .map_err(|e| WireError::host_step("write", e)),
             None => Err(WireError("write: the connection is closed".into())),
         }
     }
@@ -149,7 +169,7 @@ impl Wire {
                 let n = session
                     .read_into(&mut chunk)
                     .await
-                    .map_err(|e| WireError::step("read", e))?;
+                    .map_err(|e| WireError::host_step("read", e))?;
                 self.input
                     .extend(&chunk[..n])
                     .map_err(|_| WireError("read: over a limit".into()))?;
