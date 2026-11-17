@@ -106,7 +106,7 @@ impl fmt::Debug for Wiping {
 enum Io {
     Host(need::Conn),
     #[cfg(test)]
-    Tcp(std::net::TcpStream),
+    Socket(busbar_plugin_test::sockets::SocketSession),
 }
 
 pub(crate) struct Wire {
@@ -135,9 +135,9 @@ impl Wire {
 
     /// A wire over a socket to a disposable server (tests only; the shipped store only ever holds the host's).
     #[cfg(test)]
-    pub(crate) fn tcp(stream: std::net::TcpStream) -> Self {
+    pub(crate) fn socket(session: busbar_plugin_test::sockets::SocketSession) -> Self {
         Self {
-            conn: Some(Io::Tcp(stream)),
+            conn: Some(Io::Socket(session)),
             input: Wiping::with_capacity(4096),
             clean: true,
             pooled: 0,
@@ -166,12 +166,10 @@ impl Wire {
                 .await
                 .map_err(|e| WireError::step("write", e)),
             #[cfg(test)]
-            Some(Io::Tcp(stream)) => {
-                use std::io::Write;
-                stream
-                    .write_all(bytes)
-                    .map_err(|_| WireError("write: the socket failed".into()))
-            }
+            Some(Io::Socket(session)) => session
+                .write_all(bytes)
+                .await
+                .map_err(|e| WireError::step("write", e)),
             None => Err(WireError("write: the connection is closed".into())),
         }
     }
@@ -187,12 +185,12 @@ impl Wire {
                     .map_err(|e| WireError::step("read", e))?;
             }
             #[cfg(test)]
-            Some(Io::Tcp(stream)) => {
-                use std::io::Read;
+            Some(Io::Socket(session)) => {
                 let mut chunk = vec![0; READ_MAX as usize];
-                let n = stream
-                    .read(&mut chunk)
-                    .map_err(|_| WireError("read: the socket failed".into()))?;
+                let n = session
+                    .read_into(&mut chunk)
+                    .await
+                    .map_err(|e| WireError::step("read", e))?;
                 self.input.bytes.extend_from_slice(&chunk[..n]);
             }
             None => return Err(WireError("read: the connection is closed".into())),
