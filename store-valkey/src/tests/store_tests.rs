@@ -1051,7 +1051,7 @@ fn commit_with_command_denied(live: &mut Live, cand: &Cand, command: &str) {
 
 fn acl_probe(conn: &mut redis::Connection, command: &str, args: &[String], allowed: bool) {
     let answer = redis::cmd("ACL")
-        .args(["DRYRUN", "default", command])
+        .arg(&["DRYRUN", "default", command])
         .arg(args)
         .query::<String>(conn);
     if allowed {
@@ -1360,12 +1360,12 @@ fn native_memory_pressure_refuses_before_any_authoritative_write() {
     let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
     let args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
     redis::cmd("CONFIG")
-        .args(["SET", "maxmemory-policy", "noeviction", "maxmemory", "1"])
+        .arg(&["SET", "maxmemory-policy", "noeviction", "maxmemory", "1"])
         .query::<()>(&mut live.server.conn)
         .unwrap();
     let answer = live.try_run(&EVAL_COMMIT, &args);
     redis::cmd("CONFIG")
-        .args(["SET", "maxmemory", "0"])
+        .arg(&["SET", "maxmemory", "0"])
         .query::<()>(&mut live.server.conn)
         .unwrap();
     let error = answer.expect_err("native memory pressure must refuse the allocating write");
@@ -1394,7 +1394,7 @@ fn replay_and_nonapplied_verdicts_do_not_require_effect_write_permission() {
     let applied = Cand::new(0, 1).put(NS, b"k", b"before");
     assert_eq!(live.commit(&applied).code, wire::COMMIT_APPLIED);
     redis::cmd("ACL")
-        .args(["SETUSER", "default", "-mset", "-del"])
+        .arg(&["SETUSER", "default", "-mset", "-del"])
         .query::<()>(&mut live.server.conn)
         .unwrap();
     assert_eq!(live.commit(&applied).code, wire::COMMIT_APPLIED);
@@ -1413,7 +1413,7 @@ fn replay_and_nonapplied_verdicts_do_not_require_effect_write_permission() {
     assert_eq!(live.slot_rows(WRITER), 3);
     assert_eq!(live.commit(&Cand::new(3, 1)).code, wire::COMMIT_APPLIED);
     redis::cmd("ACL")
-        .args(["SETUSER", "default", "+mset", "+del"])
+        .arg(&["SETUSER", "default", "+mset", "+del"])
         .query::<()>(&mut live.server.conn)
         .unwrap();
     assert_eq!(live.raw(NS, b"k").as_deref(), Some(b"before".as_slice()));
