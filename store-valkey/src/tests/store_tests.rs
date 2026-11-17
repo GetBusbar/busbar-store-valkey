@@ -1145,6 +1145,42 @@ fn native_memory_pressure_refuses_before_any_authoritative_write() {
 }
 
 #[test]
+fn replay_and_nonapplied_verdicts_do_not_require_effect_write_permission() {
+    let mut live = live();
+    let applied = Cand::new(0, 1).put(NS, b"k", b"before");
+    assert_eq!(live.commit(&applied).code, wire::COMMIT_APPLIED);
+    redis::cmd("ACL")
+        .args(["SETUSER", "default", "-mset", "-del"])
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+    assert_eq!(live.commit(&applied).code, wire::COMMIT_APPLIED);
+    let mut conflict = Cand::new(1, 1).put(NS, b"k", b"after");
+    conflict.predicates.push((NS, b"k", None));
+    assert_eq!(live.commit(&conflict).code, wire::COMMIT_CONDITION_CONFLICT);
+    let mut early = Cand::new(2, 1).put(NS, b"k", b"after");
+    early.guard.flags = wire::TIME_NOT_BEFORE;
+    early.guard.not_before = u64::MAX;
+    assert_eq!(live.commit(&early).code, wire::COMMIT_TIME_GUARD_FAILED);
+    let mut fenced = Cand::new(3, 1).put(NS, b"k", b"after");
+    fenced
+        .fences
+        .push((NS, b"missing", Some(b"required".to_vec())));
+    assert_eq!(live.commit(&fenced).code, wire::COMMIT_FENCED);
+    assert_eq!(live.slot_rows(WRITER), 3);
+    assert_eq!(live.commit(&Cand::new(3, 1)).code, wire::COMMIT_APPLIED);
+    redis::cmd("ACL")
+        .args(["SETUSER", "default", "+mset", "+del"])
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+    assert_eq!(live.raw(NS, b"k").as_deref(), Some(b"before".as_slice()));
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS).as_deref(),
+        Some(&1u64.to_le_bytes()[..])
+    );
+    assert_eq!(live.slot_rows(WRITER), 4);
+}
+
+#[test]
 fn denied_mset_leaves_no_success_slot_or_effects_before_retry() {
     let mut live = live();
     live.commit(&Cand::new(0, 1).put(NS, b"k", b"before"));
