@@ -457,6 +457,16 @@ impl Fake {
                 for pair in rest.chunks(2) {
                     self.keys
                         .insert(pair[0].to_vec(), Item::Str(pair[1].to_vec()));
+                    if let Some((index, member)) = indexed(pair[0]) {
+                        let Item::Zset(members) =
+                            self.keys.entry(index).or_insert(Item::Zset(Vec::new()))
+                        else {
+                            panic!("a namespace index is a sorted set")
+                        };
+                        if let Err(at) = members.binary_search(&member) {
+                            members.insert(at, member);
+                        }
+                    }
                 }
                 if let Some(hook) = self.hook.take() {
                     hook(self);
@@ -464,6 +474,14 @@ impl Fake {
             }
             b"D" => {
                 for k in rest {
+                    if let Some((index, member)) = indexed(k) {
+                        if let Some(Item::Zset(members)) = self.keys.get_mut(&index) {
+                            members.retain(|m| *m != member);
+                            if members.is_empty() {
+                                self.keys.remove(&index);
+                            }
+                        }
+                    }
                     self.keys.remove(*k);
                 }
             }
@@ -1191,4 +1209,37 @@ fn the_gate_refusing_recoverable_rows_refuses_config_and_writes_nothing() {
     assert_eq!(refused.word, None);
     assert_eq!(refused.render(), core);
     assert_eq!(fake.keys, before, "nothing written");
+}
+
+/// `MOVE155`'s `indexed`, as the script matches it: a record key's namespace index and member.
+fn indexed(key: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let key = std::str::from_utf8(key).ok()?;
+    let (dataset, rest) = key.strip_prefix("busbar:v4:{")?.split_once("}:r:")?;
+    let (ns, member) = rest.split_once(':')?;
+    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+    (!dataset.is_empty() && hex(dataset) && !ns.is_empty() && hex(ns) && hex(member)).then(|| {
+        (
+            format!("busbar:v4:{{{dataset}}}:i:{ns}").into_bytes(),
+            member.as_bytes().to_vec(),
+        )
+    })
+}
+
+/// An upgrade indexes every IMPORT row it writes in IMPORT's namespace index, so the store serves scans and
+/// range deletes over the imported rows from its first op (V-RANGE); a deleted IMPORT row leaves the index.
+#[test]
+fn import_rows_are_indexed_as_they_are_written() {
+    let mut fake = Fake::fixture();
+    let (arm, _) = block(run(&mut fake, &plan(true), &mut admits)).expect("migrated");
+    assert_eq!(arm, Arm::Migrate);
+    let rows: Vec<Vec<u8>> = fake.import().into_iter().cloned().collect();
+    assert!(!rows.is_empty());
+    let index = format!("busbar:v4:{{{}}}:i:{}", Hex(&[1; 16]), Hex(&IMPORT_NS)).into_bytes();
+    let Some(Item::Zset(members)) = fake.keys.get(&index) else {
+        panic!("IMPORT's namespace index")
+    };
+    let prefix = plan(true).import.into_bytes();
+    let mut expected: Vec<Vec<u8>> = rows.iter().map(|k| k[prefix.len()..].to_vec()).collect();
+    expected.sort();
+    assert_eq!(*members, expected);
 }

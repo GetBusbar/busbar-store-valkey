@@ -1,4 +1,4 @@
--- Every helper below is read-only. Publications happen only at the final MSET.
+-- Every helper below is read-only. A script writes only once its verdict is decided.
 local zero = string.rep(string.char(0), 8)
 local one = string.char(1) .. string.rep(string.char(0), 7)
 local function cmp(a,b)
@@ -31,10 +31,10 @@ local function get(k)
     if kind~='string' then error('V4_CORRUPT') end
     return redis.call('GET',k)
 end
+-- A record is present (its value tagged 1) or absent (no key): format 2 keeps no tombstone.
 local function live(k)
     local v=get(k)
     if not v then return nil end
-    if v==string.char(0) then return nil end
     if string.byte(v,1)~=1 then error('V4_CORRUPT') end
     return string.sub(v,2)
 end
@@ -54,6 +54,20 @@ local function keys(pattern)
         for _,k in ipairs(page[2]) do if not seen[k] then seen[k]=true; out[#out+1]=k end end
     until cursor=='0'
     return out
+end
+-- The namespace index: one sorted set per namespace, `<prefix>i:<namespace hex>`, holding the key hex of every
+-- record present under `<prefix>r:<namespace hex>:` (all at score 0, so lexicographic order is key order). Every
+-- script that writes or removes a record keeps it exact in the same atomic step, so range work walks only the
+-- members it matches.
+local function index_of(base,k)
+    return base..'i:'..string.sub(k,#base+3,#base+34),string.sub(k,#base+36)
+end
+local function members(idx,lo,hi,limit)
+    local kind=redis.call('TYPE',idx).ok
+    if kind=='none' then return {} end
+    if kind~='zset' then error('V4_CORRUPT') end
+    if limit then return redis.call('ZRANGEBYLEX',idx,lo,hi,'LIMIT',0,limit) end
+    return redis.call('ZRANGEBYLEX',idx,lo,hi)
 end
 local function now()
     local n=dec64(redis.call('TIME')[1]); if not n then error('V4_CORRUPT') end; return n

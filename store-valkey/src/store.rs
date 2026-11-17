@@ -7,7 +7,9 @@
 //! Every op is one connection the host dials, secures, pools and times out (`need::open`), and one `EVALSHA` of a
 //! per-op script (`v4/*.lua`) that is one atomic native transaction: `read.lua` (also the clock), `scan.lua` and
 //! `commit.lua` (STORE-TRANSACTIONS §2.5 M1: bind, slot row, fences, time guard, predicates, one MSET, generation
-//! bump). The store decodes no control record and knows no writer, epoch, closure or upgrade.
+//! bump, then the namespace index kept exact and deleted keys removed). Ranges and scans walk a namespace's index
+//! (`common.lua`), never the keyspace. The store decodes no control record and knows no writer, epoch, closure or
+//! upgrade.
 //!
 //! `open` is the store's own upgrade (round 31): settings conversion (`settings`), then the 1.5.5 keyspace
 //! conversion over the same connection (`migrate`, behind the recoverable gate `h.migrate_admit`), then the bind

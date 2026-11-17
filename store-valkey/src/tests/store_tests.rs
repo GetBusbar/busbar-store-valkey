@@ -604,7 +604,7 @@ fn an_exact_length_range_delete_removes_only_keys_of_that_length() {
         live.raw(NS2, b"abc").is_some(),
         "another namespace is untouched"
     );
-    // A plain delete tombstones one key.
+    // A plain delete removes one key.
     let mut deleted = Cand::new(0, 3);
     deleted.mutations.push((NS, M::Delete(b"ab")));
     assert_eq!(live.commit(&deleted).code, wire::COMMIT_APPLIED);

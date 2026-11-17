@@ -6,8 +6,12 @@
 //! `ephemeral`: durability is the open's own claim (its `durability` setting and the server's fit), never
 //! a fact of the data.
 //!
-//! Layout: `BSP4` 01 00 00 00, dataset (16), atomic domain (16), clock authority (16), physical version (u32
-//! LE), durability byte (0 ephemeral, 1 local, 2 quorum), three zero bytes.
+//! Layout: `BSP4`, the marker format (u32 LE), dataset (16), atomic domain (16), clock authority (16),
+//! physical version (u32 LE), durability byte (0 ephemeral, 1 local, 2 quorum), three zero bytes.
+//!
+//! Marker format 2 names an indexed dataset: every record is in its namespace index and a deleted record is
+//! removed (`v4/common.lua`). Format 1 is the same dataset before the index: `connect.lua` upgrades it to 2 at
+//! open, once. Both decode, so the upgrade is reached; only format 2 is served.
 
 use busbar_plugin_abi::store::{InfoRec, DUR_EPHEMERAL, DUR_LOCAL, DUR_QUORUM};
 
@@ -16,7 +20,9 @@ use busbar_plugin_abi::store::{InfoRec, DUR_EPHEMERAL, DUR_LOCAL, DUR_QUORUM};
 pub(crate) const PHYSICAL_VERSION: u32 = 3;
 /// Fixed encoded size; no trailing bytes.
 pub(crate) const ENCODED_SIZE: usize = 64;
-const PREFIX: [u8; 8] = [b'B', b'S', b'P', b'4', 1, 0, 0, 0];
+const PREFIX: [u8; 8] = [b'B', b'S', b'P', b'4', 2, 0, 0, 0];
+/// Marker format 1: written before the namespace index, upgraded at open.
+const UNINDEXED: [u8; 8] = [b'B', b'S', b'P', b'4', 1, 0, 0, 0];
 
 fn valid(info: &InfoRec) -> bool {
     info.dataset != [0; 16]
@@ -40,10 +46,15 @@ pub(crate) fn persisted(info: &InfoRec) -> Option<[u8; ENCODED_SIZE]> {
     Some(bytes)
 }
 
-/// Strict decode: missing, newer, partial and ambiguous formats are `None`.
+/// Whether the marker names the indexed format (2), the only one the store serves.
+pub(crate) fn indexed(bytes: &[u8]) -> bool {
+    bytes.get(..8) == Some(&PREFIX[..])
+}
+
+/// Strict decode: missing, newer, partial and ambiguous formats are `None`. Marker formats 1 and 2 both decode.
 pub(crate) fn decode(bytes: &[u8]) -> Option<InfoRec> {
     let bytes: &[u8; ENCODED_SIZE] = bytes.try_into().ok()?;
-    if bytes[..8] != PREFIX || bytes[61..] != [0; 3] {
+    if (bytes[..8] != PREFIX && bytes[..8] != UNINDEXED) || bytes[61..] != [0; 3] {
         return None;
     }
     let info = InfoRec {

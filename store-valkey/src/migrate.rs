@@ -68,12 +68,17 @@ pub(crate) const RELEASE: &[u8] =
     b"if redis.call('GET',KEYS[1])==ARGV[1] then redis.call('DEL',KEYS[1]) return 1 end return 0";
 /// THE FENCED SCRIPT. Mode P poisons (each stub's 1.5.5 value renamed to `busbar155:`, never over
 /// a saved copy, then the sentinel), F is P then the marker and the lease `DEL` (fresh), M moves a
-/// page of names, I inserts a page of IMPORT rows (none may exist), D deletes a page, C writes the
-/// marker and deletes the lease (record), R renews. Each first proves the lease is still its own.
+/// page of names, I inserts a page of IMPORT rows (none may exist) and adds each to its namespace
+/// index (`v4/common.lua`), D deletes a page (a record leaves its index too), C writes the marker
+/// and deletes the lease (record), R renews. Each first proves the lease is still its own.
 pub(crate) const MOVE155: &[u8] = br"if redis.call('GET',KEYS[1])~=ARGV[1] then return 'LEASE_LOST' end
 redis.call('PEXPIRE',KEYS[1],30000)
 local m=ARGV[2]
 local function saved(k) return 'busbar155:'..string.sub(k,8) end
+local function indexed(k)
+  local b,ns,h=string.match(k,'^(busbar:v4:{%x+}:)r:(%x+):(%x*)$')
+  if b then return b..'i:'..ns,h end
+end
 if m=='P' or m=='F' then
   local stubs={'busbar:schema','busbar:revision','busbar:denylist','busbar:audit'}
   local old={}
@@ -103,11 +108,19 @@ if m=='I' then
     if seen[ARGV[i]] or redis.call('EXISTS',ARGV[i])==1 then return 'EXISTS '..ARGV[i] end
     seen[ARGV[i]]=true
   end
-  for i=3,#ARGV,2 do redis.call('SET',ARGV[i],ARGV[i+1]) end
+  for i=3,#ARGV,2 do
+    redis.call('SET',ARGV[i],ARGV[i+1])
+    local idx,h=indexed(ARGV[i])
+    if idx then redis.call('ZADD',idx,0,h) end
+  end
   return 'OK'
 end
 if m=='D' then
-  for i=3,#ARGV do redis.call('DEL',ARGV[i]) end
+  for i=3,#ARGV do
+    local idx,h=indexed(ARGV[i])
+    if idx then redis.call('ZREM',idx,h) end
+    redis.call('DEL',ARGV[i])
+  end
   return 'OK'
 end
 if m=='F' or m=='C' then

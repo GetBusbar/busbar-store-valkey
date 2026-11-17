@@ -190,6 +190,10 @@ impl ValkeyStore {
             };
             return Err(Fail::refused_because(refused::R_VERSION, text));
         }
+        // connect.lua upgrades a current dataset to the indexed marker format; no other format is served.
+        if !meta::indexed(&decoded) {
+            return Err(corrupt());
+        }
         info.durability = if local {
             wire::DUR_LOCAL
         } else {
