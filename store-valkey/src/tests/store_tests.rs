@@ -656,6 +656,53 @@ fn a_generation_condition_reads_the_namespaces_counter() {
 }
 
 #[test]
+fn lua_generation_targets_match_the_shared_mutation_only_plan() {
+    const CONDITION_ONLY: [u8; 16] = [77; 16];
+    let empty = Cand::new(0, 1);
+    let mut mixed = Cand::new(0, 1)
+        .put(NS2, b"other", b"v")
+        .put(NS, b"first", b"v")
+        .put(NS2, b"again", b"v");
+    mixed.fences.push((CONDITION_ONLY, b"fence", None));
+    mixed
+        .predicates
+        .push((wire::GENERATION_NS, &CONDITION_ONLY, None));
+    let mut close = Cand::new(0, 1);
+    close.closes = Some(OTHER_WRITER);
+    for candidate in [empty, mixed, close] {
+        let mut live = live();
+        let request = candidate.encode();
+        let decoded = slot::decode_commit(Records::new(request.as_bytes())).unwrap();
+        let plan = slot::prelude_order(
+            decoded
+                .head
+                .fences
+                .iter()
+                .chain(&decoded.predicates)
+                .map(|c| (&c.namespace, c.key, slot::Use::Condition))
+                .chain(
+                    decoded
+                        .mutations
+                        .iter()
+                        .map(|m| (&m.namespace, m.key, slot::Use::Mutation)),
+                ),
+        );
+        assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+        for ns in [NS, NS2, CONDITION_ONLY, wire::SLOT_NS] {
+            let mutated = plan
+                .iter()
+                .any(|(planned, exclusive)| *planned == ns && *exclusive);
+            let expected = mutated.then(|| 1u64.to_le_bytes().to_vec());
+            assert_eq!(
+                live.raw(wire::GENERATION_NS, &ns),
+                expected,
+                "namespace {ns:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_self_fenced_send_holds_no_slot_row() {
     let mut live = live();
     let cand = Cand::new(wire::SLOT_SELF_FENCED, 0).put(NS, b"k", b"v");
