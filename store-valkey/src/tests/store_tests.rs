@@ -86,6 +86,17 @@ impl Live {
 }
 
 fn run_at(port: u16, script: &Script, args: &Args) -> Result<Vec<Vec<u8>>, RedisError> {
+    on_native(port, async |c| {
+        run_script(c, script, args, |rows| {
+            rows.iter().map(|r| r.to_vec()).collect::<Vec<_>>()
+        })
+        .await
+    })
+}
+
+/// `f` on one store connection over the shared socket test wire to the plaintext server on `port`; the
+/// session must close without leaks.
+fn on_native<R>(port: u16, f: impl AsyncFnOnce(&mut Conn) -> R) -> R {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -124,10 +135,7 @@ fn run_at(port: u16, script: &Script, args: &Args) -> Result<Vec<Vec<u8>>, Redis
         .unwrap();
         let report = session.report();
         let mut c = Conn::new(Wire::socket(session));
-        let answer = run_script(&mut c, script, args, |rows| {
-            rows.iter().map(|r| r.to_vec()).collect::<Vec<_>>()
-        })
-        .await;
+        let answer = f(&mut c).await;
         drop(c);
         report
             .finish()
@@ -1510,7 +1518,7 @@ fn receipt(live: &mut Live, writer: [u8; 16]) -> Vec<Vec<u8>> {
 
 #[test]
 fn aof_crash_restart_preserves_records_receipt_and_original_replay() {
-    let mut live = initialized(Server::persistent());
+    let mut live = initialized(Server::durable());
     let candidate = Cand::new(9, 17).put(NS, b"durable", b"original");
     let applied = live.commit(&candidate);
     assert_eq!(applied.code, wire::COMMIT_APPLIED);
@@ -1538,7 +1546,7 @@ fn aof_crash_restart_preserves_records_receipt_and_original_replay() {
 
 #[test]
 fn concurrent_native_writers_serialize_absent_predicates() {
-    let mut live = initialized(Server::persistent());
+    let mut live = initialized(Server::durable());
     let port = live.server.port;
     let barrier = std::sync::Barrier::new(2);
     let run = |writer, value: &'static [u8]| {
@@ -1594,7 +1602,7 @@ fn concurrent_native_writers_serialize_absent_predicates() {
 fn lost_native_commit_response_recovers_original_receipt_after_aof_restart() {
     use std::io::Read;
     use std::net::{Shutdown, TcpListener, TcpStream};
-    let mut live = initialized(Server::persistent());
+    let mut live = initialized(Server::durable());
     // Prime this process's script SHA against this server before installing the one-command fault.
     let _ = live.commit(&Cand::new(2, 1).put(NS, b"prime", b"ready"));
     let candidate = Cand::new(3, 1).put(NS, b"unknown", b"original");
@@ -1647,4 +1655,27 @@ fn lost_native_commit_response_recovers_original_receipt_after_aof_restart() {
         generation,
         "unknown-outcome replay must not reapply effects"
     );
+}
+
+/// `server_fit` against the real server over the store's own connection, for `durability: local`
+/// (`local`) or `ephemeral`.
+fn fit_at(port: u16, local: bool) -> Result<(), crate::fit::Unfit> {
+    on_native(port, async |c| crate::fit::server_fit(c, local).await)
+}
+
+/// DES-R-39 P1: `durability: local` is accepted on `Server::durable()` (AOF, appendfsync always), also
+/// after a kill -9 restart, and refused with the durability refusal on the ephemeral `Server::start()`,
+/// which still fits `ephemeral`.
+#[test]
+fn local_durability_fits_the_durable_server_and_is_refused_on_the_ephemeral_one() {
+    let mut durable = Server::durable();
+    assert_eq!(fit_at(durable.port, true), Ok(()));
+    durable.crash_restart();
+    assert_eq!(fit_at(durable.port, true), Ok(()));
+    let ephemeral = Server::start();
+    assert_eq!(
+        fit_at(ephemeral.port, true),
+        Err(crate::fit::Unfit::Durability)
+    );
+    assert_eq!(fit_at(ephemeral.port, false), Ok(()));
 }
