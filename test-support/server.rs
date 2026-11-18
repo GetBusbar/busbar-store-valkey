@@ -4,7 +4,8 @@
 //! A disposable Valkey server of a test's own, shared by the logic and plugin test binaries.
 //! `BUSBAR_V4_TEST_TMP` names the disposable task directory each server lives under (`std::env::temp_dir()` when unset);
 //! `BUSBAR_VALKEY_SERVER` names the server binary (`valkey-server` on `PATH` otherwise).
-//! The server persists nothing, so its dataset is gone with it.
+//! `start()` remains ephemeral. `persistent()` opts into AOF with appendfsync always for
+//! process-crash recovery tests; this is not a power-loss or storage-device durability claim.
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -55,12 +56,29 @@ fn unique() -> String {
 
 impl Server {
     pub fn start() -> Self {
+        Self::configured(false)
+    }
+
+    #[allow(dead_code)] // Shared fixture: only logic tests exercise crash recovery.
+    pub fn persistent() -> Self {
+        Self::configured(true)
+    }
+
+    fn configured(persistent: bool) -> Self {
         let root = std::env::var_os("BUSBAR_V4_TEST_TMP")
             .unwrap_or_else(|| std::env::temp_dir().into_os_string());
         let path = std::path::Path::new(&root).join(format!("server-{}", unique()));
         std::fs::create_dir_all(&path).unwrap();
         let configuration = path.join("valkey.conf");
-        std::fs::write(&configuration, b"enable-debug-command yes\n").unwrap();
+        std::fs::write(
+            &configuration,
+            if persistent {
+                "enable-debug-command yes\nappendfsync always\n"
+            } else {
+                "enable-debug-command yes\n"
+            },
+        )
+        .unwrap();
         let (socket, socket_directory) = server_socket_path(&path);
         let binary =
             std::env::var_os("BUSBAR_VALKEY_SERVER").unwrap_or_else(|| "valkey-server".into());
@@ -75,7 +93,7 @@ impl Server {
                 "--save",
                 "",
                 "--appendonly",
-                "no",
+                if persistent { "yes" } else { "no" },
                 "--unixsocket",
             ])
             .arg(&socket)
@@ -118,6 +136,49 @@ impl Server {
             conn,
             port,
         }
+    }
+    /// Kill without a graceful save, then reopen the exact AOF directory and socket.
+    #[allow(dead_code)] // Shared fixture: only logic tests exercise crash recovery.
+    pub fn crash_restart(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        let binary =
+            std::env::var_os("BUSBAR_VALKEY_SERVER").unwrap_or_else(|| "valkey-server".into());
+        self.child = Command::new(binary)
+            .arg(self.path.join("valkey.conf"))
+            .args([
+                "--port",
+                &self.port.to_string(),
+                "--save",
+                "",
+                "--appendonly",
+                "yes",
+                "--unixsocket",
+            ])
+            .arg(&self.socket)
+            .arg("--dir")
+            .arg(&self.path)
+            .stdout(Stdio::from(
+                std::fs::File::options()
+                    .append(true)
+                    .open(self.path.join("server.log"))
+                    .unwrap(),
+            ))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let client =
+            redis::Client::open(format!("redis+unix://{}", self.socket.display())).unwrap();
+        for _ in 0..500 {
+            if let Ok(mut conn) = client.get_connection() {
+                if redis::cmd("PING").query::<String>(&mut conn).is_ok() {
+                    self.conn = conn;
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("persistent Valkey did not restart: {}", self.path.display());
     }
 }
 
