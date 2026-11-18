@@ -61,7 +61,10 @@ struct Live {
 
 /// A disposable server with the store's marker initialized (`connect.lua` on a fresh keyspace).
 fn live() -> Live {
-    let server = Server::start();
+    initialized(Server::start())
+}
+
+fn initialized(server: Server) -> Live {
     let store = store(server.port, 64 << 20);
     let live = Live { server, store };
     let mut args = Args::new();
@@ -78,56 +81,70 @@ impl Live {
     }
 
     fn try_run(&self, script: &Script, args: &Args) -> Result<Vec<Vec<u8>>, RedisError> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let mut targets = SocketTargets::new(Limits {
-                connect: Duration::from_secs(5),
-                io: Duration::from_secs(10),
-                live: 1,
-                idle: 1,
-                idle_lifetime: Duration::from_secs(1),
-                read: 64 * 1024,
-            })
-            .unwrap();
-            let address = std::net::SocketAddr::from(([127, 0, 0, 1], self.server.port));
-            // The disposable server is explicitly plaintext; this is no TLS fallback.
-            targets
-                .allow("native", address, Security::Plaintext)
-                .unwrap();
-            let session = SocketSession::open(
-                targets,
-                SocketCaller {
-                    plugin: crate::NAME.into(),
-                    kind: KindCode::Store,
-                    name: "native".into(),
-                    limits: InstanceLimits::default(),
-                },
-                Instant::now() + Duration::from_secs(30),
-                OpenNeed {
-                    dest: &address.to_string(),
-                    tls: TlsMode::None,
-                    egress: 2,
-                },
-            )
-            .await
-            .unwrap();
-            let report = session.report();
-            let mut c = Conn::new(Wire::socket(session));
-            let answer = run_script(&mut c, script, args, |rows| {
-                rows.iter().map(|r| r.to_vec()).collect::<Vec<_>>()
-            })
-            .await;
-            drop(c);
-            report
-                .finish()
-                .expect("the native session closes without leaks");
-            answer
-        })
+        run_at(self.server.port, script, args)
     }
+}
 
+fn run_at(port: u16, script: &Script, args: &Args) -> Result<Vec<Vec<u8>>, RedisError> {
+    on_native(port, async |c| {
+        run_script(c, script, args, |rows| {
+            rows.iter().map(|r| r.to_vec()).collect::<Vec<_>>()
+        })
+        .await
+    })
+}
+
+/// `f` on one store connection over the shared socket test wire to the plaintext server on `port`; the
+/// session must close without leaks.
+fn on_native<R>(port: u16, f: impl AsyncFnOnce(&mut Conn) -> R) -> R {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut targets = SocketTargets::new(Limits {
+            connect: Duration::from_secs(5),
+            io: Duration::from_secs(10),
+            live: 1,
+            idle: 1,
+            idle_lifetime: Duration::from_secs(1),
+            read: 64 * 1024,
+        })
+        .unwrap();
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        // The disposable server is explicitly plaintext; this is no TLS fallback.
+        targets
+            .allow("native", address, Security::Plaintext)
+            .unwrap();
+        let session = SocketSession::open(
+            targets,
+            SocketCaller {
+                plugin: crate::NAME.into(),
+                kind: KindCode::Store,
+                name: "native".into(),
+                limits: InstanceLimits::default(),
+            },
+            Instant::now() + Duration::from_secs(30),
+            OpenNeed {
+                dest: &address.to_string(),
+                tls: TlsMode::None,
+                egress: 2,
+            },
+        )
+        .await
+        .unwrap();
+        let report = session.report();
+        let mut c = Conn::new(Wire::socket(session));
+        let answer = f(&mut c).await;
+        drop(c);
+        report
+            .finish()
+            .expect("the native session closes without leaks");
+        answer
+    })
+}
+
+impl Live {
     fn read(&self, request: &Reply) -> Reply {
         let (args, count) = self.store.read_args(request.as_bytes()).unwrap();
         let rows = self.run(&EVAL_READ, &args);
@@ -1489,4 +1506,176 @@ fn denied_closure_delete_leaves_all_candidate_effects_unpublished() {
         live.raw(wire::GENERATION_NS, &wire::SLOT_NS).as_deref(),
         Some(&1u64.to_le_bytes()[..])
     );
+}
+
+/// Snapshot authoritative receipt bytes independently of the Store decoder.
+fn receipt(live: &mut Live, writer: [u8; 16]) -> Vec<Vec<u8>> {
+    redis::cmd("HGETALL")
+        .arg(format!("{}s:{}", Prefix(DATASET), Hex(&writer)))
+        .query(&mut live.server.conn)
+        .unwrap()
+}
+
+#[test]
+fn aof_crash_restart_preserves_records_receipt_and_original_replay() {
+    let mut live = initialized(Server::durable());
+    let candidate = Cand::new(9, 17).put(NS, b"durable", b"original");
+    let applied = live.commit(&candidate);
+    assert_eq!(applied.code, wire::COMMIT_APPLIED);
+    let before = receipt(&mut live, WRITER);
+    let generation = live.raw(wire::GENERATION_NS, &NS);
+    assert!(!before.is_empty());
+    live.server.crash_restart();
+    assert_eq!(live.raw(NS, b"durable").as_deref(), Some(&b"original"[..]));
+    assert_eq!(receipt(&mut live, WRITER), before);
+    let replay = live.commit(&candidate);
+    assert_eq!(
+        (replay.code, replay.observed_at),
+        (applied.code, applied.observed_at)
+    );
+    assert_eq!(receipt(&mut live, WRITER), before);
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS),
+        generation,
+        "replay must not advance generations"
+    );
+    let conflict = Cand::new(9, 17).put(NS, b"durable", b"replacement");
+    assert_eq!(live.commit(&conflict).code, wire::COMMIT_OPID_CONFLICT);
+    assert_eq!(live.raw(NS, b"durable").as_deref(), Some(&b"original"[..]));
+}
+
+#[test]
+fn concurrent_native_writers_serialize_absent_predicates() {
+    let mut live = initialized(Server::durable());
+    let port = live.server.port;
+    let barrier = std::sync::Barrier::new(2);
+    let run = |writer, value: &'static [u8]| {
+        let local = store(port, 64 << 20);
+        let mut candidate = Cand::new(0, 1).put(NS, b"winner", value);
+        candidate.writer = writer;
+        candidate.predicates.push((NS, b"winner", None));
+        let bytes = candidate.encode();
+        let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+        let args = local.commit_args(bytes.as_bytes(), &fp).unwrap();
+        barrier.wait();
+        let rows = run_at(port, &EVAL_COMMIT, &args).unwrap();
+        let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let mut out = Reply::new();
+        local.commit_answer(&rows, &mut out).unwrap();
+        Records::new(out.as_bytes())
+            .next_rec()
+            .unwrap()
+            .unwrap()
+            .pod::<wire::Committed>()
+            .unwrap()
+            .code
+    };
+    let outcomes = std::thread::scope(|scope| {
+        let first = scope.spawn(|| run(WRITER, b"first"));
+        let second = scope.spawn(|| run(OTHER_WRITER, b"second"));
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert_eq!(
+        usize::from(outcomes.0 == wire::COMMIT_APPLIED)
+            + usize::from(outcomes.1 == wire::COMMIT_APPLIED),
+        1
+    );
+    let loser = if outcomes.0 == wire::COMMIT_APPLIED {
+        outcomes.1
+    } else {
+        outcomes.0
+    };
+    assert_eq!(loser, wire::COMMIT_CONDITION_CONFLICT);
+    assert_eq!(live.slot_rows(WRITER), 1);
+    assert_eq!(live.slot_rows(OTHER_WRITER), 1);
+    let expected: &[u8] = if outcomes.0 == wire::COMMIT_APPLIED {
+        b"first"
+    } else {
+        b"second"
+    };
+    assert_eq!(live.raw(NS, b"winner").as_deref(), Some(expected));
+    live.server.crash_restart();
+    assert_eq!(live.raw(NS, b"winner").as_deref(), Some(expected));
+}
+
+#[test]
+fn lost_native_commit_response_recovers_original_receipt_after_aof_restart() {
+    use std::io::Read;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let mut live = initialized(Server::durable());
+    // Prime this process's script SHA against this server before installing the one-command fault.
+    let _ = live.commit(&Cand::new(2, 1).put(NS, b"prime", b"ready"));
+    let candidate = Cand::new(3, 1).put(NS, b"unknown", b"original");
+    let bytes = candidate.encode();
+    let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+    let args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fault_port = listener.local_addr().unwrap().port();
+    let server_port = live.server.port;
+    let fault = std::thread::spawn(move || {
+        let (client, _) = listener.accept().unwrap();
+        let upstream = TcpStream::connect(("127.0.0.1", server_port)).unwrap();
+        upstream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut input = client.try_clone().unwrap();
+        let mut output = upstream.try_clone().unwrap();
+        let forward = std::thread::spawn(move || std::io::copy(&mut input, &mut output));
+        let mut upstream = upstream;
+        let mut discarded = [0; 1];
+        // No RESP parser: the first reply byte proves the server executed the only submitted command.
+        upstream.read_exact(&mut discarded).unwrap();
+        client.shutdown(Shutdown::Both).unwrap();
+        let _ = upstream.shutdown(Shutdown::Both);
+        let _ = forward.join().unwrap();
+    });
+    assert!(
+        run_at(fault_port, &EVAL_COMMIT, &args).is_err(),
+        "the caller must not see Applied"
+    );
+    fault.join().unwrap();
+    assert_eq!(live.raw(NS, b"unknown").as_deref(), Some(&b"original"[..]));
+    let before = receipt(&mut live, WRITER);
+    let generation = live.raw(wire::GENERATION_NS, &NS);
+    live.server.crash_restart();
+    assert_eq!(receipt(&mut live, WRITER), before);
+    let replay = live.commit(&candidate);
+    assert_eq!(replay.code, wire::COMMIT_APPLIED);
+    assert_eq!(
+        receipt(&mut live, WRITER),
+        before,
+        "recovery must not mint another receipt"
+    );
+    assert_eq!(live.raw(NS, b"unknown").as_deref(), Some(&b"original"[..]));
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS),
+        generation,
+        "unknown-outcome replay must not reapply effects"
+    );
+}
+
+/// `server_fit` against the real server over the store's own connection, for `durability: local`
+/// (`local`) or `ephemeral`.
+fn fit_at(port: u16, local: bool) -> Result<(), crate::fit::Unfit> {
+    on_native(port, async |c| crate::fit::server_fit(c, local).await)
+}
+
+/// DES-R-39 P1: `durability: local` is accepted on `Server::durable()` (AOF, appendfsync always), also
+/// after a kill -9 restart, and refused with the durability refusal on the ephemeral `Server::start()`,
+/// which still fits `ephemeral`.
+#[test]
+fn local_durability_fits_the_durable_server_and_is_refused_on_the_ephemeral_one() {
+    let mut durable = Server::durable();
+    assert_eq!(fit_at(durable.port, true), Ok(()));
+    durable.crash_restart();
+    assert_eq!(fit_at(durable.port, true), Ok(()));
+    let ephemeral = Server::start();
+    assert_eq!(
+        fit_at(ephemeral.port, true),
+        Err(crate::fit::Unfit::Durability)
+    );
+    assert_eq!(fit_at(ephemeral.port, false), Ok(()));
 }

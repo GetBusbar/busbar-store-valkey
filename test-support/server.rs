@@ -4,7 +4,10 @@
 //! A disposable Valkey server of a test's own, shared by the logic and plugin test binaries.
 //! `BUSBAR_V4_TEST_TMP` names the disposable task directory each server lives under (`std::env::temp_dir()` when unset);
 //! `BUSBAR_VALKEY_SERVER` names the server binary (`valkey-server` on `PATH` otherwise).
-//! The server persists nothing, so its dataset is gone with it.
+//! `start()` persists nothing, so its dataset is gone with it. `durable()` runs the same binary with
+//! `--appendonly yes --appendfsync always --save ""` (DES-R-39 P1), the configuration `durability: local`
+//! requires; `crash_restart()` kills it with SIGKILL and restarts it on the same AOF directory. This is
+//! process-crash proof, not a power-loss or storage-device durability claim.
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -15,6 +18,7 @@ pub struct Server {
     pub child: Child,
     pub path: PathBuf,
     pub socket: PathBuf,
+    durable: bool,
     _socket_directory: std::fs::File,
     pub conn: redis::Connection,
     pub port: u16,
@@ -53,71 +57,117 @@ fn unique() -> String {
     )
 }
 
+/// The server process on `path`'s configuration, port, socket and data directory.
+fn spawn(
+    path: &std::path::Path,
+    port: u16,
+    socket: &std::path::Path,
+    durable: bool,
+) -> std::io::Result<Child> {
+    let binary = std::env::var_os("BUSBAR_VALKEY_SERVER").unwrap_or_else(|| "valkey-server".into());
+    let log = || {
+        std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(path.join("server.log"))
+    };
+    Command::new(binary)
+        .arg(path.join("valkey.conf"))
+        .args(["--port", &port.to_string(), "--save", ""])
+        .args(if durable {
+            &["--appendonly", "yes", "--appendfsync", "always"][..]
+        } else {
+            &["--appendonly", "no"][..]
+        })
+        .arg("--unixsocket")
+        .arg(socket)
+        .arg("--dir")
+        .arg(path)
+        .stdout(Stdio::from(log()?))
+        .stderr(Stdio::from(log()?))
+        .spawn()
+}
+
+/// A connection over the Unix socket once the server answers `PING` (a restarted server answers
+/// `LOADING` until its AOF is replayed): about five seconds of 10 ms retries, counted rather than clocked.
+fn ready(socket: &std::path::Path) -> Result<redis::Connection, redis::RedisError> {
+    let client = redis::Client::open(format!("redis+unix://{}", socket.display()))?;
+    let mut retries = 0u32;
+    loop {
+        let attempt = client
+            .get_connection()
+            .and_then(|mut conn| redis::cmd("PING").query::<String>(&mut conn).map(|_| conn));
+        match attempt {
+            Ok(conn) => return Ok(conn),
+            Err(_) if retries < 500 => {
+                retries += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 impl Server {
+    /// An ephemeral server: no RDB, no AOF.
     pub fn start() -> Self {
+        Self::configured(false)
+    }
+
+    /// A durable server (DES-R-39 P1): AOF on, `appendfsync always`, RDB off.
+    pub fn durable() -> Self {
+        Self::configured(true)
+    }
+
+    fn configured(durable: bool) -> Self {
         let root = std::env::var_os("BUSBAR_V4_TEST_TMP")
             .unwrap_or_else(|| std::env::temp_dir().into_os_string());
         let path = std::path::Path::new(&root).join(format!("server-{}", unique()));
         std::fs::create_dir_all(&path).unwrap();
-        let configuration = path.join("valkey.conf");
-        std::fs::write(&configuration, b"enable-debug-command yes\n").unwrap();
+        std::fs::write(path.join("valkey.conf"), b"enable-debug-command yes\n").unwrap();
         let (socket, socket_directory) = server_socket_path(&path);
-        let binary =
-            std::env::var_os("BUSBAR_VALKEY_SERVER").unwrap_or_else(|| "valkey-server".into());
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
-        let mut child = Command::new(binary)
-            .arg(&configuration)
-            .args([
-                "--port",
-                &port.to_string(),
-                "--save",
-                "",
-                "--appendonly",
-                "no",
-                "--unixsocket",
-            ])
-            .arg(&socket)
-            .arg("--dir")
-            .arg(&path)
-            .stdout(Stdio::from(
-                std::fs::File::create(path.join("server.log")).unwrap(),
-            ))
-            .stderr(Stdio::from(
-                std::fs::File::options()
-                    .append(true)
-                    .open(path.join("server.log"))
-                    .unwrap(),
-            ))
-            .spawn()
-            .expect("disposable Valkey server");
-        let client = redis::Client::open(format!("redis+unix://{}", socket.display())).unwrap();
-        // About five seconds of 10 ms retries, counted rather than clocked.
-        let mut retries = 0u32;
-        let conn = loop {
-            match client.get_connection() {
-                Ok(c) => break c,
-                Err(_) if retries < 500 => {
-                    retries += 1;
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = std::fs::remove_dir_all(&path);
-                    panic!("disposable server: {e}");
-                }
+        let mut child = spawn(&path, port, &socket, durable).expect("disposable Valkey server");
+        let conn = match ready(&socket) {
+            Ok(conn) => conn,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_dir_all(&path);
+                panic!("disposable server: {e}");
             }
         };
         Self {
             child,
             path,
             socket,
+            durable,
             _socket_directory: socket_directory,
             conn,
             port,
         }
+    }
+
+    /// `kill -9` (no graceful shutdown, no save), then the same binary, configuration, port, socket
+    /// and data directory again; returns once the restarted server has replayed its AOF.
+    pub fn crash_restart(&mut self) {
+        assert!(
+            self.durable,
+            "crash_restart proves recovery only on a durable() server"
+        );
+        // `Child::kill` is SIGKILL on Unix.
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+        self.child = spawn(&self.path, self.port, &self.socket, self.durable)
+            .expect("restarted Valkey server");
+        self.conn = ready(&self.socket).unwrap_or_else(|e| {
+            panic!(
+                "durable Valkey did not restart on {}: {e}",
+                self.path.display()
+            )
+        });
     }
 }
 
