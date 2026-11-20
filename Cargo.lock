@@ -695,6 +695,7 @@ dependencies = [
  "busbar-plugin-abi",
  "busbar-plugin-test",
  "busbar-store-valkey",
+ "redis",
 ]
 
 [[package]]
