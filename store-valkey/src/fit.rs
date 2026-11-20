@@ -11,7 +11,7 @@
 //! Off the request path: it runs once per connect and once per migration, never per op, so this
 //! module carries no request-path marker.
 
-use crate::resp::{cmd, Conn, RedisError, Value};
+use crate::resp::{cmd, Args, Conn, RedisError, Value};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -62,19 +62,17 @@ pub(crate) trait Server: Send {
 impl Server for Conn {
     fn call<'a>(&'a mut self, args: &'a [&'a [u8]]) -> Reply<'a, Value> {
         Box::pin(async move {
-            let (name, rest) = args.split_first().ok_or_else(|| Fail {
-                text: "an empty command".into(),
-                ..Fail::default()
-            })?;
-            let name = std::str::from_utf8(name).map_err(|_| Fail {
-                text: "a command name that is not text".into(),
-                ..Fail::default()
-            })?;
-            let mut command = cmd(name);
-            for arg in rest {
-                command.arg(*arg);
+            if args.is_empty() {
+                return Err(Fail {
+                    text: "an empty command".into(),
+                    ..Fail::default()
+                });
             }
-            command.query::<Value>(self).await.map_err(Fail::from)
+            let mut command = Args::new();
+            for arg in args {
+                command.bulk(arg);
+            }
+            self.request(&mut command).await.map_err(Fail::from)
         })
     }
     fn peek<'a, R: Send + 'a>(
@@ -84,8 +82,8 @@ impl Server for Conn {
     ) -> Reply<'a, Option<R>> {
         Box::pin(async move {
             let mut command = cmd("GET");
-            command.arg(key);
-            self.query_in_place(&command, |answer| match answer {
+            command.bulk(key);
+            self.query_in_place(command.encoded()?, |answer| match answer {
                 [value] => Some(read(value)),
                 _ => None,
             })
@@ -222,8 +220,8 @@ pub(crate) async fn eviction<S: Server>(s: &mut S) -> Result<(), String> {
         Some("noeviction") => Ok(()),
         Some(other) => Err(format!(
             "maxmemory-policy is '{other}', not 'noeviction': an eviction policy \
-             can silently drop a denylist entry (un-revoking a key) or a metering row \
-             (destroying billing evidence) under memory pressure with no error anywhere. \
+             can silently drop any record core committed (a revocation or a ledger count among \
+             them) under memory pressure with no error anywhere. \
              Refusing to start. Run `CONFIG SET maxmemory-policy noeviction` (and persist it in \
              the server's own config, since CONFIG SET does not survive a restart) before \
              pointing busbar at this instance."

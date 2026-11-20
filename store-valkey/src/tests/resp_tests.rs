@@ -6,16 +6,10 @@
 /// # Errors
 /// Bytes that are not RESP2, nesting beyond [`MAX_REPLY_DEPTH`], or a length that overflows.
 pub fn parse(buf: &[u8]) -> RedisResult<Option<(Value, usize)>> {
-    parse_from(&mut Frame::default(), buf)
+    parse_from(&mut Frame::within(None), buf)
 }
 
 use super::*;
-
-fn args_of<T: ToArgs>(t: T) -> Args {
-    let mut v = Args::new();
-    t.write_args(&mut v);
-    v
-}
 
 #[test]
 fn parses_every_reply_type_and_waits_for_a_whole_one() {
@@ -58,49 +52,73 @@ fn a_malformed_or_partial_bulk_is_refused_or_waited_for() {
 #[test]
 fn encodes_a_command_as_bulk_strings() {
     let mut set = cmd("SET");
-    set.arg(["k", "v"]);
+    set.bulk(b"k");
+    set.bulk(b"v");
     assert_eq!(
-        set.args.encoded().unwrap(),
+        set.encoded().unwrap(),
+        b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"
+    );
+    // Encoding leads the same bytes again: a retry sends the same command.
+    assert_eq!(
+        set.encoded().unwrap(),
         b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"
     );
 }
 
 #[test]
-fn converts_as_the_store_reads() {
-    let flat = Value::Array(vec![
-        Value::Data(b"a".to_vec()),
-        Value::Data(b"1".to_vec()),
-        Value::Data(b"b".to_vec()),
-        Value::Data(b"-2".to_vec()),
-    ]);
-    let pairs: Vec<(String, i64)> = FromValue::from_value(flat).unwrap();
-    assert_eq!(pairs, vec![("a".into(), 1), ("b".into(), -2)]);
-    let bytes: Option<Vec<u8>> = FromValue::from_value(Value::Data(b"xy".to_vec())).unwrap();
-    assert_eq!(bytes, Some(b"xy".to_vec()));
-    let none: Option<String> = FromValue::from_value(Value::Nil).unwrap();
-    assert_eq!(none, None);
-    let nested: Vec<(Option<String>, Option<String>)> = FromValue::from_value(Value::Array(vec![
-        Value::Array(vec![Value::Data(b"n".to_vec()), Value::Nil]),
-    ]))
-    .unwrap();
-    assert_eq!(nested, vec![(Some("n".into()), None)]);
-    let ids: Vec<u64> =
-        FromValue::from_value(Value::Array(vec![Value::Data(b"7".to_vec())])).unwrap();
-    assert_eq!(ids, vec![7]);
-    assert!(String::from_value(Value::Nil).is_err());
+fn a_script_call_leads_its_arguments_in_place() {
+    let mut args = Args::sized(64);
+    args.bulk(b"marker");
+    args.open(6);
+    args.raw(b"k:");
+    args.hex(&[0xab, 0x01]);
+    args.close();
+    args.bulk_hex(&[0xff; 40]);
+    let sha = [b'a'; 40];
+    let mut expected = b"*7\r\n$7\r\nEVALSHA\r\n$40\r\n".to_vec();
+    expected.extend_from_slice(&sha);
+    expected.extend_from_slice(b"\r\n$1\r\n1\r\n$18\r\nbusbar:v4:metadata\r\n$6\r\nmarker\r\n");
+    expected.extend_from_slice(b"$6\r\nk:ab01\r\n$80\r\n");
+    expected.extend_from_slice("ff".repeat(40).as_bytes());
+    expected.extend_from_slice(b"\r\n");
+    assert_eq!(args.script(&sha, "busbar:v4:metadata").unwrap(), expected);
+    // A reloaded script is called over the same arguments.
+    let other = [b'b'; 40];
+    assert_eq!(
+        &args.script(&other, "busbar:v4:metadata").unwrap()[22..62],
+        &other
+    );
+    assert_eq!(
+        args.bulks(),
+        vec![
+            b"marker".to_vec(),
+            b"k:ab01".to_vec(),
+            "ff".repeat(40).into_bytes()
+        ]
+    );
 }
 
 #[test]
-fn conversions_refuse_what_does_not_fit() {
-    assert!(u64::from_value(Value::Int(-1)).is_err());
-    assert!(u32::from_value(Value::Int(i64::from(u32::MAX) + 1)).is_err());
-    assert_eq!(u64::from_value(Value::Int(5)).unwrap(), 5);
-    let odd = Value::Array(vec![
-        Value::Data(b"a".to_vec()),
-        Value::Data(b"1".to_vec()),
-        Value::Data(b"b".to_vec()),
-    ]);
-    assert!(<Vec<(String, String)>>::from_value(odd).is_err());
+fn a_bulk_string_that_does_not_hold_what_it_stated_is_never_sent() {
+    for (stated, written) in [(3, &b"ab"[..]), (1, &b"ab"[..])] {
+        let mut args = Args::new();
+        args.bulk(b"prior-canary");
+        args.open(stated);
+        args.raw(written);
+        args.close();
+        assert!(args.encoded().unwrap_err().is_allocation());
+        assert!(args.buf.is_empty());
+    }
+    // One left open, and one opened inside another, are refused too.
+    let mut args = Args::new();
+    args.open(2);
+    args.raw(b"a");
+    assert!(args.encoded().is_err());
+    let mut args = Args::new();
+    args.open(2);
+    args.open(1);
+    assert!(args.script(&[b'a'; 40], "k").is_err());
+    assert!(args.buf.is_empty());
 }
 
 #[test]
@@ -153,7 +171,7 @@ fn a_large_array_arriving_in_many_fills_is_measured_in_linear_time() {
     }
     let mut have = 0;
     let mut done = None;
-    let mut frame = Frame::default();
+    let mut frame = Frame::within(None);
     while done.is_none() {
         have = (have + 16 * 1024).min(reply.len());
         done = parse_from(&mut frame, &reply[..have]).unwrap();
@@ -176,13 +194,13 @@ fn a_resumed_walk_agrees_with_a_whole_one_at_every_split() {
     let whole = parse(reply).unwrap();
     assert!(whole.is_some());
     for cut in 0..reply.len() {
-        let mut frame = Frame::default();
+        let mut frame = Frame::within(None);
         assert_eq!(parse_from(&mut frame, &reply[..cut]).unwrap(), None);
         assert_eq!(parse_from(&mut frame, reply).unwrap(), whole);
         // The measuring walk itself: a cut reply is unfinished, and the resumed walk ends
         // exactly at the reply's last byte (parse_from re-walks from byte 0, so it cannot
         // show a resume that finishes early or late).
-        let mut measuring = Frame::default();
+        let mut measuring = Frame::within(None);
         assert_eq!(measuring.measure(&reply[..cut]).unwrap(), None, "cut {cut}");
         assert_eq!(
             measuring.measure(reply).unwrap(),
@@ -204,7 +222,7 @@ fn hostile_reply_sizes_and_lines_are_refused_before_payload_allocation() {
 
 #[test]
 fn incomplete_header_search_resumes_at_the_previous_boundary() {
-    let mut frame = Frame::default();
+    let mut frame = Frame::within(None);
     let mut input = b"+".to_vec();
     for _ in 0..1000 {
         input.extend_from_slice(b"ordinary status ");
@@ -220,29 +238,27 @@ fn server_error_controls_are_escaped_and_numeric_range_is_named() {
     let error = RedisError::server("ERR\n\x1b[2J\x07".into()).to_string();
     assert!(!error.chars().any(char::is_control));
     assert!(error.contains("\\n"));
-    assert!(u32::from_value(Value::Int(-1))
-        .unwrap_err()
-        .to_string()
-        .contains("u32"));
 }
 
 #[test]
-fn i128_quantity_arguments_are_exact_decimal_bulk_strings() {
-    for count in [i128::MIN, i128::MAX, i128::from(u64::MAX) + 1] {
-        assert_eq!(args_of(count).bulks(), vec![count.to_string().into_bytes()]);
+fn numeric_arguments_are_exact_decimal_bulk_strings() {
+    for count in [0, 7, u64::from(u32::MAX), u64::MAX] {
+        let mut args = Args::new();
+        args.num(count);
+        assert_eq!(args.bulks(), vec![count.to_string().into_bytes()]);
         let expected = format!("*1\r\n${}\r\n{count}\r\n", count.to_string().len());
-        assert_eq!(args_of(count).encoded().unwrap(), expected.as_bytes());
+        assert_eq!(args.encoded().unwrap(), expected.as_bytes());
     }
 }
 
 #[test]
 fn resp_auth_is_one_whole_command() {
     assert_eq!(
-        &*auth_message(b"pw", None).unwrap(),
+        auth(b"pw", None).encoded().unwrap(),
         b"*2\r\n$4\r\nAUTH\r\n$2\r\npw\r\n"
     );
     assert_eq!(
-        &*auth_message(b"pw", Some("u")).unwrap(),
+        auth(b"pw", Some("u")).encoded().unwrap(),
         b"*3\r\n$4\r\nAUTH\r\n$1\r\nu\r\n$2\r\npw\r\n"
     );
 }
@@ -258,24 +274,6 @@ fn failed_command_encoding_wipes_and_never_exposes_a_partial_command() {
     args.bulk(b"later");
     assert!(args.encoded().is_err());
     assert!(args.buf.is_empty());
-    let mut command = cmd("EVALSHA");
-    command.arg(&args);
-    assert!(command.args.encoded().is_err());
-    assert!(command.args.buf.is_empty());
-}
-
-#[test]
-fn a_formatter_error_wipes_command_bytes_before_submission() {
-    struct Fails;
-    impl std::fmt::Display for Fails {
-        fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            out.write_str("formatter-canary")?;
-            Err(std::fmt::Error)
-        }
-    }
-    let mut args = Args::new();
-    args.bulk(b"prior-canary");
-    args.bulk_fmt(format_args!("{Fails}"));
-    assert!(args.encoded().is_err());
+    assert!(args.script(&[b'a'; 40], "k").is_err());
     assert!(args.buf.is_empty());
 }

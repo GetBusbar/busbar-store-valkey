@@ -22,13 +22,12 @@
 //! Off the request path: it runs once per open, before the first op, so this module carries no
 //! request-path marker.
 
-use crate::cells::{self, table, Cell, HEADLESS};
+use crate::cells::{self, table, Cell};
 use crate::fit::{config_get, server_fit, Fail, Server, Unfit};
 use crate::meta::{self as metadata, PHYSICAL_VERSION};
 use crate::resp::Value;
 use crate::Hex;
 use busbar_plugin_abi::kinds::store::plumbing::{RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION};
-use busbar_plugin_abi::store::IMPORT_NS;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroize;
@@ -133,8 +132,10 @@ return redis.error_reply('MOVE155: unknown mode')";
 /// What a fenced call refuses with when another node holds the lease now.
 const LEASE_LOST: &str = "another busbar 1.6 node took busbar:migrate:lock from this one, so this \
                           one wrote nothing more; start it again once that node is done";
+/// The tags SUMMARY counts, 0 (SUMMARY itself) through [`table::LAST`] (heads are not counted).
+const TAGS: usize = table::LAST as usize + 1;
 /// The R0 tables by tag, for the report.
-const TABLES: [&str; 8] = [
+const TABLES: [&str; TAGS] = [
     "SUMMARY",
     "KEY",
     "CREDENTIAL",
@@ -143,7 +144,92 @@ const TABLES: [&str; 8] = [
     "USAGE",
     "METERING",
     "AUDIT",
+    "ROW",
 ];
+
+/// One 1.5.5 record family copied as a legacy table (OP-S1..S3, DESIGN-REFINE R2): its table id, its role (the
+/// retired tag its records held in 1.5.5), how many leading cells of a row are its key, and the 1.5.5 reference
+/// name of every cell in row order (the sqlite v1.0.6 column names; valkey's own names are stated where they
+/// differ). The store gives no column a meaning: what a column means is core's migrate with the plane's map.
+struct Legacy {
+    name: &'static str,
+    role: u8,
+    pk_cells: usize,
+    names: &'static [&'static str],
+}
+
+/// `key:<id>` JSON as the sqlite `keys` columns (the JSON's `group` is `key_group`). valkey keeps no
+/// `updated_at`, so the head names none.
+const KEYS: Legacy = Legacy {
+    name: "keys",
+    role: table::KEY,
+    pk_cells: 1,
+    names: &[
+        "id",
+        "name",
+        "key_group",
+        "allowed_pools",
+        "labels",
+        "enabled",
+        "generation_hash",
+        "created_at",
+        "expires_at",
+        "deleted_at",
+        "revision",
+    ],
+};
+
+/// `usage:<bucket>:<window>` hashes as the sqlite `usage_windows` rows: the head row (the empty model) holds the
+/// hash's `requests` and `billable_requests`, one row per model holds its `m:<model>:<tier>` fields, each tier
+/// under the name [`USAGE_TIERS`] gives it.
+const USAGE: Legacy = Legacy {
+    name: "usage_windows",
+    role: table::USAGE,
+    pk_cells: 3,
+    names: &[
+        "window_start",
+        "bucket_id",
+        "model",
+        "requests",
+        "billable_requests",
+        "tokens_input",
+        "tokens_output",
+        "tokens_cache_read",
+        "tokens_cache_write",
+    ],
+};
+
+/// The tier of an `m:<model>:<tier>` field, by the position of its reference name in [`USAGE`]'s names
+/// (`input` is `tokens_input`, and so on).
+const USAGE_TIERS: [(&str, usize); 4] = [
+    ("input", 5),
+    ("output", 6),
+    ("cache_read", 7),
+    ("cache_write", 8),
+];
+
+/// Metering hashes as the sqlite `usage_metering` rows: the bucket is the set's name, every other cell the hash
+/// field of the same name. The first [`METERING_TEXT`] cells are TEXT, the rest INTEGER (the sqlite types).
+const METERING: Legacy = Legacy {
+    name: "usage_metering",
+    role: table::METERING,
+    pk_cells: 4,
+    names: &[
+        "bucket",
+        "key_id",
+        "provider",
+        "model",
+        "key_group_at_use",
+        "pricing_version",
+        "requests",
+        "billable_requests",
+        "tokens_input",
+        "tokens_output",
+        "tokens_cache_read",
+        "tokens_cache_write",
+    ],
+};
+const METERING_TEXT: usize = 6;
 
 /// What detect found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,18 +314,18 @@ fn unread(key: &[u8], what: &str) -> Refusal {
     )
 }
 
-/// The counts SUMMARY carries, by R0 tag (1-7), and what the report adds.
+/// The counts SUMMARY carries, by R0 tag (1..=LAST), and what the report adds.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Tally {
     /// The source's rows, counted from `busbar155:*` independently of the converter (§A4).
-    pub(crate) source: [u64; 8],
+    pub(crate) source: [u64; TAGS],
     /// IMPORT rows written.
-    pub(crate) emitted: [u64; 8],
-    /// Σ fold of those rows: a usage cell its head (if read) plus its models, every other row 1.
-    pub(crate) fold: [u64; 8],
-    /// Usage cells with no head.
-    pub(crate) headless: u64,
-    /// What 1.5.5 never returns: dangling members and rows in no index.
+    pub(crate) emitted: [u64; TAGS],
+    /// The source rows those rows carry: one each (the store folds nothing).
+    pub(crate) fold: [u64; TAGS],
+    /// Legacy heads written (one per legacy table; not counted in SUMMARY).
+    pub(crate) heads: u64,
+    /// What 1.5.5 never returns: dangling members, rows in no index, and fields of no 1.5.5 column.
     pub(crate) ignored: u64,
     /// Credential rows whose `secret_form` is `"Recoverable"`.
     pub(crate) recoverable: u64,
@@ -266,8 +352,8 @@ impl Report {
             format!("store {}: arm {}", crate::NAME, self.arm.as_str()),
             format!("rows imported of source rows: {}", tables.join(", ")),
             format!(
-                "recoverable credentials {}, usage cells without a head {}, ignored {}",
-                t.recoverable, t.headless, t.ignored
+                "recoverable credentials {}, ignored {}",
+                t.recoverable, t.ignored
             ),
         ];
         if let Some(seconds) = &self.idle_timeout {
@@ -462,13 +548,13 @@ async fn data_step<S: Server>(
     let written = scan_all(s, format!("{}*", plan.import).as_bytes())
         .await?
         .len() as u64;
-    if written != tally.emitted.iter().sum::<u64>() || again.fold != tally.fold {
+    let wrote = tally.emitted.iter().sum::<u64>() + tally.heads;
+    if written != wrote || again.fold != tally.fold || again.heads != tally.heads {
         return Err(refuse(
             Word::Verify,
             format!(
-                "IMPORT holds {written} rows, but the conversion wrote {}; the IMPORT rows were \
-                 deleted",
-                tally.emitted.iter().sum::<u64>()
+                "IMPORT holds {written} rows, but the conversion wrote {wrote}; the IMPORT rows \
+                 were deleted"
             ),
         ));
     }
@@ -515,13 +601,14 @@ async fn data_step<S: Server>(
 }
 
 /// The SUMMARY row (§A4): from 6 to this store's format, per table source, emitted and consumed
-/// (0; core's), then headless, ignored and the digest of every row written.
+/// (0; core's), then headless (0: the store groups nothing, so finding a headless usage key is core's), ignored
+/// and the digest of every row written, heads included.
 fn summary(t: &Tally, digest: &[u8; 32]) -> Vec<u8> {
     let mut row = vec![Cell::Int(6), Cell::Int(i64::from(PHYSICAL_VERSION))];
     for (source, emitted) in t.source.iter().zip(&t.emitted).skip(1) {
         row.extend([int(*source), int(*emitted), Cell::Int(0)]);
     }
-    row.extend([int(t.headless), int(t.ignored), Cell::Blob(digest)]);
+    row.extend([Cell::Int(0), int(t.ignored), Cell::Blob(digest)]);
     cells::value(&row)
 }
 
@@ -619,7 +706,7 @@ impl<'a> Sink<'a> {
             }
         }
         self.rows += 1;
-        if self.mode != Mode::Write && self.rows % PAGE == 0 {
+        if self.mode != Mode::Write && self.rows.is_multiple_of(PAGE) {
             self.flush(s).await?;
         }
         Ok(())
@@ -953,6 +1040,41 @@ async fn emit<S: Server>(
     sink.row(s, cells::key(tag, key), cells::value(value)).await
 }
 
+/// One legacy table's head (DESIGN-REFINE R2), written before its rows: key = the tag and the TEXT table id; value
+/// = the table id, the role, the key-cell count, then the reference name of every cell of its rows.
+async fn head<S: Server>(
+    s: &mut S,
+    sink: &mut Sink<'_>,
+    t: &mut Tally,
+    legacy: &Legacy,
+) -> Result<(), Refusal> {
+    let mut value = vec![
+        Cell::Text(legacy.name),
+        Cell::Int(i64::from(legacy.role)),
+        Cell::Int(i64::try_from(legacy.pk_cells).unwrap_or(i64::MAX)),
+    ];
+    value.extend(legacy.names.iter().map(|name| Cell::Text(name)));
+    t.heads += 1;
+    let key = cells::key(table::HEAD, &[Cell::Text(legacy.name)]);
+    sink.row(s, key, cells::value(&value)).await
+}
+
+/// One legacy row of `legacy` (`R0_ROW`): key = the tag, the table id and the row's leading key cells; value = the
+/// table id, then the row's cells, one per reference name, as the 1.5.5 keyspace holds them.
+async fn legacy_row<S: Server>(
+    s: &mut S,
+    sink: &mut Sink<'_>,
+    t: &mut Tally,
+    legacy: &Legacy,
+    row: &[Cell<'_>],
+) -> Result<(), Refusal> {
+    let mut key = vec![Cell::Text(legacy.name)];
+    key.extend_from_slice(&row[..legacy.pk_cells]);
+    let mut value = vec![Cell::Text(legacy.name)];
+    value.extend_from_slice(row);
+    emit(s, sink, t, table::ROW, &key, &value, 1).await
+}
+
 fn parse<'j, T: serde::Deserialize<'j>>(json: &'j [u8], key: &[u8]) -> Result<T, Refusal> {
     serde_json::from_slice(json).map_err(|_| unread(key, "its JSON does not read"))
 }
@@ -1015,14 +1137,14 @@ struct OldAudit {
     hash: String,
 }
 
-/// KEY rows through `keys:byrev` (sqlite v1.0.6 `keys` order; valkey keeps no `updated_at`, so
-/// `created_at` stands there, which core reads and drops).
+/// The `keys` legacy rows through `keys:byrev`: each key's JSON as the [`KEYS`] cells, values as stored.
 async fn keys<S: Server>(
     s: &mut S,
     root: &[u8],
     sink: &mut Sink<'_>,
     t: &mut Tally,
 ) -> Result<(), Refusal> {
+    head(s, sink, t, &KEYS).await?;
     let set = [root, b"keys:byrev".as_slice()].concat();
     let mut start = 0;
     loop {
@@ -1050,12 +1172,11 @@ async fn keys<S: Server>(
                 Cell::Int(i64::from(k.enabled)),
                 Cell::Text(&k.generation_hash),
                 int(k.created_at),
-                int(k.created_at),
                 opt_int(k.expires_at),
                 opt_int(k.deleted_at),
                 int(k.revision),
             ];
-            emit(s, sink, t, table::KEY, &[Cell::Text(&k.id)], &row, 1).await?;
+            legacy_row(s, sink, t, &KEYS, &row).await?;
         }
         if members.len() < PAGE {
             return Ok(());
@@ -1135,14 +1256,19 @@ async fn credentials<S: Server>(
     }
 }
 
-/// USAGE cells: one per `usage:<bucket>:<window>` hash, as v1.0.7 `get_usage` reads it (every
-/// value an integer, a negative read as 0, models sorted, tiers other than the four skipped).
+/// The `usage_windows` legacy rows: per `usage:<bucket>:<window>` hash, its head row (the empty model) when the
+/// hash holds `requests` or `billable_requests`, then one row per model of its `m:<model>:<tier>` fields. Every
+/// value is copied as stored (a negative one stays negative; it must be an integer, as 1.5.5's read requires); a
+/// count the hash does not hold is 0, as 1.5.5's read and sqlite's `DEFAULT 0` have it. A hash with no request
+/// field has no head row: finding it headless is core's. A field of no 1.5.5 column (a tier other than the four,
+/// any other name) is one 1.5.5 never wrote nor read: counted as ignored.
 async fn usage<S: Server>(
     s: &mut S,
     root: &[u8],
     sink: &mut Sink<'_>,
     t: &mut Tally,
 ) -> Result<(), Refusal> {
+    head(s, sink, t, &USAGE).await?;
     let base = [root, b"usage:".as_slice()].concat();
     for name in &scan_all(s, &[base.as_slice(), b"*".as_slice()].concat()).await? {
         let (bucket, window) = text(&name[base.len()..], name)?
@@ -1150,58 +1276,58 @@ async fn usage<S: Server>(
             .and_then(|(b, w)| Some((b, i64::try_from(w.parse::<u64>().ok()?).ok()?)))
             .ok_or_else(|| unread(name, "it is not usage:<bucket>:<window>"))?;
         let fields = hgetall(s, name).await?;
-        let mut head = [None::<i64>; 2];
-        let mut models = BTreeMap::<&str, [i64; 4]>::new();
+        let mut requests: Option<Vec<Cell<'_>>> = None;
+        let mut models = BTreeMap::<&str, Vec<Cell<'_>>>::new();
         for (field, value) in &fields {
             let v = value
                 .parse::<i64>()
-                .map_err(|_| unread(name, "a value is not an integer"))?
-                .max(0);
+                .map_err(|_| unread(name, "a value is not an integer"))?;
             let model = field.strip_prefix("m:").and_then(|r| r.rsplit_once(':'));
             match (field.as_str(), model) {
-                ("requests", _) => head[0] = Some(v),
-                ("billable_requests", _) => head[1] = Some(v),
+                ("requests", _) => {
+                    requests.get_or_insert_with(|| usage_row(window, bucket, ""))[3] = Cell::Int(v);
+                }
+                ("billable_requests", _) => {
+                    requests.get_or_insert_with(|| usage_row(window, bucket, ""))[4] = Cell::Int(v);
+                }
                 (_, Some((model, tier))) => {
-                    let tiers = models.entry(model).or_default();
-                    match tier {
-                        "input" => tiers[0] = v,
-                        "output" => tiers[1] = v,
-                        "cache_read" => tiers[2] = v,
-                        "cache_write" => tiers[3] = v,
-                        _ => {}
+                    let row = models
+                        .entry(model)
+                        .or_insert_with(|| usage_row(window, bucket, model));
+                    match USAGE_TIERS.iter().find(|(named, _)| *named == tier) {
+                        Some((_, at)) => row[*at] = Cell::Int(v),
+                        None => t.ignored += 1,
                     }
                 }
-                _ => {}
+                _ => t.ignored += 1,
             }
         }
-        let read = head.iter().any(Option::is_some);
-        t.headless += u64::from(!read);
-        let mut row = vec![
-            Cell::Int(if read { 0 } else { HEADLESS }),
-            Cell::Text(bucket),
-            Cell::Int(window),
-            Cell::Int(head[0].unwrap_or(0)),
-            Cell::Int(head[1].unwrap_or(0)),
-        ];
-        for (model, [i, o, r, w]) in &models {
-            row.extend([Cell::Text(*model), Cell::Int(0), Cell::Int(0)]);
-            row.extend([Cell::Int(*i), Cell::Int(*o), Cell::Int(*r), Cell::Int(*w)]);
+        for row in requests.iter().chain(models.values()) {
+            legacy_row(s, sink, t, &USAGE, row).await?;
         }
-        let key = [Cell::Text(bucket), Cell::Int(window)];
-        let fold = u64::from(read) + models.len() as u64;
-        emit(s, sink, t, table::USAGE, &key, &row, fold).await?;
     }
     Ok(())
 }
 
-/// METERING rows: each member of a `metering:<bucket>` set whose hash is non-empty, as v1.0.7
-/// `list_metering` reads it. Dangling members and row hashes in no set are ignored.
+/// A `usage_windows` row of `model` (the empty model: the head row) whose counts the hash has not given yet: 0.
+fn usage_row<'a>(window: i64, bucket: &'a str, model: &'a str) -> Vec<Cell<'a>> {
+    let mut row = vec![Cell::Int(window), Cell::Text(bucket), Cell::Text(model)];
+    row.resize(USAGE.names.len(), Cell::Int(0));
+    row
+}
+
+/// The `usage_metering` legacy rows: each member of a `metering:<bucket>` set whose hash is non-empty, as v1.0.7
+/// `list_metering` finds it, its fields under their own names (the reference names), values as stored: a counter
+/// must be an integer and a negative one stays negative; a field the hash does not hold is `''` or 0, as 1.5.5's
+/// read and sqlite's defaults have it. Dangling members, row hashes in no set and fields of no 1.5.5 column are
+/// ignored (1.5.5 never returns them).
 async fn metering<S: Server>(
     s: &mut S,
     root: &[u8],
     sink: &mut Sink<'_>,
     t: &mut Tally,
 ) -> Result<(), Refusal> {
+    head(s, sink, t, &METERING).await?;
     let base = [root, b"metering:".as_slice()].concat();
     let names = scan_all(s, &[base.as_slice(), b"*".as_slice()].concat()).await?;
     let (sets, rows): (Vec<&Vec<u8>>, Vec<&Vec<u8>>) =
@@ -1227,42 +1353,27 @@ async fn metering<S: Server>(
                 t.ignored += 1;
                 continue;
             }
-            let mut words = BTreeMap::<&str, &str>::new();
-            let mut n = [0_i64; 6];
+            let mut row = vec![Cell::Text(bucket)];
+            row.resize(METERING_TEXT, Cell::Text(""));
+            row.resize(METERING.names.len(), Cell::Int(0));
             for (field, value) in &fields {
-                let slot = [
-                    "requests",
-                    "billable_requests",
-                    "tokens_input",
-                    "tokens_output",
-                    "tokens_cache_read",
-                    "tokens_cache_write",
-                ]
-                .iter()
-                .position(|name| *name == field.as_str());
-                match slot {
+                match METERING
+                    .names
+                    .iter()
+                    .position(|name| *name == field.as_str())
+                {
+                    // The bucket is the set's; a hash field of that name, or of no column, is not read.
+                    Some(0) | None => t.ignored += 1,
+                    Some(i) if i < METERING_TEXT => row[i] = Cell::Text(value),
                     Some(i) => {
-                        n[i] = value
+                        let v = value
                             .parse::<i64>()
-                            .map_err(|_| unread(&at, "a counter is not an integer"))?
-                            .max(0);
-                    }
-                    None => {
-                        words.insert(field.as_str(), value.as_str());
+                            .map_err(|_| unread(&at, "a counter is not an integer"))?;
+                        row[i] = Cell::Int(v);
                     }
                 }
             }
-            let word = |name: &str| Cell::Text(words.get(name).copied().unwrap_or(""));
-            let key = [
-                Cell::Text(bucket),
-                word("key_id"),
-                word("provider"),
-                word("model"),
-            ];
-            let mut row = key.to_vec();
-            row.extend([word("key_group_at_use"), word("pricing_version")]);
-            row.extend(n.map(Cell::Int));
-            emit(s, sink, t, table::METERING, &key, &row, 1).await?;
+            legacy_row(s, sink, t, &METERING, &row).await?;
         }
     }
     t.ignored += unread_rows.len() as u64;
@@ -1270,9 +1381,11 @@ async fn metering<S: Server>(
 }
 
 /// The source's own row counts per table, read from `busbar155:*` without the converter (§A4).
-async fn source_rows<S: Server>(s: &mut S) -> Result<[u64; 8], Refusal> {
-    let mut n = [0_u64; 8];
-    n[1] = count(
+async fn source_rows<S: Server>(s: &mut S) -> Result<[u64; TAGS], Refusal> {
+    // The legacy tables (keys, usage, metering) are counted together under R0_ROW, as they are written.
+    let row = usize::from(table::ROW);
+    let mut n = [0_u64; TAGS];
+    n[row] = count(
         s,
         &[b"ZCARD".as_slice(), b"busbar155:keys:byrev".as_slice()],
     )
@@ -1314,7 +1427,7 @@ async fn source_rows<S: Server>(s: &mut S) -> Result<[u64; 8], Refusal> {
                 }
             }
         }
-        n[5] += head + models.len() as u64;
+        n[row] += head + models.len() as u64;
     }
     for set in &scan_all(s, b"busbar155:metering:*").await? {
         if set["busbar155:metering:".len()..].contains(&b':') {
@@ -1333,7 +1446,7 @@ async fn source_rows<S: Server>(s: &mut S) -> Result<[u64; 8], Refusal> {
         for batch in rows.chunks(PAGE) {
             let mut exists: Vec<&[u8]> = vec![b"EXISTS".as_slice()];
             exists.extend(batch.iter().map(Vec::as_slice));
-            n[6] += count(s, &exists).await?;
+            n[row] += count(s, &exists).await?;
         }
     }
     n[7] = count(s, &[b"ZCARD".as_slice(), b"busbar155:audit".as_slice()]).await?;
@@ -1631,6 +1744,50 @@ pub(crate) async fn preflight<S: Server>(s: &mut S) -> Result<Tally, Refusal> {
             return Ok(t);
         }
         start += PAGE;
+    }
+}
+
+/// Whether the keyspace holds a `busbar:*` key that no store of the dataset under `prefix` wrote: anything but the
+/// marker, the poison's stubs (each holding the sentinel) and the dataset's own records, namespace indexes, slot
+/// rows and (so a receipt-era dataset reaches its explained refusal) receipts. Walked a page at a time: nothing is
+/// kept, and no other client waits behind it.
+pub(crate) async fn foreign<S: Server>(s: &mut S, prefix: &[u8]) -> Result<bool, Refusal> {
+    let mut cursor = b"0".to_vec();
+    loop {
+        let (next, keys) = page(
+            s,
+            &[b"SCAN".as_slice()],
+            &cursor,
+            &[
+                b"MATCH".as_slice(),
+                b"busbar:*".as_slice(),
+                b"COUNT".as_slice(),
+                b"1000".as_slice(),
+            ],
+        )
+        .await?;
+        for key in &keys {
+            let family = key.strip_prefix(prefix).and_then(|rest| rest.get(..2));
+            if matches!(family, Some(b"r:" | b"i:" | b"s:" | b"o:")) || key.as_slice() == META {
+                continue;
+            }
+            if !STUBS.contains(&key.as_slice()) {
+                return Ok(true);
+            }
+            let args: [&[u8]; 2] = [b"GET", key];
+            match s.call(&args).await {
+                // A stub gone since the page was read is no key at all.
+                Ok(Value::Nil) => {}
+                Ok(Value::Data(value)) if value == SENTINEL => {}
+                Ok(_) => return Ok(true),
+                Err(fail) if fail.text.starts_with("WRONGTYPE") => return Ok(true),
+                Err(fail) => return Err(store("GET")(fail)),
+            }
+        }
+        if next == b"0" {
+            return Ok(false);
+        }
+        cursor = next;
     }
 }
 

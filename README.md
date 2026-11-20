@@ -24,9 +24,8 @@ governance store, packaged as a droppable `cdylib`. Build it, drop the
 resulting `.so`/`.dylib`/`.dll` into the engine's plugins folder, and set
 `store: { module: valkey, settings: { url: "redis://..." } }`; the engine
 loads it in-process at boot. One
-Valkey behind a fleet of busbar nodes means shared virtual keys, credentials,
-usage ledgers, metering, and audit across the fleet — the multi-node story a single-file
-SQLite store cannot offer.
+Valkey behind a fleet of busbar nodes means every record core commits is shared
+across the fleet — the multi-node story a single-file store cannot offer.
 
 Use a standalone or replicated Valkey endpoint. Valkey Cluster is unsupported: the store's
 multi-key transactions and scripts span keys without a shared cluster hash tag.
@@ -71,42 +70,11 @@ explicitly in production; do not assume they move together.
 
 ### Upgrading an existing database
 
-Stop older busbar nodes before opening this build on the existing Valkey. The connect step upgrades the namespace in place,
-once, and writes the `busbar:schema` marker last, so a crash mid-upgrade re-runs the step on the
-next connect (two nodes upgrading at once land in the same place).
-
-- **Schema v6** (the plugin released with busbar 1.5.5): upgrades directly to **v9**.
-  The upgrade scrubs revoked credential secrets and preserves historical metering attribution.
-  It also handles typed task, task-event, demotion, spent-approval and retired-slot data from
-  later development schemas; those rows are not evidence of released 1.5.5 features.
-  A conflicting task-event position keeps its source key for an operator. Other `busbar:mcp:*`
-  keys are neither migrated nor removed. Ambiguous destinations or missing indexed rows refuse
-  migration without guessing.
-- **Schema v7:** upgrades to **v9** by converting quantity aggregates from whole units to exact
-  micro-units. The same conversion runs after the v6 upgrade steps. Each quantity is multiplied
-  by 1,000,000; request and billable-request counters remain unscaled. All quantity conversions
-  and the v9 marker update are atomic, so reopening cannot scale the same namespace twice.
-  Whole-unit quantities above 170,141,183,460,469,231,731,687,303,715,884 or invalid stored quantities refuse conversion
-  without changing any quantity. Earlier v6 migration steps may already have completed; back up
-  the namespace before upgrading.
-- **Schema v8:** validates existing micro-unit quantities and advances the marker to **v9**
-  atomically, without scaling them again.
-- **Schema v9:** current; nonnegative quantity mantissas through `i128::MAX` at scale 6.
-- **Older than v6, or keys with no marker:** refused without changing the namespace. If the marker
-  was lost, restore only the original schema version verified from a backup or deployment record.
-  Never guess an older marker: marking an already migrated v8 or v9 namespace as v6 or v7 would multiply
-  its micro-unit quantities again. If the original version cannot be established, restore a
-  verified backup before opening the store.
-- **Newer than this build:** refused. Run a build of that version or later.
-
-Metering rows preserve their recorded historical attribution through v7. Previously combined history cannot be reconstructed. Each hash rename and index update is atomic and repeatable after a lost reply; the schema marker advances only after all rows have moved. Keep older nodes stopped throughout the upgrade and subsequent operation.
-
-Single-use token redemption reads server TIME inside its atomic script. Caller `now` cannot expire
-or reclaim a receipt. A candidate expires only after its absolute second; cleanup is scheduled at
-the first second after that boundary. Grants beyond the existing TTL cap remain without TTL.
-Schema v7 repairs surviving older receipts, including imported v6 approvals, before admitting new
-operations. Receipts already deleted by an older writer's early TTL cannot be reconstructed. Drain
-older nodes before upgrade. Generic multi-use token checks retain their separate policy. Reserved ticket preflight reads a terminal record with the exact signed deadline against the store clock and never spends the token. The reserved kernel `ticket` record kind stores an absolute deadline in `ts`; its age cleanup is capped at the same store clock. Other record kinds keep their existing retention policy.
+Stop every older busbar node before opening this build on the existing Valkey. The first open converts
+a busbar 1.5.5 keyspace in place (see [The store's own upgrade](#the-stores-own-upgrade) below) and writes
+its marker last, so a crash mid-upgrade re-runs the step on the next open (two nodes upgrading at once land
+in the same place). A keyspace this build already converted costs one read. A keyspace written by a newer
+store is refused; run a build of that version or later.
 
 The server must run `maxmemory-policy noeviction`; the connect step refuses to start otherwise.
 
@@ -117,32 +85,11 @@ exports it (`export!`), and a busbar build can LINK `&PLUGIN` as a row. Both run
 
 The store is a driver: it keeps neutral records in Valkey, one key per record under `busbar:v4:{<dataset>}:r:<namespace>:<key>` (hex components), and one hash of slot rows per writer under `busbar:v4:{<dataset>}:s:<writer>`. Each op is one script (`src/v4/*.lua`), one atomic native transaction: `commit.lua` is STORE-TRANSACTIONS §2.5 M1 (bind to the dataset, the slot row with its replay, STALE and OPID_CONFLICT, the fences, the time guard, the predicates, one MSET, the generation bump of every mutated namespace). Core owns every domain record, the fences, the retries and the readback; the store knows no writer, epoch, closure or upgrade of its own.
 
-The v6 → v7 upgrade deletes what the deleted store slots kept: on the first connect of a v6
-namespace it removes the money keys (`busbar:cap:*`, `busbar:slice:*`, `busbar:open:*`,
-`busbar:slices`, `busbar:epoch`), the journal (`busbar:journal:*`) and the sessions
-(`busbar:session:*`, `busbar:sessions:*`) with `SCAN` and `UNLINK`, and the `busbar:op:*` dedupe
-hashes of the deleted slots. The dedupe hash of a kept slot is untouched, so a retry across the
-upgrade still answers its original. A namespace newer than the build is refused.
-
-The same v7 upgrade clears secret material and resets the secret form on previously revoked credentials,
-preserving their revocation time and reason. Each repair advances the credential revision so hydrated
-caches observe it. Clean revoked rows and live credentials remain unchanged; concurrent slot remints
-are reread before a repair can commit. Retire older writers before upgrading: an already-connected
-older node could otherwise write the old revoked form again.
-
-
 - **Multi-node deployments**: a fleet of busbar nodes sharing one Valkey
-  instance share virtual keys, credentials, token usage ledgers, and metering/audit rows — the store is the durability layer
-  behind the engine's in-memory enforcement counters (boot-hydrate +
-  periodic write-behind flush), not a request-hot-path dependency.
-- **Fleet-honest accrual**: `add_usage_batch` and `add_metering_batch` are
-  atomic server-side scripts that validate every cell, apply them all and
-  record the op under its `op_id`, so a replay applies nothing; N nodes each flushing their own
-  delta-since-last sum to the true fleet total (an absolute `put_usage`
-  overwrite would be last-writer-wins across nodes). Request and billable-request counters remain
-  unscaled `u64` values and saturate at `u64::MAX`. Quantities use exact decimal arithmetic with
-  nonnegative `i128` totals: positive overflow refuses the whole batch, and ordinary usage
-  refunds floor at zero. Corrections conditionally replace the exact observed state.
+  instance shares every record core commits through the store kind — the
+  store is the durability layer behind core, not a request-hot-path dependency.
+- **Opaque records**: the store keeps namespaces of opaque keys and values and
+  never decodes one; what a record means, its retention and its money are core's.
 
 This crate (`busbar-store-valkey-plugin`) is intentionally a thin
 adapter: all the Valkey schema/serialization logic — and the `open`
@@ -187,7 +134,9 @@ The URL's password is held in a wiping buffer and written once, into the `AUTH` 
 
 `open` is the migration, on every load path (boot, reload, admin install): it converts the settings bag, then a
 1.5.5 keyspace (detect, ephemeral guard, server fit, lease, preflight, the recoverable-credential gate
-`migrate_admit`, poison, move, convert into the R0 import namespace, verify both ways, record), then binds to the
+`migrate_admit`, poison, move, copy every 1.5.5 key, field for field and with no meaning attached, as an opaque
+legacy row (table, then cells) into the import namespace for core's migration to interpret, verify both ways,
+record), then binds to the
 dataset its marker names. Current data costs one read. Data written by a newer store is refused R_VERSION; a
 pre-release 1.6.0 format (physical version 1 or 2) is refused with an explanation. A live 1.5.5 writer, or a peer
 holding the lease, is refused R_CONFLICT or waited on, and nothing is written.
@@ -278,7 +227,7 @@ in an in-process cache.
 The live-Valkey coverage is gated on the `VALKEY_URL` environment
 variable: it skips cleanly when unset locally (no server needed for a
 default `cargo test`), but under CI (`CI` set) a missing `VALKEY_URL` is
-a **hard failure**, never a silent skip. Some durable MCP cases require the URL even locally.
+a **hard failure**, never a silent skip.
 Destructive namespace tests run in both the normal suite and CI's `--ignored` pass.
 Their private databases are protected for the complete fixture lifetime by endpoint-and-database
 file locks shared across test binaries and nextest processes. They flush before use and on drop,

@@ -1,6 +1,5 @@
 -- Every helper below is read-only. A script writes only once its verdict is decided.
 local zero = string.rep(string.char(0), 8)
-local one = string.char(1) .. string.rep(string.char(0), 7)
 local function cmp(a,b)
     for i=8,1,-1 do
         local x,y=string.byte(a,i),string.byte(b,i)
@@ -14,39 +13,31 @@ local function inc(a)
     if carry~=0 then return nil end
     return table.concat(t)
 end
-local function dec64(s)
-    if not string.match(s,'^%d+$') then return nil end
-    local t={}
-    for i=1,8 do
-        local q,r={},0
-        for j=1,#s do local n=r*10+tonumber(string.sub(s,j,j)); q[j]=tostring(math.floor(n/256)); r=n%256 end
-        t[i]=string.char(r); s=string.gsub(table.concat(q),'^0+',''); if s=='' then s='0' end
-    end
-    if s~='0' then return nil end
-    return table.concat(t)
-end
 local function get(k)
     local kind=redis.call('TYPE',k).ok
     if kind=='none' then return nil end
     if kind~='string' then error('V4_CORRUPT') end
     return redis.call('GET',k)
 end
--- A record is present (its value tagged 1) or absent (no key): format 2 keeps no tombstone.
-local function live(k)
+-- A record as it is stored: its tag (1 = present; format 2 keeps no tombstone), then its value. nil when absent.
+-- The stored bytes are handed on as they are: a script that only tests, compares or returns a record never copies
+-- its value to drop the tag.
+local function stored(k)
     local v=get(k)
-    if not v then return nil end
-    if string.byte(v,1)~=1 then error('V4_CORRUPT') end
-    return string.sub(v,2)
+    if v and string.byte(v,1)~=1 then error('V4_CORRUPT') end
+    return v
 end
 local function generation(k)
-    local v=get(k)
+    local v=stored(k)
     if not v then return nil end
-    if #v~=9 or string.byte(v,1)~=1 or string.sub(v,2)==zero then error('V4_CORRUPT') end
+    if #v~=9 or string.sub(v,2)==zero then error('V4_CORRUPT') end
     return string.sub(v,2)
 end
 local function hex(s)
     return (string.gsub(s,'.',function(c) return string.format('%02x',string.byte(c)) end))
 end
+-- Hex pairs to their bytes (`string.gsub(h,'..',unhex)`): each pair is decoded once per script, then looked up.
+local unhex=setmetatable({},{__index=function(t,s) local c=string.char(tonumber(s,16)); t[s]=c; return c end})
 local function keys(pattern)
     local out,seen,cursor={},{},'0'
     repeat
@@ -69,15 +60,18 @@ local function members(idx,lo,hi,limit)
     if limit then return redis.call('ZRANGEBYLEX',idx,lo,hi,'LIMIT',0,limit) end
     return redis.call('ZRANGEBYLEX',idx,lo,hi)
 end
+-- The server's clock, UTC seconds, LE8.
 local function now()
-    local n=dec64(redis.call('TIME')[1]); if not n then error('V4_CORRUPT') end; return n
+    local n=tonumber(redis.call('TIME')[1]); if not n then error('V4_CORRUPT') end
+    local t={}
+    for i=1,8 do t[i]=string.char(n%256); n=math.floor(n/256) end
+    return table.concat(t)
 end
 local function permits(n,lower,upper)
     return (lower=='' or cmp(n,lower)>=0) and (upper=='' or cmp(n,upper)<0)
 end
-local function frame(s)
-    local n=#s; local t={}
-    for i=1,4 do t[i]=string.char(n%256); n=math.floor(n/256) end
-    if n~=0 then error('V4_RESOURCE') end
-    return table.concat(t)..s
+-- A length, LE32: what precedes each packed value of an answer.
+local function le32(n)
+    if n>=4294967296 then error('V4_RESOURCE') end
+    return string.char(n%256,math.floor(n/256)%256,math.floor(n/65536)%256,math.floor(n/16777216))
 end

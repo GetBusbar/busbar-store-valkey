@@ -9,11 +9,12 @@
 //! builds its own rows and the SDK has no store-side encoder.
 
 use busbar_plugin_abi::store::{
-    self, CELL_BLOB, CELL_INT, CELL_NULL, CELL_TEXT, R0_AUDIT, R0_CREDENTIAL, R0_DENY, R0_KEY,
-    R0_METERING, R0_REVISION, R0_SUMMARY, R0_USAGE,
+    self, CELL_BLOB, CELL_INT, CELL_NULL, CELL_TEXT, R0_AUDIT, R0_CREDENTIAL, R0_DENY, R0_HEAD,
+    R0_KEY, R0_METERING, R0_REVISION, R0_ROW, R0_SUMMARY, R0_USAGE,
 };
 
-/// The R0 table tags.
+/// The R0 table tags. KEY, USAGE and METERING are written by no row of this store: they are the roles its legacy
+/// tables state in their heads (the retired tag each one's 1.5.5 records held).
 pub(crate) mod table {
     use super::*;
     pub(crate) const SUMMARY: u8 = R0_SUMMARY;
@@ -24,10 +25,13 @@ pub(crate) mod table {
     pub(crate) const USAGE: u8 = R0_USAGE;
     pub(crate) const METERING: u8 = R0_METERING;
     pub(crate) const AUDIT: u8 = R0_AUDIT;
+    /// A legacy row: the table id, then the record's cells under its head's names (E01 `R0_ROW`).
+    pub(crate) const ROW: u8 = R0_ROW;
+    /// The head of one legacy table: its role, its key-cell count and its column names (E01 `R0_HEAD`).
+    pub(crate) const HEAD: u8 = R0_HEAD;
+    /// The last tag SUMMARY counts (heads are not counted).
+    pub(crate) const LAST: u8 = R0_ROW;
 }
-
-/// The USAGE row's first cell when its bucket has no 1.5.5 head.
-pub(crate) const HEADLESS: i64 = store::R0_HEADLESS as i64;
 
 /// One cell.
 #[derive(Clone, Copy, PartialEq)]
@@ -88,10 +92,10 @@ pub(crate) fn value(cells: &[Cell<'_>]) -> Vec<u8> {
     out
 }
 
-/// The number of cells in the SUMMARY row: the two formats, three counts for each of tags 1-7, headless, ignored and
-/// the digest.
+/// The number of cells in the SUMMARY row: the two formats, three counts for each of tags 1..=LAST, headless,
+/// ignored and the digest.
 #[cfg(test)]
-pub(crate) const SUMMARY_CELLS: usize = 2 + 3 * 7 + 3;
+pub(crate) const SUMMARY_CELLS: usize = 2 + 3 * table::LAST as usize + 3;
 
 /// A value that is not a run of well-formed cells.
 #[cfg(test)]

@@ -3,6 +3,8 @@
 -- The page is read from the namespace index in key order: the members under the prefix, after the cursor when
 -- continued, one more than the page holds (so a full page knows whether more remain). Every member is a present
 -- record; one that is not is corruption.
+-- The answer packs each row as its key behind its length (LE32), then the record as it is stored (its tag, then
+-- its value) behind its length.
 if get(KEYS[1])~=ARGV[1] then return {'corrupt'} end
 local generation=generation(ARGV[3]) or zero
 if ARGV[4]~='' and ARGV[5]~='1' and generation~=ARGV[4] then return {'stale',generation} end
@@ -14,15 +16,16 @@ local out,bytes,count,last,more={},0,0,'',false
 local maxitems,maxbytes=tonumber(ARGV[7]),tonumber(ARGV[8])
 for _,h in ipairs(members(idx,lo,'('..p..'g',maxitems+1)) do
     if #h%2~=0 or not string.match(h,'^[0-9a-f]*$') then return {'corrupt'} end
-    local v=live(ARGV[9]..h)
+    local v=stored(ARGV[9]..h)
     if v==nil then error('V4_CORRUPT') end
-    local raw=(string.gsub(h,'..',function(s) return string.char(tonumber(s,16)) end))
-    local size=#raw+#v
+    local raw=(string.gsub(h,'..',unhex))
+    local size=#raw+#v-1
     if count>=maxitems or bytes+size>maxbytes then
         if count==0 then return {'refused'} end
         more=true; break
     end
     count=count+1; bytes=bytes+size; last=raw
-    out[#out+1]=frame(raw)..frame(v)
+    local n=#out
+    out[n+1]=le32(#raw); out[n+2]=raw; out[n+3]=le32(#v); out[n+4]=v
 end
 return {'page',generation,table.concat(out),more and last or '',more and '1' or '0'}
