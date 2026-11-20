@@ -14,7 +14,8 @@
 use busbar_plugin_abi::records::core_cfg;
 use busbar_plugin_test::sockets::{Limits, Security, SocketTargets};
 use busbar_plugin_test::store::{run_suite, StoreCase, StoreHarness};
-use busbar_plugin_test::suites::{self, MigrateExpect};
+use busbar_plugin_test::suites::harness::{Accept, InstanceLimits, OpenPurpose};
+use busbar_plugin_test::suites::{self, MigrateCase, MigrateExpect};
 use busbar_plugin_test::FakeNeeds;
 use busbar_store_valkey_plugin::PLUGIN;
 use std::net::SocketAddr;
@@ -78,14 +79,18 @@ fn the_store_suite_holds_for_this_plugin() {
             .iter()
             .position(|c| *c == case)
             .expect("the suite names only the cases it declares");
-        StoreCase::new(
+        let mut store_case = StoreCase::new(
             format!("native-{case}"),
             ephemeral(&servers[index]).into_bytes(),
-        )
+        );
+        // 1.6 refuses a connection without TLS, loopback included (BUSBAR-3160), unless the instance accepts the
+        // risk in its block; the disposable server speaks plaintext, so each case carries that acceptance.
+        store_case.limits.accept = Accept(Accept::PLAINTEXT);
+        store_case
     });
 }
 
-/// `suites::migrate` over a disposable server: the instances the suite opens are `migrate` and `migrate-again`
+/// `suites::migrate_case` over a disposable server (plaintext accepted, as above): the instances the suite opens are `migrate` and `migrate-again`
 /// (and `migrate-newer` when the settings carry a version key).
 fn migrate_on(server: &Server, bag: &[u8], expect: MigrateExpect<'_>) {
     let mut sockets = targets();
@@ -97,7 +102,16 @@ fn migrate_on(server: &Server, bag: &[u8], expect: MigrateExpect<'_>) {
     let needs = FakeNeeds::new()
         .with_sockets(sockets)
         .expect("the sockets overlap no scripted connection");
-    suites::migrate(&PLUGIN, bag, needs, expect);
+    let limits = InstanceLimits {
+        accept: Accept(Accept::PLAINTEXT),
+        ..InstanceLimits::default()
+    };
+    let case = MigrateCase {
+        bag,
+        purpose: OpenPurpose::ConvertUnstamped,
+        limits,
+    };
+    suites::migrate_case(&PLUGIN, case, needs, expect);
 }
 
 #[test]
