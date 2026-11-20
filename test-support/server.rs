@@ -24,7 +24,7 @@ pub struct Server {
     pub port: u16,
 }
 
-pub fn server_socket_path(directory: &std::path::Path) -> (PathBuf, std::fs::File) {
+fn server_socket_path(directory: &std::path::Path) -> (PathBuf, std::fs::File) {
     // Keep the socket in the assigned fixture directory while avoiding Linux's
     // 108-byte sockaddr_un limit under long CI roots. The parent retains this
     // close-on-exec directory fd across server restarts; children do not inherit it.

@@ -69,23 +69,23 @@ fn initialized(server: Server) -> Live {
     let live = Live { server, store };
     let mut args = Args::new();
     args.bulk(&live.store.marker);
-    args.bulk_fmt(format_args!("{}", Prefix(DATASET)));
-    let answer = live.run(&EVAL_CONNECT, &args);
+    args.bulk(Prefix(DATASET).to_string().as_bytes());
+    let answer = live.run(&EVAL_CONNECT, &mut args);
     assert_eq!(answer[0], b"metadata");
     live
 }
 
 impl Live {
-    fn run(&self, script: &Script, args: &Args) -> Vec<Vec<u8>> {
+    fn run(&self, script: &Script, args: &mut Args) -> Vec<Vec<u8>> {
         self.try_run(script, args).unwrap()
     }
 
-    fn try_run(&self, script: &Script, args: &Args) -> Result<Vec<Vec<u8>>, RedisError> {
+    fn try_run(&self, script: &Script, args: &mut Args) -> Result<Vec<Vec<u8>>, RedisError> {
         run_at(self.server.port, script, args)
     }
 }
 
-fn run_at(port: u16, script: &Script, args: &Args) -> Result<Vec<Vec<u8>>, RedisError> {
+fn run_at(port: u16, script: &Script, args: &mut Args) -> Result<Vec<Vec<u8>>, RedisError> {
     on_native(port, async |c| {
         run_script(c, script, args, |rows| {
             rows.iter().map(|r| r.to_vec()).collect::<Vec<_>>()
@@ -146,8 +146,8 @@ fn on_native<R>(port: u16, f: impl AsyncFnOnce(&mut Conn) -> R) -> R {
 
 impl Live {
     fn read(&self, request: &Reply) -> Reply {
-        let (args, count) = self.store.read_args(request.as_bytes()).unwrap();
-        let rows = self.run(&EVAL_READ, &args);
+        let (mut args, count) = self.store.read_args(request.as_bytes()).unwrap();
+        let rows = self.run(&EVAL_READ, &mut args);
         let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
         let mut out = Reply::new();
         self.store.read_answer(&rows, count, &mut out).unwrap();
@@ -155,8 +155,8 @@ impl Live {
     }
 
     fn scan(&self, request: &Reply) -> Reply {
-        let (args, _) = self.store.scan_args(request.as_bytes()).unwrap();
-        let rows = self.run(&EVAL_SCAN, &args);
+        let mut args = self.store.scan_args(request.as_bytes()).unwrap();
+        let rows = self.run(&EVAL_SCAN, &mut args);
         let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
         let mut out = Reply::new();
         self.store.scan_answer(&rows, &mut out).unwrap();
@@ -166,8 +166,8 @@ impl Live {
     fn commit(&self, cand: &Cand) -> wire::Committed {
         let bytes = cand.encode();
         let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-        let args = self.store.commit_args(bytes.as_bytes(), &fp).unwrap();
-        let rows = self.run(&EVAL_COMMIT, &args);
+        let mut args = self.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+        let rows = self.run(&EVAL_COMMIT, &mut args);
         let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
         let mut out = Reply::new();
         self.store.commit_answer(&rows, &mut out).unwrap();
@@ -180,8 +180,8 @@ impl Live {
     }
 
     fn clock(&self) -> wire::ClockRec {
-        let args = self.store.clock_args(&DATASET).unwrap();
-        let rows = self.run(&EVAL_READ, &args);
+        let mut args = self.store.clock_args(&DATASET).unwrap();
+        let rows = self.run(&EVAL_READ, &mut args);
         let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
         let mut out = Reply::new();
         self.store.clock_answer(&rows, &mut out).unwrap();
@@ -220,6 +220,9 @@ enum M<'a> {
     Range(&'a [u8], u64),
 }
 
+/// One condition of a candidate: its writer, the key it reads and the value it expects (None = absent).
+type Condition<'a> = ([u8; 16], &'a [u8], Option<Vec<u8>>);
+
 /// One candidate: slot, sequence, the three condition and mutation lists.
 struct Cand<'a> {
     writer: [u8; 16],
@@ -227,8 +230,8 @@ struct Cand<'a> {
     slot: u32,
     seq: u64,
     guard: wire::TimeGuard,
-    fences: Vec<([u8; 16], &'a [u8], Option<Vec<u8>>)>,
-    predicates: Vec<([u8; 16], &'a [u8], Option<Vec<u8>>)>,
+    fences: Vec<Condition<'a>>,
+    predicates: Vec<Condition<'a>>,
     mutations: Vec<([u8; 16], M<'a>)>,
     /// A G1 closure of this writer's slot rows.
     closes: Option<[u8; 16]>,
@@ -384,8 +387,11 @@ fn scan_request(
     r
 }
 
+/// The (key, value) rows of a scan page.
+type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
 /// A scan page: its SCAN_DONE, its (key, value) rows and its NEXT.
-fn page(reply: &Reply) -> (wire::ScanDone, Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>) {
+fn page(reply: &Reply) -> (wire::ScanDone, Rows, Option<Vec<u8>>) {
     let mut recs = Records::new(reply.as_bytes());
     let done = recs
         .next_rec()
@@ -436,8 +442,12 @@ fn a_fresh_keyspace_is_initialized_and_a_foreign_key_is_refused() {
     // A second bind to the same marker is the current path: nothing changes.
     let mut args = Args::new();
     args.bulk(&live.store.marker);
-    args.bulk_fmt(format_args!("{}", Prefix(DATASET)));
-    assert_eq!(live.run(&EVAL_CONNECT, &args)[0], b"metadata");
+    args.bulk(Prefix(DATASET).to_string().as_bytes());
+    assert_eq!(
+        live.run(&EVAL_CONNECT, &mut args),
+        vec![b"bound".to_vec(), live.store.marker.to_vec()],
+        "a dataset in service is bound without the script walking its keyspace"
+    );
 
     // A keyspace holding keys no store of this format wrote is never silently adopted.
     let mut foreign = Server::start();
@@ -450,7 +460,84 @@ fn a_fresh_keyspace_is_initialized_and_a_foreign_key_is_refused() {
         store: store(foreign.port, 64 << 20),
         server: foreign,
     };
-    assert_eq!(other.run(&EVAL_CONNECT, &args)[0], b"refused");
+    assert_eq!(other.run(&EVAL_CONNECT, &mut args)[0], b"refused");
+}
+
+#[test]
+fn a_dataset_in_service_is_walked_for_foreign_keys_a_page_at_a_time() {
+    let mut live = live();
+    let applied = live.commit(&Cand::new(0, 1).put(NS, b"k1", b"v1"));
+    assert_eq!(applied.code, wire::COMMIT_APPLIED);
+    let prefix = Prefix(DATASET).to_string();
+    let port = live.server.port;
+    let walk = || {
+        on_native(port, async |c| {
+            crate::migrate::foreign(c, prefix.as_bytes()).await.ok()
+        })
+    };
+    let set = |conn: &mut redis::Connection, key: &str, value: &str| {
+        redis::cmd("SET")
+            .arg(key)
+            .arg(value)
+            .query::<()>(conn)
+            .unwrap();
+    };
+    // More of the dataset's own keys than one page holds, and the poison's stubs.
+    for n in 0..2500_u16 {
+        let key = format!("{prefix}r:{}:{}", Hex(&NS2), Hex(&n.to_le_bytes()));
+        set(&mut live.server.conn, &key, "\u{1}v");
+    }
+    set(&mut live.server.conn, &format!("{prefix}o:receipt"), "x");
+    set(&mut live.server.conn, "busbar:schema", "busbar-1.6");
+    assert_eq!(
+        walk(),
+        Some(false),
+        "the marker, records, indexes, slot rows, receipts and stubs are the store's own"
+    );
+    // Another dataset's record, a stub that does not hold the sentinel, a stub of another type, any other name.
+    let other = format!("{}r:{}:00", Prefix([2; 16]), Hex(&NS));
+    for (key, value) in [
+        (other.as_str(), "\u{1}v"),
+        ("busbar:audit", "busbar-1.5"),
+        ("busbar:other", "x"),
+    ] {
+        set(&mut live.server.conn, key, value);
+        assert_eq!(walk(), Some(true), "{key}");
+        redis::cmd("DEL")
+            .arg(key)
+            .query::<()>(&mut live.server.conn)
+            .unwrap();
+        assert_eq!(walk(), Some(false), "{key} removed");
+    }
+    redis::cmd("RPUSH")
+        .arg("busbar:denylist")
+        .arg("busbar-1.6")
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+    assert_eq!(walk(), Some(true), "a stub that is not a string");
+    // Keys outside `busbar:*` are not the store's concern, as before.
+    redis::cmd("DEL")
+        .arg("busbar:denylist")
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+    set(&mut live.server.conn, "someone:else", "x");
+    assert_eq!(walk(), Some(false));
+}
+
+#[test]
+fn a_full_set_of_known_connections_forgets_one_only_to_admit_a_new_one() {
+    let mut known: BTreeSet<u64> = (0..KNOWN_CONNECTIONS as u64).collect();
+    // An op on a connection already known ends clean: nothing is forgotten.
+    remember(&mut known, 5, true);
+    assert_eq!(known.len(), KNOWN_CONNECTIONS);
+    assert!(known.contains(&0), "connection 0 is still set up");
+    // A new connection takes the oldest one's place.
+    remember(&mut known, 1000, true);
+    assert_eq!(known.len(), KNOWN_CONNECTIONS);
+    assert!(known.contains(&1000) && !known.contains(&0));
+    // One that did not end clean is forgotten.
+    remember(&mut known, 1000, false);
+    assert!(!known.contains(&1000));
 }
 
 #[test]
@@ -560,7 +647,7 @@ fn the_time_guard_is_the_verdict_before_the_predicates_and_a_read_reports_it() {
 
 #[test]
 fn scan_pages_in_key_order_and_stales_a_pinned_generation() {
-    let mut live = live();
+    let live = live();
     for (i, k) in [b"a", b"b", b"c", b"d", b"e"].into_iter().enumerate() {
         live.commit(&Cand::new(0, i as u64 + 1).put(NS, k, k));
     }
@@ -994,8 +1081,8 @@ fn a_dataset_without_the_index_is_indexed_once_at_open() {
 
     let mut args = Args::new();
     args.bulk(&live.store.marker);
-    args.bulk_fmt(format_args!("{}", Prefix(DATASET)));
-    let answer = live.run(&EVAL_CONNECT, &args);
+    args.bulk(Prefix(DATASET).to_string().as_bytes());
+    let answer = live.run(&EVAL_CONNECT, &mut args);
     assert_eq!(answer, vec![b"metadata".to_vec(), indexed.to_vec()]);
     let marker: Vec<u8> = redis::cmd("GET")
         .arg(META)
@@ -1033,7 +1120,10 @@ fn a_dataset_without_the_index_is_indexed_once_at_open() {
 
     // Idempotent: a second open binds to the upgraded marker and writes nothing.
     let before: u64 = redis::cmd("DBSIZE").query(&mut live.server.conn).unwrap();
-    assert_eq!(live.run(&EVAL_CONNECT, &args), answer);
+    assert_eq!(
+        live.run(&EVAL_CONNECT, &mut args),
+        vec![b"bound".to_vec(), indexed.to_vec()]
+    );
     let after: u64 = redis::cmd("DBSIZE").query(&mut live.server.conn).unwrap();
     assert_eq!(before, after);
 
@@ -1078,10 +1168,17 @@ fn acl_probe(conn: &mut redis::Connection, command: &str, args: &[String], allow
             "prerequisite {command} must be permitted"
         );
     } else {
-        let error = answer.expect_err("the intended native write must be denied");
+        // `ACL DRYRUN` states a denial as a text reply (Valkey, Redis 7: "User default has no permissions to
+        // run the 'del' command"); a server that raises it instead answers an error. Either is the denial;
+        // "OK" is not.
+        let denial = match answer {
+            Ok(text) => text,
+            Err(error) => error.to_string(),
+        };
+        assert_ne!(denial, "OK", "the intended native write must be denied");
         assert!(
-            error.to_string().contains("permission"),
-            "expected ACL denial for {command}: {error}"
+            denial.contains("permission"),
+            "expected ACL denial for {command}: {denial}"
         );
     }
 }
@@ -1157,7 +1254,7 @@ fn commit_with_acl(
 ) {
     let bytes = cand.encode();
     let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-    let args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+    let mut args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
     redis::cmd("ACL")
         .arg("SETUSER")
         .arg("default")
@@ -1176,7 +1273,7 @@ fn commit_with_acl(
         .unwrap();
     assert_eq!(admission, "OK");
     candidate_acl_probes(&mut live.server.conn, cand, denied, last_close);
-    let answer = live.try_run(&EVAL_COMMIT, &args);
+    let answer = live.try_run(&EVAL_COMMIT, &mut args);
     redis::cmd("ACL")
         .arg("SETUSER")
         .arg("default")
@@ -1375,12 +1472,12 @@ fn native_memory_pressure_refuses_before_any_authoritative_write() {
     let candidate = Cand::new(1, 1).put(NS, b"k", b"after");
     let bytes = candidate.encode();
     let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-    let args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+    let mut args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
     redis::cmd("CONFIG")
         .arg(&["SET", "maxmemory-policy", "noeviction", "maxmemory", "1"])
         .query::<()>(&mut live.server.conn)
         .unwrap();
-    let answer = live.try_run(&EVAL_COMMIT, &args);
+    let answer = live.try_run(&EVAL_COMMIT, &mut args);
     redis::cmd("CONFIG")
         .arg(&["SET", "maxmemory", "0"])
         .query::<()>(&mut live.server.conn)
@@ -1556,9 +1653,9 @@ fn concurrent_native_writers_serialize_absent_predicates() {
         candidate.predicates.push((NS, b"winner", None));
         let bytes = candidate.encode();
         let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-        let args = local.commit_args(bytes.as_bytes(), &fp).unwrap();
+        let mut args = local.commit_args(bytes.as_bytes(), &fp).unwrap();
         barrier.wait();
-        let rows = run_at(port, &EVAL_COMMIT, &args).unwrap();
+        let rows = run_at(port, &EVAL_COMMIT, &mut args).unwrap();
         let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
         let mut out = Reply::new();
         local.commit_answer(&rows, &mut out).unwrap();
@@ -1608,7 +1705,7 @@ fn lost_native_commit_response_recovers_original_receipt_after_aof_restart() {
     let candidate = Cand::new(3, 1).put(NS, b"unknown", b"original");
     let bytes = candidate.encode();
     let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-    let args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+    let mut args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let fault_port = listener.local_addr().unwrap().port();
     let server_port = live.server.port;
@@ -1633,7 +1730,7 @@ fn lost_native_commit_response_recovers_original_receipt_after_aof_restart() {
         let _ = forward.join().unwrap();
     });
     assert!(
-        run_at(fault_port, &EVAL_COMMIT, &args).is_err(),
+        run_at(fault_port, &EVAL_COMMIT, &mut args).is_err(),
         "the caller must not see Applied"
     );
     fault.join().unwrap();

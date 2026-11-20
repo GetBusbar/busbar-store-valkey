@@ -9,7 +9,7 @@
 use super::*;
 use crate::fit::{Fail, Reply, Server};
 use crate::resp::Value;
-use busbar_plugin_abi::store::{InfoRec, DUR_EPHEMERAL};
+use busbar_plugin_abi::store::{InfoRec, DUR_EPHEMERAL, IMPORT_NS};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One key's value.
@@ -426,7 +426,7 @@ impl Fake {
                 for (k, is_old) in STUBS.iter().zip(old) {
                     if is_old {
                         let v = self.keys.remove(*k).unwrap();
-                        self.keys.insert(saved(*k), v);
+                        self.keys.insert(saved(k), v);
                     }
                     self.keys.insert(k.to_vec(), Item::Str(SENTINEL.to_vec()));
                 }
@@ -437,13 +437,13 @@ impl Fake {
             }
             b"M" => {
                 for k in rest {
-                    if self.keys.contains_key(*k) && self.keys.contains_key(&saved(*k)) {
+                    if self.keys.contains_key(*k) && self.keys.contains_key(&saved(k)) {
                         return data(format!("LIVE {}", String::from_utf8_lossy(k)));
                     }
                 }
                 for k in rest {
                     if let Some(v) = self.keys.remove(*k) {
-                        self.keys.insert(saved(*k), v);
+                        self.keys.insert(saved(k), v);
                     }
                 }
             }
@@ -610,13 +610,16 @@ fn assert_nothing_written(fake: &Fake) {
     }
 }
 
+/// One unfit server: how it is made unfit, the word its refusal carries and its text.
+type UnfitCase = (fn(&mut Fake), Word, &'static str);
+
 /// (vk8) On the migrate arm a Redis 7 server, a cluster endpoint, a replica, an eviction policy
 /// other than `noeviction`, or AOF off with `durability: local` is refused by `server_fit` with
 /// its arm's text, before `CLIENT SETNAME`: no lease key, nothing written, the keyspace as 1.5.5
 /// left it.
 #[test]
 fn vk8_an_unfit_server_refuses_the_migrate_arm_before_client_setname() {
-    let cases: [(fn(&mut Fake), Word, &str); 5] = [
+    let cases: [UnfitCase; 5] = [
         (
             |f| f.version = "redis_version:7.2.4",
             Word::Unsupported,
@@ -791,7 +794,8 @@ fn rg2_no_recoverable_row_never_asks_the_gate_and_an_unreadable_row_writes_nothi
     assert_eq!(fake.fenced, 0, "no fenced write");
 }
 
-/// (19, 22, 34) A full migration: every table's R0 row is what 1.5.5's own read returns, SUMMARY
+/// (19, 22, 34) A full migration: every core-kind R0 row is what 1.5.5's own read returns and every
+/// legacy record one legacy row as stored (OP-S1..S3, `r0_rows_opaque` holds the full proof), SUMMARY
 /// carries the counts and the digest, the 1.5.5 names hold the sentinels or nothing, the saved
 /// copies are byte-identical to the source, the native marker is written last and the lease is
 /// gone; the report names the store, the arm and the counts, with the idle-client WARN.
@@ -807,9 +811,9 @@ fn a_1_5_5_keyspace_migrates_into_import_with_its_summary_and_report() {
         report.lines(),
         [
             "store busbar-store-valkey: arm migrate",
-            "rows imported of source rows: KEY 2 of 2, CREDENTIAL 2 of 2, REVISION 1 of 1, \
-             DENY 1 of 1, USAGE 4 of 4, METERING 1 of 1, AUDIT 2 of 2",
-            "recoverable credentials 1, usage cells without a head 1, ignored 3",
+            "rows imported of source rows: KEY 0 of 0, CREDENTIAL 2 of 2, REVISION 1 of 1, \
+             DENY 1 of 1, USAGE 0 of 0, METERING 0 of 0, AUDIT 2 of 2, ROW 7 of 7",
+            "recoverable credentials 1, ignored 3",
             "WARN: this server closes clients idle for 300 s, so an idle 1.5.5 cannot be listed; \
              confirm every 1.5.5 instance is stopped",
         ]
@@ -846,15 +850,16 @@ fn a_1_5_5_keyspace_migrates_into_import_with_its_summary_and_report() {
     assert!(!fake.keys.contains_key(LOCK));
     assert_eq!(
         fake.import().len(),
-        2 + 2 + 1 + 1 + 2 + 1 + 2 + 1,
-        "rows and SUMMARY"
+        2 + 1 + 1 + 2 + (2 + 4 + 1) + 3 + 1,
+        "core-kind rows, legacy rows, three legacy heads and SUMMARY"
     );
 
     use crate::cells::{decode, SUMMARY_CELLS};
-    let key = imported(&fake, table::KEY, &[Cell::Text("vk_b")]);
+    let key = imported(&fake, table::ROW, &[Cell::Text("keys"), Cell::Text("vk_b")]);
     assert_eq!(
         decode(&key).unwrap(),
         [
+            Cell::Text("keys"),
             Cell::Text("vk_b"),
             Cell::Text("key vk_b"),
             Cell::Text("team"),
@@ -863,11 +868,11 @@ fn a_1_5_5_keyspace_migrates_into_import_with_its_summary_and_report() {
             Cell::Int(1),
             Cell::Text("binding:vk_b:1"),
             Cell::Int(1_700_000_000),
-            Cell::Int(1_700_000_000),
             Cell::Null,
             Cell::Int(1_700_000_500),
             Cell::Int(3),
-        ]
+        ],
+        "valkey keeps no updated_at: the keys head names none"
     );
     let cred = imported(&fake, table::CREDENTIAL, &[Cell::Text("cred_vk_a_0")]);
     let cred = decode(&cred).unwrap();
@@ -886,46 +891,75 @@ fn a_1_5_5_keyspace_migrates_into_import_with_its_summary_and_report() {
             Cell::Int(0)
         ]
     );
-    let usage = imported(
-        &fake,
-        table::USAGE,
-        &[Cell::Text(BUCKET), Cell::Int(WINDOW)],
-    );
+    let usage = |model: &str| {
+        imported(
+            &fake,
+            table::ROW,
+            &[
+                Cell::Text("usage_windows"),
+                Cell::Int(WINDOW),
+                Cell::Text(BUCKET),
+                Cell::Text(model),
+            ],
+        )
+    };
     assert_eq!(
-        decode(&usage).unwrap(),
+        decode(&usage("")).unwrap()[4..],
         [
-            Cell::Int(0),
-            Cell::Text(BUCKET),
-            Cell::Int(WINDOW),
             Cell::Int(5),
             Cell::Int(4),
-            Cell::Text("claude"),
             Cell::Int(0),
             Cell::Int(0),
             Cell::Int(0),
             Cell::Int(0),
+        ],
+        "the head row holds the request counts"
+    );
+    assert_eq!(
+        decode(&usage("claude")).unwrap()[4..],
+        [
             Cell::Int(0),
             Cell::Int(0),
-            Cell::Text("gpt-4o"),
+            Cell::Int(0),
+            Cell::Int(0),
+            Cell::Int(-3),
+            Cell::Int(0),
+        ],
+        "the negative counter is copied as stored (core reads it as 0)"
+    );
+    assert_eq!(
+        decode(&usage("gpt-4o")).unwrap()[4..],
+        [
             Cell::Int(0),
             Cell::Int(0),
             Cell::Int(100),
             Cell::Int(20),
             Cell::Int(0),
             Cell::Int(0),
-        ],
-        "the negative counter reads as 0, models sorted, per-model requests 0"
+        ]
     );
-    let headless = imported(
-        &fake,
-        table::USAGE,
-        &[Cell::Text("grp:team"), Cell::Int(1_700_000_060)],
+    let headless = |model: &str| {
+        let key = cells::key(
+            table::ROW,
+            &[
+                Cell::Text("usage_windows"),
+                Cell::Int(1_700_000_060),
+                Cell::Text("grp:team"),
+                Cell::Text(model),
+            ],
+        );
+        fake.keys
+            .contains_key(format!("{}{}", plan(true).import, Hex(&key)).as_bytes())
+    };
+    assert!(
+        headless("gpt-4o") && !headless(""),
+        "a bucket with no request field has its model row and no head row"
     );
-    assert_eq!(decode(&headless).unwrap()[0], Cell::Int(HEADLESS));
     let metering = imported(
         &fake,
-        table::METERING,
+        table::ROW,
         &[
+            Cell::Text("usage_metering"),
             Cell::Text("1700000000"),
             Cell::Text("vk_a"),
             Cell::Text("openai"),
@@ -933,7 +967,7 @@ fn a_1_5_5_keyspace_migrates_into_import_with_its_summary_and_report() {
         ],
     );
     assert_eq!(
-        decode(&metering).unwrap()[4..],
+        decode(&metering).unwrap()[5..],
         [
             Cell::Text("team"),
             Cell::Text("v1"),
@@ -957,13 +991,25 @@ fn a_1_5_5_keyspace_migrates_into_import_with_its_summary_and_report() {
         summary[..2],
         [Cell::Int(6), Cell::Int(i64::from(PHYSICAL_VERSION))]
     );
+    for tag in [table::KEY, table::USAGE, table::METERING] {
+        let at = 2 + 3 * (usize::from(tag) - 1);
+        assert_eq!(
+            summary[at..at + 3],
+            [Cell::Int(0), Cell::Int(0), Cell::Int(0)],
+            "no row under a retired tag"
+        );
+    }
     assert_eq!(
-        summary[2 + 3 * 4..2 + 3 * 5],
-        [Cell::Int(4), Cell::Int(2), Cell::Int(0)],
-        "USAGE: 4 source rows, 2 cells, 0 consumed"
+        summary[2 + 3 * 7..2 + 3 * 8],
+        [Cell::Int(7), Cell::Int(7), Cell::Int(0)],
+        "ROW: 7 source rows, 7 legacy rows, 0 consumed"
     );
-    assert_eq!(summary[23..25], [Cell::Int(1), Cell::Int(3)]);
-    assert!(matches!(summary[25], Cell::Blob(d) if d.len() == 32));
+    assert_eq!(
+        summary[26..28],
+        [Cell::Int(0), Cell::Int(3)],
+        "no headless cell (the store groups nothing), 3 ignored"
+    );
+    assert!(matches!(summary[28], Cell::Blob(d) if d.len() == 32));
 }
 
 /// (33) A kill at every step boundary converges: whichever fenced call the process dies at, before
@@ -1243,3 +1289,6 @@ fn import_rows_are_indexed_as_they_are_written() {
     expected.sort();
     assert_eq!(*members, expected);
 }
+
+#[path = "r0_rows_opaque.rs"]
+mod r0_rows_opaque;

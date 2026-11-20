@@ -3,9 +3,9 @@
 -- ARGV: 1 metadata (exact), 2 dataset prefix, 3 slot hash key, 4 fingerprint, 5 slot field ('4294967295' =
 -- self-fenced), 6 sequence LE8, 7 lower, 8 upper (UTC seconds LE8, or '' where absent), 9 generation record
 -- prefix, then: nf, (physical key, expected)*nf for the FENCEs; np, (physical key, expected)*np for the
--- PREDICATEs, expected being '\0' (absent) or '\1'..bytes (exactly); nm, (kind, physical key or prefix, value or
--- exact physical key length, namespace hex)*nm for the MUTATIONs, kind 'put', 'delete', 'range' or 'close'
--- (G1: key is the writer's slot hash, deleted after the MSET).
+-- PREDICATEs, expected being '\0' (absent) or '\1'..bytes (exactly); nm, (kind, physical key or prefix, the value
+-- as it is stored ('\1'..bytes) or the exact physical key length, namespace hex)*nm for the MUTATIONs, kind 'put',
+-- 'delete', 'range' or 'close' (G1: key is the writer's slot hash, deleted after the MSET).
 --
 -- Step 1: bind to the opened dataset. Slot validation precedes any read: a self-fenced send (slot 4294967295)
 -- carries sequence 0 and touches no slot row; a queue slot is canonical decimal below 65536 with a sequence of at
@@ -46,12 +46,16 @@ local function record(verdict,at)
     end
 end
 -- One condition against the pre-mutation state: a record under the generation prefix is read as that
--- namespace's generation counter.
+-- namespace's generation counter. An expected '\1'..bytes is exactly a present record as it is stored.
 local function holds(k,e)
     local old
-    if string.sub(k,1,#ARGV[9])==ARGV[9] then old=generation(k) else old=live(k) end
+    if string.sub(k,1,#ARGV[9])==ARGV[9] then
+        old=generation(k); old=old and string.char(1)..old
+    else
+        old=stored(k)
+    end
     if e==string.char(0) then return old==nil end
-    return old~=nil and e==string.char(1)..old
+    return old==e
 end
 local i=10
 local nf=tonumber(ARGV[i]); i=i+1
@@ -85,16 +89,18 @@ for m=1,nm do
     local kind,k,v,ns=ARGV[i],ARGV[i+1],ARGV[i+2],ARGV[i+3]; i=i+4
     if string.sub(k,1,#ARGV[9])==ARGV[9] then return {'refused'} end
     if kind=='put' then
-        stage(k,string.char(1)..v,live(k)~=nil)
+        -- The value arrives as it is stored (tagged present), so it is never copied to add the tag.
+        if string.byte(v,1)~=1 then return {'refused'} end
+        stage(k,v,stored(k)~=nil)
     elseif kind=='delete' then
-        stage(k,false,live(k)~=nil)
+        stage(k,false,stored(k)~=nil)
     elseif kind=='range' then
         local p=string.sub(k,#base+36); local width=tonumber(v)-#base-35
         for _,h in ipairs(members(base..'i:'..ns,'['..p,'('..p..'g')) do
             if #h%2~=0 or not string.match(h,'^[0-9a-f]*$') then return {'corrupt'} end
             if #h==width then
                 local at=base..'r:'..ns..':'..h
-                if live(at)==nil then error('V4_CORRUPT') end
+                if stored(at)==nil then error('V4_CORRUPT') end
                 stage(at,false,true)
             end
         end

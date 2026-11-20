@@ -88,7 +88,3 @@ impl std::fmt::Display for Hex<'_> {
         Ok(())
     }
 }
-
-/// Lower-case hex of `bytes` (the tests' spelling of a key; the store writes [`Hex`] in place).
-#[cfg(test)]
-pub(crate) use hex::encode as hex;

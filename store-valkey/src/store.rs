@@ -59,9 +59,10 @@ impl Script {
         }
         let unavailable = || RedisError::refused(SCRIPT_UNAVAILABLE);
         let mut load = cmd("SCRIPT");
-        load.arg("LOAD").arg(self.body);
+        load.bulk(b"LOAD");
+        load.bulk(self.body.as_bytes());
         let sha = c
-            .query_in_place(&load, |answer| match answer {
+            .query_in_place(load.encoded()?, |answer| match answer {
                 [sha] => <[u8; SHA_LEN]>::try_from(*sha).ok(),
                 _ => None,
             })
@@ -75,24 +76,24 @@ impl Script {
     }
 }
 
-/// Send `EVALSHA` of `script` over `args` and read the reply in place with `read`. A `NOSCRIPT` answer means
-/// nothing ran: load once more and retry once; a second `NOSCRIPT` is [`SCRIPT_UNAVAILABLE`].
+/// Send `EVALSHA` of `script` over `args` (led in place: the arguments are the command's one buffer) and read
+/// the reply in place with `read`. A `NOSCRIPT` answer means nothing ran: load once more and retry once; a
+/// second `NOSCRIPT` is [`SCRIPT_UNAVAILABLE`].
 pub(crate) async fn run_script<R>(
     c: &mut Conn,
     script: &Script,
-    args: &Args,
+    args: &mut Args,
     read: impl FnOnce(&[&[u8]]) -> R,
 ) -> Result<R, RedisError> {
-    args.check()?;
     let unavailable = || RedisError::refused(SCRIPT_UNAVAILABLE);
     let mut read = Some(read);
     let mut reload = false;
     loop {
         let sha = script.sha(c, reload).await?;
-        let mut command = cmd("EVALSHA");
-        command.arg(&sha[..]).arg(1).arg(META).arg(args);
         match c
-            .query_in_place(&command, |answer| read.take().map(|read| read(answer)))
+            .query_in_place(args.script(&sha, META)?, |answer| {
+                read.take().map(|read| read(answer))
+            })
             .await
         {
             Err(e) if e.is_noscript() => {
@@ -132,9 +133,9 @@ impl std::fmt::Display for Prefix {
     }
 }
 
-/// The length of a record prefix, `<prefix>r:<namespace hex>:`.
-pub(crate) const RECORD_PREFIX_LEN: usize =
-    "busbar:v4:{".len() + 32 + "}:".len() + "r:".len() + 32 + 1;
+/// The length of the dataset's key prefix, and of a record prefix, `<prefix>r:<namespace hex>:`.
+const PREFIX_LEN: usize = "busbar:v4:{".len() + 32 + "}:".len();
+pub(crate) const RECORD_PREFIX_LEN: usize = PREFIX_LEN + "r:".len() + 32 + 1;
 
 pub(crate) fn invalid(text: &'static str) -> Fail {
     Fail::refused_because(refused::R_INVALID, text)
@@ -289,9 +290,26 @@ async fn handshake(target: &Target, c: &mut Conn) -> Result<(), RedisError> {
         c.authenticate(pass, user.as_deref()).await?;
     }
     if target.db != 0 {
-        cmd("SELECT").arg(target.db).exec(c).await?;
+        let mut select = cmd("SELECT");
+        select.num(target.db);
+        c.request(&mut select).await?;
     }
     Ok(())
+}
+
+/// The op on connection `id` ended: one that ended clean is remembered as set up (the oldest forgotten to make room
+/// for a new one), one that did not is forgotten.
+fn remember(known: &mut BTreeSet<u64>, id: u64, clean: bool) {
+    if clean {
+        if !known.contains(&id) {
+            if known.len() >= KNOWN_CONNECTIONS {
+                known.pop_first();
+            }
+            known.insert(id);
+        }
+    } else {
+        known.remove(&id);
+    }
 }
 
 impl ValkeyStore {
@@ -301,18 +319,10 @@ impl ValkeyStore {
     }
 
     /// The op is done with the connection: pooled when it ended clean, closed when it did not.
-    pub(crate) async fn finish(&self, mut c: Conn) {
-        c.settle();
+    pub(crate) async fn finish(&self, c: Conn) {
         let wire = c.into_wire();
         if let Ok(mut known) = self.ready.lock() {
-            if wire.is_clean() {
-                if known.len() >= KNOWN_CONNECTIONS {
-                    known.pop_first();
-                }
-                known.insert(wire.pooled());
-            } else {
-                known.remove(&wire.pooled());
-            }
+            remember(&mut known, wire.pooled(), wire.is_clean());
         }
         wire.close().await;
     }
@@ -334,12 +344,39 @@ impl ValkeyStore {
         }
     }
 
-    fn base(&self) -> Prefix {
-        Prefix(self.info.dataset)
+    /// The dataset's key prefix, `busbar:v4:{<dataset hex>}:`, into the open bulk string.
+    fn base(&self, args: &mut Args) {
+        args.raw(b"busbar:v4:{");
+        args.hex(&self.info.dataset);
+        args.raw(b"}:");
     }
 
-    fn observation(&self, bytes: &[u8]) -> Result<u64, Fail> {
-        seconds(bytes)
+    /// One bulk string: the dataset's key prefix.
+    fn prefix(&self, args: &mut Args) {
+        args.open(PREFIX_LEN);
+        self.base(args);
+        args.close();
+    }
+
+    /// One bulk string: a record's physical address, `<prefix>r:<namespace hex>:<key hex>` (a namespace's record
+    /// prefix where the key is empty), written once, in place.
+    fn address(&self, args: &mut Args, namespace: &[u8; 16], key: &[u8]) {
+        args.open(RECORD_PREFIX_LEN.saturating_add(key.len().saturating_mul(2)));
+        self.base(args);
+        args.raw(b"r:");
+        args.hex(namespace);
+        args.raw(b":");
+        args.hex(key);
+        args.close();
+    }
+
+    /// One bulk string: a writer's slot hash, `<prefix>s:<writer hex>`.
+    fn slots(&self, args: &mut Args, writer: &[u8]) {
+        args.open(PREFIX_LEN + "s:".len() + writer.len().saturating_mul(2));
+        self.base(args);
+        args.raw(b"s:");
+        args.hex(writer);
+        args.close();
     }
 
     /// The `read` request as the script's arguments: the marker, the guard, one physical address per ADDRESS.
@@ -348,8 +385,8 @@ impl ValkeyStore {
         let mut recs = Records::new(req);
         let head = one(&mut recs, wire::tag::READ_HEAD)?.pod::<wire::ReadHead>()?;
         self.bind(head.dataset)?;
-        let base = self.base();
-        let mut args = Args::new();
+        // An address (a prefix, its key in hex, its framing) is within four times its record's bytes.
+        let mut args = Args::sized(req.len().saturating_mul(4));
         args.bulk(&self.marker);
         guard(&mut args, &head.guard)?;
         let mut count = 0;
@@ -358,19 +395,14 @@ impl ValkeyStore {
                 return Err(RecErr::Unknown(rec.tag).into());
             }
             let (address, key) = rec.pod_tail::<wire::AddressRec>()?;
-            args.bulk_fmt(format_args!(
-                "{base}r:{}:{}",
-                Hex(&address.namespace),
-                Hex(key)
-            ));
+            self.address(&mut args, &address.namespace, key);
             count += 1;
         }
-        args.check().map_err(|e| fault(&e, "encode"))?;
         Ok((args, count))
     }
 
     /// The `scan` request as the script's arguments.
-    fn scan_args(&self, req: &[u8]) -> Result<(Args, [u8; 16]), Fail> {
+    fn scan_args(&self, req: &[u8]) -> Result<Args, Fail> {
         self.admit(req)?;
         let mut recs = Records::new(req);
         let head = one(&mut recs, wire::tag::SCAN_HEAD)?.pod::<wire::ScanHead>()?;
@@ -400,38 +432,29 @@ impl ValkeyStore {
                 "a scan needs a nonzero page and, when continued, the generation it started at",
             ));
         }
-        let base = self.base();
         let ns = head.namespace;
         let mut args = Args::new();
         args.bulk(&self.marker);
-        args.bulk_fmt(format_args!("{base}"));
-        args.bulk_fmt(format_args!(
-            "{base}r:{}:{}",
-            Hex(&wire::GENERATION_NS),
-            Hex(&ns)
-        ));
+        self.prefix(&mut args);
+        self.address(&mut args, &wire::GENERATION_NS, &ns);
         let generation = pinned.then(|| head.generation.to_le_bytes());
         args.bulk(generation.as_ref().map_or(&[][..], |v| &v[..]));
         args.bulk(if allow_change { b"1" } else { b"0" });
-        match after {
-            Some(after) => args.bulk_fmt(format_args!("{}", Hex(after))),
-            None => args.bulk(b""),
-        }
-        args.arg(head.max_rows);
-        args.arg(head.max_bytes);
-        args.bulk_fmt(format_args!("{base}r:{}:", Hex(&ns)));
-        args.bulk_fmt(format_args!("{}", Hex(prefix)));
+        args.bulk_hex(after.unwrap_or_default());
+        args.num(head.max_rows);
+        args.num(head.max_bytes);
+        self.address(&mut args, &ns, &[]);
+        args.bulk_hex(prefix);
         args.bulk(if after.is_some() { b"1" } else { b"0" });
-        Ok((args, ns))
+        Ok(args)
     }
 
     /// One FENCE or PREDICATE as its physical address and expected bytes.
     fn condition(&self, args: &mut Args, c: &Cond<'_>) -> Result<(), Fail> {
-        let base = self.base();
-        args.bulk_fmt(format_args!("{base}r:{}:{}", Hex(&c.namespace), Hex(c.key)));
+        self.address(args, &c.namespace, c.key);
         match c.tag {
             wire::PREDICATE_ABSENT => args.bulk(&[0]),
-            wire::PREDICATE_EXACT => args.bulk_parts(&[&[1], c.expected]),
+            wire::PREDICATE_EXACT => present(args, c.expected),
             _ => return Err(RecErr::Size.into()),
         }
         Ok(())
@@ -441,7 +464,8 @@ impl ValkeyStore {
     fn commit_args(&self, req: &[u8], fingerprint: &[u8; 32]) -> Result<Args, Fail> {
         self.admit(req)?;
         let c = slot::try_decode_commit(Records::new(req)).map_err(|e| match e {
-            slot::PrepareErr::Commit(CommitErr::Fault(e)) => Fail::from(e),
+            // A malformed record is the SDK's REFUSED R_INVALID (`From<RecErr>`).
+            slot::PrepareErr::Commit(CommitErr::Fault(_)) => Fail::refused(refused::R_INVALID),
             slot::PrepareErr::Allocation => Fail::failed(failed::F_LIMIT),
             slot::PrepareErr::Commit(CommitErr::Refused) => invalid(
                 "a commit names a slot below 65,536 with a sequence of 1 or more, or the self-fenced \
@@ -455,55 +479,54 @@ impl ValkeyStore {
         }
         // M1 step 1: bind to the opened dataset (the slot fields were validated by the decode).
         self.bind(c.head.id.dataset)?;
-        let base = self.base();
         let (field, seq) = match c.head.slot {
             CommitSlot::Slotted { slot, seq } => (slot, seq),
             CommitSlot::SelfFenced => (wire::SLOT_SELF_FENCED, 0),
         };
-        let mut args = Args::new();
+        // The candidate's own bytes, and a prefix and framing for each address and value in it.
+        let parts = c.head.fences.len() + c.predicates.len() + c.mutations.len();
+        let mut args = Args::sized(req.len().saturating_add(parts.saturating_mul(256)));
         args.bulk(&self.marker);
-        args.bulk_fmt(format_args!("{base}"));
-        args.bulk_fmt(format_args!("{base}s:{}", Hex(&c.head.id.writer)));
+        self.prefix(&mut args);
+        self.slots(&mut args, &c.head.id.writer);
         args.bulk(fingerprint);
         // The slot field is canonical decimal (the script checks it); a self-fenced send names 4294967295.
-        args.arg(field);
+        args.num(field);
         args.bulk(&seq.to_le_bytes());
         guard(&mut args, &c.head.guard)?;
-        args.bulk_fmt(format_args!("{base}r:{}:", Hex(&wire::GENERATION_NS)));
-        args.arg(c.head.fences.len());
+        self.address(&mut args, &wire::GENERATION_NS, &[]);
+        args.num(c.head.fences.len());
         for fence in &c.head.fences {
             self.condition(&mut args, fence)?;
         }
-        args.arg(c.predicates.len());
+        args.num(c.predicates.len());
         for predicate in &c.predicates {
             self.condition(&mut args, predicate)?;
         }
-        args.arg(c.mutations.len());
+        args.num(c.mutations.len());
         for m in &c.mutations {
             self.mutation(&mut args, m)?;
         }
-        args.check().map_err(|e| fault(&e, "encode"))?;
         Ok(args)
     }
 
     fn mutation(&self, args: &mut Args, m: &Mut<'_>) -> Result<(), Fail> {
-        let base = self.base();
-        let ns = m.namespace;
+        let ns = &m.namespace;
         match m.tag {
             wire::MUTATION_PUT => {
                 args.bulk(b"put");
-                args.bulk_fmt(format_args!("{base}r:{}:{}", Hex(&ns), Hex(m.key)));
-                args.bulk(m.value);
+                self.address(args, ns, m.key);
+                present(args, m.value);
             }
             wire::MUTATION_DELETE => {
                 args.bulk(b"delete");
-                args.bulk_fmt(format_args!("{base}r:{}:{}", Hex(&ns), Hex(m.key)));
+                self.address(args, ns, m.key);
                 args.bulk(b"");
             }
-            wire::MUTATION_DELETE_RANGE if ns == wire::SLOT_NS => {
+            wire::MUTATION_DELETE_RANGE if *ns == wire::SLOT_NS => {
                 // G1: the store's per-writer delete of every slot row (the decode guarantees a 16-byte writer).
                 args.bulk(b"close");
-                args.bulk_fmt(format_args!("{base}s:{}", Hex(m.key)));
+                self.slots(args, m.key);
                 args.bulk(b"");
             }
             wire::MUTATION_DELETE_RANGE => {
@@ -513,20 +536,21 @@ impl ValkeyStore {
                     .and_then(|n| n.checked_add(RECORD_PREFIX_LEN))
                     .ok_or_else(|| invalid("a range names a key length no key can have"))?;
                 args.bulk(b"range");
-                args.bulk_fmt(format_args!("{base}r:{}:{}", Hex(&ns), Hex(m.key)));
-                args.arg(bytes);
+                self.address(args, ns, m.key);
+                args.num(bytes);
             }
             _ => return Err(RecErr::Size.into()),
         }
-        args.bulk_fmt(format_args!("{}", Hex(&ns)));
+        args.bulk_hex(ns);
         Ok(())
     }
 
-    /// Run one script on a fresh connection and give the connection back.
+    /// Run one script on a fresh connection and give the connection back. An encoding that failed is refused
+    /// here, before the connection is asked for.
     async fn eval<R>(
         &self,
         script: &Script,
-        args: &Args,
+        args: &mut Args,
         op: &str,
         read: impl FnOnce(&[&[u8]]) -> Result<R, Fail>,
     ) -> Result<R, Fail> {
@@ -538,6 +562,15 @@ impl ValkeyStore {
     }
 }
 
+/// One bulk string: a value as the store holds it, tagged present (1), written once, in place. An EXACT
+/// condition expects the same bytes.
+fn present(args: &mut Args, value: &[u8]) {
+    args.open(value.len().saturating_add(1));
+    args.raw(&[1]);
+    args.raw(value);
+    args.close();
+}
+
 impl ValkeyStore {
     /// `read.lua`'s answer as READ_DONE then one VALUE per address, in request order.
     fn read_answer(&self, rows: &[&[u8]], count: usize, reply: &mut Reply) -> Result<(), Fail> {
@@ -546,7 +579,7 @@ impl ValkeyStore {
             Ok(wire::ReadDone {
                 code,
                 _r: 0,
-                observed_at: self.observation(time)?,
+                observed_at: seconds(time)?,
                 authority,
             })
         };
@@ -559,16 +592,18 @@ impl ValkeyStore {
             }
             [tag, time, bytes] if *tag == b"values" => {
                 reply.put_pod(wire::tag::READ_DONE, &done(wire::READ_VALUES, time)?)?;
+                // One entry per address: the record as it is stored (its tag, then its value) behind its
+                // length; an absent record has none.
                 let mut input: &[u8] = bytes;
                 for _ in 0..count {
-                    match take(&mut input, 1)?[0] {
-                        0 => {
+                    match framed(&mut input)? {
+                        [] => {
                             reply.put_pod(wire::tag::VALUE, &wire::ValueRec { found: 0, _r: 0 })?
                         }
-                        1 => reply.put_pod_tail(
+                        [1, value @ ..] => reply.put_pod_tail(
                             wire::tag::VALUE,
                             &wire::ValueRec { found: 1, _r: 0 },
-                            framed(&mut input)?,
+                            value,
                         )?,
                         _ => return Err(corrupt()),
                     }
@@ -605,13 +640,19 @@ impl ValkeyStore {
                 )?;
                 let mut input: &[u8] = bytes;
                 let mut row = busbar_plugin_abi::secure::SecureVec::new();
+                // One row: its key behind its length, then the record as it is stored (its tag, then its value)
+                // behind its length.
                 while !input.is_empty() {
                     let key = framed(&mut input)?;
-                    let value = framed(&mut input)?;
+                    let [1, value @ ..] = framed(&mut input)? else {
+                        return Err(corrupt());
+                    };
                     slot::write_row(reply, &mut row, key, value).map_err(|e| match e {
-                        slot::RowErr::Full(e) => Fail::from(e),
+                        // A full reply is the SDK's FAILED F_LIMIT (`From<Full>`), as is a row that cannot be allocated.
+                        slot::RowErr::Full(_) | slot::RowErr::Allocation => {
+                            Fail::failed(failed::F_LIMIT)
+                        }
                         slot::RowErr::Size => corrupt(),
-                        slot::RowErr::Allocation => Fail::failed(failed::F_LIMIT),
                     })?;
                 }
                 if more {
@@ -659,7 +700,7 @@ impl ValkeyStore {
                 wire::Committed {
                     code,
                     _r: 0,
-                    observed_at: self.observation(time).map_err(|_| {
+                    observed_at: seconds(time).map_err(|_| {
                         unavailable("valkey commit: an answer with no readable time")
                     })?,
                     authority,
@@ -715,9 +756,9 @@ impl ValkeyStore {
 
 impl Store for ValkeyStore {
     async fn read(&self, _h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
-        let (args, count) = req.with(|bytes| self.read_args(bytes))?;
+        let (mut args, count) = req.with(|bytes| self.read_args(bytes))?;
         let mut reply = Reply::new();
-        self.eval(&EVAL_READ, &args, "read", |rows| {
+        self.eval(&EVAL_READ, &mut args, "read", |rows| {
             self.read_answer(rows, count, &mut reply)
         })
         .await?;
@@ -725,9 +766,9 @@ impl Store for ValkeyStore {
     }
 
     async fn scan(&self, _h: &'static Host, req: ChainBytes) -> Result<Reply, Fail> {
-        let (args, _ns) = req.with(|bytes| self.scan_args(bytes))?;
+        let mut args = req.with(|bytes| self.scan_args(bytes))?;
         let mut reply = Reply::new();
-        self.eval(&EVAL_SCAN, &args, "scan", |rows| {
+        self.eval(&EVAL_SCAN, &mut args, "scan", |rows| {
             self.scan_answer(rows, &mut reply)
         })
         .await?;
@@ -735,9 +776,9 @@ impl Store for ValkeyStore {
     }
 
     async fn commit(&self, h: &'static Host, cand: ChainBytes) -> Result<Reply, Fail> {
-        let args = cand.with(|bytes| self.commit_request(h, bytes))?;
+        let mut args = cand.with(|bytes| self.commit_request(h, bytes))?;
         let mut reply = Reply::new();
-        self.eval(&EVAL_COMMIT, &args, "commit", |rows| {
+        self.eval(&EVAL_COMMIT, &mut args, "commit", |rows| {
             self.commit_answer(rows, &mut reply)
         })
         .await?;
@@ -745,9 +786,9 @@ impl Store for ValkeyStore {
     }
 
     async fn clock(&self, _h: &'static Host, dataset: ChainBytes) -> Result<Reply, Fail> {
-        let args = dataset.with(|bytes| self.clock_args(bytes))?;
+        let mut args = dataset.with(|bytes| self.clock_args(bytes))?;
         let mut reply = Reply::new();
-        self.eval(&EVAL_READ, &args, "clock", |rows| {
+        self.eval(&EVAL_READ, &mut args, "clock", |rows| {
             self.clock_answer(rows, &mut reply)
         })
         .await?;

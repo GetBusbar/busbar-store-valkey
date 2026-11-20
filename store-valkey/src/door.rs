@@ -24,7 +24,7 @@ use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::need::{egress, need_flag};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{settled, Full, Out};
-use busbar_plugin_abi::{store as wire, Store};
+use busbar_plugin_abi::store as wire;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
@@ -164,16 +164,31 @@ impl ValkeyStore {
         })?;
         let mut args = Args::new();
         args.bulk(&marker);
-        args.bulk_fmt(format_args!("{}", Prefix(proposed.dataset)));
-        let decoded = run_script(c, &EVAL_CONNECT, &args, |answer| match answer {
-            [tag, bytes] if *tag == b"metadata" => {
-                <[u8; meta::ENCODED_SIZE]>::try_from(*bytes).ok()
+        args.bulk(Prefix(proposed.dataset).to_string().as_bytes());
+        let foreign = || invalid("the keyspace holds data the valkey store did not write");
+        let (decoded, checked) = run_script(c, &EVAL_CONNECT, &mut args, |answer| match answer {
+            [tag, bytes] if *tag == b"metadata" || *tag == b"bound" => {
+                let marker = <[u8; meta::ENCODED_SIZE]>::try_from(*bytes).ok()?;
+                Some((marker, *tag == b"metadata"))
             }
             _ => None,
         })
         .await
         .map_err(|e| fault(&e, "open"))?
-        .ok_or_else(|| invalid("the keyspace holds data the valkey store did not write"))?;
+        .ok_or_else(foreign)?;
+        // A dataset already in service was only bound: its keyspace is walked here, a page at a time, never in
+        // one script that holds every other node's commits behind it.
+        if !checked {
+            let mut dataset = [0; 16];
+            dataset.copy_from_slice(&decoded[8..24]);
+            let prefix = Prefix(dataset).to_string();
+            if migrate::foreign(c, prefix.as_bytes())
+                .await
+                .map_err(|r| refusal(&r))?
+            {
+                return Err(foreign());
+            }
+        }
         let mut info = meta::decode(&decoded).ok_or_else(corrupt)?;
         if info.physical_version == RECEIPT_ERA_VERSION {
             return Err(Fail::refused_because(

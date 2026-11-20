@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE CONNECTION'S BYTES: one host connection (`need::Conn`, scoped to the chain that opened it) and the
-//! buffer its replies arrive in, plus the wiping buffer a command is encoded into. The store holds no socket and
+//! buffer its replies arrive in. The store holds no socket and
 //! no TLS stack: the host dials, secures, pools and times out every connection (IF §6.1, §13); this module only
 //! writes and reads through the Need steps.
 //!
@@ -12,7 +12,6 @@
 use busbar_plugin_abi::need::need::{self, NeedErr};
 use busbar_plugin_abi::secure::SecureVec;
 use std::fmt;
-use zeroize::Zeroize;
 
 /// The most one READ step is asked for (the host clamps it to its own bound).
 const READ_MAX: u32 = 64 * 1024;
@@ -67,8 +66,6 @@ impl WireError {
     }
 }
 
-/// The connection of one op: the host's `Conn` and the bytes read so far and not yet consumed. A connection the
-/// op could not prove clean is discarded, so the host never pools it for the next op.
 /// What the bytes travel over: the host's connection, or (tests only) a socket to a disposable server.
 enum Io {
     Host(need::Conn),
@@ -76,6 +73,8 @@ enum Io {
     Socket(busbar_plugin_test::sockets::SocketSession),
 }
 
+/// The connection of one op: the host's `Conn` and the bytes read so far and not yet consumed. A connection the
+/// op could not prove clean is discarded, so the host never pools it for the next op.
 pub(crate) struct Wire {
     conn: Option<Io>,
     /// Bytes read from the server, not yet consumed by a reply.
@@ -119,7 +118,7 @@ impl Wire {
     /// Not kept for the next op: the host closes it instead of pooling it.
     pub(crate) fn discard(&mut self) {
         self.clean = false;
-        self.input.zeroize();
+        self.input.clear();
     }
 
     /// A command ends with no retained response bytes; unexpected trailing input prevents pooling.

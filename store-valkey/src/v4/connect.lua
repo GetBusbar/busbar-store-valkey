@@ -1,4 +1,6 @@
 -- KEYS[1] metadata; ARGV[1] proposed exact metadata, ARGV[2] dataset prefix.
+-- Answers {'metadata', marker} when this script itself checked the whole keyspace (a fresh one it initialized, a
+-- format-1 dataset it indexed), {'bound', marker} when it only read the marker, {'refused'} otherwise.
 -- The store's own upgrade (src/migrate.rs) has already run: a 1.5.5 keyspace is converted and the marker written,
 -- or the keyspace is fresh. This script only binds to the dataset the marker names, or initializes a fresh one.
 -- Marker format 2 is the indexed dataset (common.lua's namespace index, no tombstones). A format-1 dataset of the
@@ -12,6 +14,14 @@ local existing=get(KEYS[1])
 if existing then
     local format=string.sub(existing,1,8)
     if #existing~=64 or (format~=indexed and format~=unindexed) then return {'refused'} end
+    -- An indexed dataset, and one of another physical version (refused by the open), only binds here: this script
+    -- never walks a keyspace that is already in service, which would hold every other node's commits behind it
+    -- for as long as the keyspace is large. The open looks for keys no store of this dataset wrote itself, a page
+    -- at a time (src/migrate.rs `foreign`), with the same refusal.
+    if format==indexed or string.sub(existing,57,60)~=string.sub(ARGV[1],57,60) then
+        return {'bound',existing}
+    end
+    -- A format-1 dataset of this physical version, once: checked and indexed in this one atomic step.
     local prefix='busbar:v4:{'..hex(string.sub(existing,9,24))..'}:'
     -- The poison's stubs under 1.5.5's names (src/migrate.rs), each holding the sentinel.
     local stubs={['busbar:schema']=true,['busbar:revision']=true,['busbar:denylist']=true,['busbar:audit']=true}
@@ -23,10 +33,6 @@ if existing then
         local stub=stubs[k] and redis.call('TYPE',k).ok=='string' and redis.call('GET',k)=='busbar-1.6'
         if k~=KEYS[1] and not stub and family~=prefix..'r:' and family~=prefix..'i:' and family~=prefix..'s:'
             and family~=prefix..'o:' then return {'refused'} end
-    end
-    -- Only a dataset of the physical version this store reads is upgraded; any other is refused by the open.
-    if format==indexed or string.sub(existing,57,60)~=string.sub(ARGV[1],57,60) then
-        return {'metadata',existing}
     end
     for _,k in ipairs(all) do
         if string.sub(k,1,#prefix+2)==prefix..'i:' then redis.call('DEL',k) end
