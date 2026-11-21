@@ -29,7 +29,6 @@ fn a_canonical_bag_is_a_fixed_point() {
 #[test]
 fn a_1_5_5_bag_gains_durability_local_and_the_default_budget() {
     let s = ok(r#"{"url":"redis://127.0.0.1:6379/0"}"#);
-    assert!(s.local);
     assert_eq!(s.budget, 67_108_864);
     assert_eq!(
         canonical(&s),
@@ -221,4 +220,127 @@ fn a_current_bag_asking_for_ephemeral_is_refused_with_the_stores_own_reason() {
         "{text}"
     );
     assert!(text.contains("module: memory"), "{text}");
+}
+
+/// DES-store-zeroizing-residual F-1 (busbar#463): the URL password leaves no copy in memory once
+/// the settled bag drops: not in the bag's JSON reading (an escaped URL included), not in the URL's
+/// parsing, not in the canonical bag a 1.5.5 one is converted to.
+#[test]
+fn the_url_password_leaves_no_copy_after_settle() {
+    use busbar_plugin_test::canary_scan::WipeProof;
+    let bags: [(&[u8], &[u8]); 2] = [
+        (
+            br#"{"url":"redis://u:"#,
+            br#"@cache.internal:6379/0","durability":"local","input_budget":4096}"#,
+        ),
+        (
+            br#"{"connect_timeout_ms":250,"url":"rediss:\/\/u:"#,
+            br#"@cache.internal:6380\/0","license_key":"x"}"#,
+        ),
+    ];
+    for (head, tail) in bags {
+        let proof = WipeProof::text();
+        {
+            let password = proof.text_payload();
+            let mut bag = busbar_plugin_abi::secure::SecureVec::new();
+            bag.extend_from_slice(head);
+            bag.extend_from_slice(password.as_bytes());
+            bag.extend_from_slice(tail);
+            drop(password);
+            let s = settle(&bag).expect("the bag settles");
+            assert!(s.target.auth.is_some());
+        }
+        proof.assert_absent("valkey settings URL password");
+    }
+}
+
+/// busbar#463: the canonical bag is written byte for byte as serde_json wrote it (key order, spacing,
+/// every string escape), so the converted CONFIG core stores back is unchanged.
+#[test]
+fn the_canonical_bag_is_written_as_serde_json_wrote_it() {
+    let url = "redis://u:p\"q\\r\u{1}\u{1f}\u{8}\u{c}\n\r\t\u{e9}\u{7f}@h:6379/0";
+    for durability in [None, Some("ephemeral")] {
+        let mut bag = serde_json::Map::new();
+        bag.insert("url".to_owned(), serde_json::Value::from(url));
+        if let Some(d) = durability {
+            bag.insert("durability".to_owned(), serde_json::Value::from(d));
+        }
+        let bytes = serde_json::to_vec(&serde_json::Value::Object(bag)).unwrap();
+        let s = settle(&bytes).unwrap_or_else(|e| panic!("{}", e.text()));
+        let want = serde_json::to_vec(&serde_json::json!({
+            "url": url,
+            "durability": "local",
+            "input_budget": 67_108_864u64,
+        }))
+        .unwrap();
+        assert_eq!(s.canonical.as_deref(), Some(&want[..]));
+    }
+}
+
+/// busbar#463: the bag's own reader refuses as malformed exactly the documents the serde_json
+/// reading refused, and decodes every escape of a member name and of the URL.
+#[test]
+fn the_bag_reader_refuses_exactly_what_serde_json_refused() {
+    let nested = |n: usize| {
+        format!(
+            r#"{{"url":"redis://h","x":{}{}}}"#,
+            "[".repeat(n),
+            "]".repeat(n)
+        )
+        .into_bytes()
+    };
+    let mut docs: Vec<Vec<u8>> = [
+        r#"{"url":"redis://h"}"#,
+        " \t\r\n{\"url\":\"redis://h\"} \n",
+        r#"{"url":"redis://h",}"#,
+        r#"{"url":"redis://h"} x"#,
+        r#"{"url":"redis://h"}{}"#,
+        r#"{"url":"redis://h","s":"a\qb"}"#,
+        r#"{"url":"redis://h","s":"\ud800"}"#,
+        r#"{"url":"redis://h","s":"\udc00"}"#,
+        r#"{"url":"redis://h","s":"\ud800\u0041"}"#,
+        r#"{"url":"redis://h","s":"\ud83d\ude00"}"#,
+        r#"{"url":"redis://h","s":"\u00G0"}"#,
+        "{\"url\":\"redis://h\",\"s\":\"a\tb\"}",
+        r#"{"url":"redis://h","n":01}"#,
+        r#"{"url":"redis://h","n":-}"#,
+        r#"{"url":"redis://h","n":1.}"#,
+        r#"{"url":"redis://h","n":1e}"#,
+        r#"{"url":"redis://h","n":.5}"#,
+        r#"{"url":"redis://h","n":-0.5E+10}"#,
+        r#"{"url":"redis://h","t":tru}"#,
+        r#"{"url":"redis://h","a":[1,2,]}"#,
+        r#"{"url":"redis://h" "b":1}"#,
+        r#"{"url":"redis://h","o":{"k":}}"#,
+        r#"{"url":"redis://h","o":{"k":1,"k":[true,false,null,"s",{}]}}"#,
+        r#"{"\u0075rl":"redis:\/\/h"}"#,
+        r#"{url:"redis://h"}"#,
+        "nope",
+        "[1]",
+        "\"s\"",
+        "7",
+        "null",
+        "true",
+    ]
+    .iter()
+    .map(|doc| doc.as_bytes().to_vec())
+    .collect();
+    docs.push(b"{\"url\":\"redis://h\",\"s\":\"\xff\"}".to_vec());
+    docs.push(b"\xef\xbb\xbf{\"url\":\"redis://h\"}".to_vec());
+    docs.push(nested(126));
+    docs.push(nested(127));
+    for doc in docs {
+        let theirs = serde_json::from_slice::<serde_json::Value>(&doc).is_ok();
+        let ours = settle(&doc).map_or_else(|e| !e.text().ends_with("not valid JSON"), |_| true);
+        assert_eq!(ours, theirs, "{}", String::from_utf8_lossy(&doc));
+    }
+    let s = ok(
+        r#" { "\u0075rl" : "redis:\/\/u:p\u00e9\ud83d\ude00\"\\@h\/0" , "p\u006f\u006fl" : [1, {"a": null}] } "#,
+    );
+    let (_, pass) = s.target.auth.as_ref().expect("AUTH configured");
+    assert_eq!(pass.as_slice(), "p\u{e9}\u{1F600}\"\\".as_bytes());
+    assert!(s
+        .removed
+        .iter()
+        .any(|l| l == "removed settings.pool: the valkey store never used this setting"));
 }

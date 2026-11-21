@@ -231,7 +231,7 @@ pub struct ValkeyStore {
     /// The marker's exact bytes: every script binds to them (M1 step 1).
     pub(crate) marker: [u8; meta::ENCODED_SIZE],
     /// The canonical bag `open` converted an older one to, and the core fragments it held.
-    pub(crate) canonical: Option<Vec<u8>>,
+    pub(crate) canonical: Option<busbar_plugin_abi::secure::SecureVec>,
     pub(crate) core_cfg: Vec<(u32, &'static str, Vec<u8>)>,
     /// Pooled-connection ids whose AUTH and SELECT already ran (IF §6.1 round 19: the plugin keeps what the
     /// server tied to a pooled socket, keyed by the id the host answers).
