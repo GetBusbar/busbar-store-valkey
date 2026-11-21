@@ -48,17 +48,19 @@ fn address(server: &Server) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], server.port))
 }
 
-/// An ephemeral bag over the server: no data step, no AOF requirement.
-fn ephemeral(server: &Server) -> String {
+/// A current bag over a durable server (the AOF `durability: local` requires). `durability: ephemeral` cannot be
+/// suite-tested: core refuses an instance whose `info` answers ephemeral when the static describe facts do not
+/// carry FB_EPHEMERAL, which this store's do not.
+fn current(server: &Server) -> String {
     format!(
-        r#"{{"url":"redis://127.0.0.1:{}","durability":"ephemeral","input_budget":67108864}}"#,
+        r#"{{"url":"redis://127.0.0.1:{}","durability":"local","input_budget":67108864}}"#,
         server.port
     )
 }
 
 #[test]
 fn the_store_suite_holds_for_this_plugin() {
-    let servers: Vec<Server> = CASES.iter().map(|_| Server::start()).collect();
+    let servers: Vec<Server> = CASES.iter().map(|_| Server::durable()).collect();
     let mut sockets = targets();
     for (case, server) in CASES.iter().zip(&servers) {
         // The disposable servers are explicitly plaintext; this is no TLS fallback.
@@ -81,7 +83,7 @@ fn the_store_suite_holds_for_this_plugin() {
             .expect("the suite names only the cases it declares");
         let mut store_case = StoreCase::new(
             format!("native-{case}"),
-            ephemeral(&servers[index]).into_bytes(),
+            current(&servers[index]).into_bytes(),
         );
         // 1.6 refuses a connection without TLS, loopback included (BUSBAR-3160), unless the instance accepts the
         // risk in its block; the disposable server speaks plaintext, so each case carries that acceptance.
@@ -116,10 +118,10 @@ fn migrate_on(server: &Server, bag: &[u8], expect: MigrateExpect<'_>) {
 
 #[test]
 fn a_canonical_bag_is_a_fixed_point() {
-    let server = Server::start();
+    let server = Server::durable();
     migrate_on(
         &server,
-        ephemeral(&server).as_bytes(),
+        current(&server).as_bytes(),
         MigrateExpect::Settled {
             config: None,
             core_cfg: &[],
