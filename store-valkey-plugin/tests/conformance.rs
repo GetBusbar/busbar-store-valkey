@@ -11,9 +11,10 @@
 //! loopback socket targets (`FakeNeeds::with_sockets`), the same real host I/O the store's own native tests use.
 //! The store suite needs one empty dataset per case, so each case gets its own server.
 
+use busbar_plugin_abi::fail::refused;
 use busbar_plugin_abi::records::core_cfg;
 use busbar_plugin_test::sockets::{Limits, Security, SocketTargets};
-use busbar_plugin_test::store::{run_suite, StoreCase, StoreHarness};
+use busbar_plugin_test::store::{run_suite, OpenError, StoreCase, StoreHarness};
 use busbar_plugin_test::suites::harness::{Accept, InstanceLimits, OpenPurpose};
 use busbar_plugin_test::suites::{self, MigrateCase, MigrateExpect};
 use busbar_plugin_test::FakeNeeds;
@@ -48,9 +49,9 @@ fn address(server: &Server) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], server.port))
 }
 
-/// A current bag over a durable server (the AOF `durability: local` requires). `durability: ephemeral` cannot be
-/// suite-tested: core refuses an instance whose `info` answers ephemeral when the static describe facts do not
-/// carry FB_EPHEMERAL, which this store's do not.
+/// A current bag over a durable server (the AOF `durability: local` requires). The store is durable only: its
+/// static describe facts never carry FB_EPHEMERAL, so an ephemeral bag is refused by the store itself
+/// (`an_ephemeral_bag_is_refused_by_the_store_with_its_own_reason`).
 fn current(server: &Server) -> String {
     format!(
         r#"{{"url":"redis://127.0.0.1:{}","durability":"local","input_budget":67108864}}"#,
@@ -149,4 +150,56 @@ fn a_1_5_5_bag_gains_durability_and_loses_the_connect_timeout_to_core() {
             core_cfg: &[(core_cfg::LIMITS, "", br#"{"connect_timeout_ms":250}"#)],
         },
     );
+}
+
+/// The store's own refusal of a bag (`check` or `open`): REFUSED CONFIG carrying the store's text.
+fn refused_config(result: Result<(), OpenError>, step: &str) -> String {
+    match result {
+        Err(OpenError::Config { code, text, .. }) if code == refused::R_CONFIG => text,
+        Err(other) => {
+            panic!("{step}: an ephemeral bag must be refused CONFIG by the store, got {other:?}")
+        }
+        Ok(()) => {
+            panic!("{step}: an ephemeral bag was accepted by a store that is never ephemeral")
+        }
+    }
+}
+
+/// NO-SKIP-VALKEY-EPHEMERAL (C-STORE-INFO, round 12): the store's static describe facts never carry
+/// FB_EPHEMERAL (it is a durable store, and an FB_EPHEMERAL image is core's absent-store default), so a current
+/// bag asking for `durability: ephemeral` is refused by the store itself at `check` and at `open`, with its own
+/// reason and the store to use instead, never opened into core's "info durability disagrees with its describe
+/// facts". The server is the durable one, so no server-fit refusal can stand in for it.
+#[test]
+fn an_ephemeral_bag_is_refused_by_the_store_with_its_own_reason() {
+    let server = Server::durable();
+    let mut sockets = targets();
+    sockets
+        .allow("ephemeral", address(&server), Security::Plaintext)
+        .expect("the disposable server is a loopback target");
+    let needs = FakeNeeds::new()
+        .with_sockets(sockets)
+        .expect("the sockets overlap no scripted connection");
+    let host = StoreHarness::admit(&PLUGIN, needs).expect("the Store image admits");
+    let bag = format!(
+        r#"{{"url":"redis://127.0.0.1:{}","durability":"ephemeral","input_budget":67108864}}"#,
+        server.port
+    );
+    let mut case = StoreCase::new("ephemeral", bag.into_bytes());
+    case.limits.accept = Accept(Accept::PLAINTEXT);
+    for (step, result) in [
+        ("check", host.check(&case)),
+        ("open", host.open(&case).map(drop)),
+    ] {
+        let text = refused_config(result, step);
+        assert!(
+            text.contains("durability `ephemeral` is not supported"),
+            "{step}: {text}"
+        );
+        assert!(text.contains("module: memory"), "{step}: {text}");
+        assert!(
+            !text.contains("disagrees with its describe facts"),
+            "{step}: {text}"
+        );
+    }
 }

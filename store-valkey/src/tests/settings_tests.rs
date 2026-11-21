@@ -209,3 +209,16 @@ fn the_schema_covers_every_shape_open_accepts() {
     let none: serde_json::Value = serde_json::json!({});
     assert!(!validator.is_valid(&none));
 }
+
+/// NO-SKIP-VALKEY-EPHEMERAL: this store's static describe facts never carry `FB_EPHEMERAL` (it is a durable
+/// store, and an ephemeral image is core's absent-store default), so a current bag asking for `ephemeral` is
+/// refused here with the store's own reason, never opened into core's describe-facts disagreement.
+#[test]
+fn a_current_bag_asking_for_ephemeral_is_refused_with_the_stores_own_reason() {
+    let text = err(r#"{"url":"redis://h","durability":"ephemeral","input_budget":4096}"#);
+    assert!(
+        text.contains("durability `ephemeral` is not supported"),
+        "{text}"
+    );
+    assert!(text.contains("module: memory"), "{text}");
+}
