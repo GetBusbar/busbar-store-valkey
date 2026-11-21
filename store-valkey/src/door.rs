@@ -59,7 +59,6 @@ impl Open for ValkeyStore {
     async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
         let Settled {
             target,
-            local,
             budget,
             canonical,
             core_cfg,
@@ -77,11 +76,10 @@ impl Open for ValkeyStore {
         };
         let ready = Mutex::new(BTreeSet::new());
         let mut c = dial(&target, &ready, budget).await?;
-        let opened = Self::upgrade(h, &mut c, &target, local, &proposed).await;
+        let opened = Self::upgrade(h, &mut c, &target, &proposed).await;
         let store = match opened {
             Ok((info, marker)) => Ok(ValkeyStore {
                 target,
-                local,
                 budget,
                 info,
                 marker,
@@ -138,12 +136,13 @@ impl ValkeyStore {
         h: &'static Host,
         c: &mut Conn,
         target: &Target,
-        local: bool,
         proposed: &wire::InfoRec,
     ) -> Result<(wire::InfoRec, [u8; meta::ENCODED_SIZE]), Fail> {
         let marker = meta::persisted(proposed).ok_or_else(corrupt)?;
+        // Always `local`: the store is durable only (settings refuses `ephemeral`; describe never states
+        // FB_EPHEMERAL), so the 1.5.5 data step and the server fit always hold the AOF requirement.
         let plan = migrate::Plan {
-            local,
+            local: true,
             db: target.db,
             meta: marker.to_vec(),
             import: format!("{}r:{}:", Prefix(proposed.dataset), Hex(&wire::IMPORT_NS)),
@@ -158,7 +157,7 @@ impl ValkeyStore {
                 h.log(busbar_plugin_abi::host::level::INFO, &line);
             }
         }
-        server_fit(c, local).await.map_err(|unfit| match unfit {
+        server_fit(c, true).await.map_err(|unfit| match unfit {
             Unfit::Inspect(text) => unavailable(text),
             other => Fail::refused_because(refused::R_CONFIG, other.text()),
         })?;
@@ -209,11 +208,8 @@ impl ValkeyStore {
         if !meta::indexed(&decoded) {
             return Err(corrupt());
         }
-        info.durability = if local {
-            wire::DUR_LOCAL
-        } else {
-            wire::DUR_EPHEMERAL
-        };
+        // C-STORE-INFO round 12: DUR_LOCAL, never DUR_EPHEMERAL, matching the describe facts (no FB_EPHEMERAL).
+        info.durability = wire::DUR_LOCAL;
         Ok((info, decoded))
     }
 }

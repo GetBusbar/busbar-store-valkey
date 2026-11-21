@@ -20,18 +20,15 @@ fn canonical(s: &Settled) -> serde_json::Value {
 
 #[test]
 fn a_canonical_bag_is_a_fixed_point() {
-    let s =
-        ok(r#"{"url":"redis://127.0.0.1:6379/0","durability":"ephemeral","input_budget":4096}"#);
+    let s = ok(r#"{"url":"redis://127.0.0.1:6379/0","durability":"local","input_budget":4096}"#);
     assert!(s.canonical.is_none());
     assert!(s.core_cfg.is_empty() && s.removed.is_empty());
-    assert!(!s.local);
     assert_eq!(s.budget, 4096);
 }
 
 #[test]
 fn a_1_5_5_bag_gains_durability_local_and_the_default_budget() {
     let s = ok(r#"{"url":"redis://127.0.0.1:6379/0"}"#);
-    assert!(s.local);
     assert_eq!(s.budget, 67_108_864);
     assert_eq!(
         canonical(&s),
@@ -79,12 +76,13 @@ fn a_connect_timeout_1_5_5_ignored_is_dropped_with_a_line() {
 
 #[test]
 fn a_1_5_5_durability_is_replaced_by_local() {
+    // 1.5.5 ignored the key and used the store as durable.
     let s = ok(r#"{"url":"redis://h","durability":"ephemeral"}"#);
-    assert!(
-        s.local,
-        "1.5.5 ignored the key and used the store as durable"
-    );
     assert_eq!(canonical(&s)["durability"], "local");
+    assert!(s
+        .removed
+        .iter()
+        .any(|l| l.starts_with("replaced settings.durability with local")));
 }
 
 #[test]
@@ -108,7 +106,7 @@ fn a_current_bag_is_read_as_written_and_a_bad_one_is_refused() {
     );
     assert!(
         err(r#"{"url":"redis://h","input_budget":4096,"durability":7}"#)
-            .contains("`durability` must be local or ephemeral, got a number")
+            .contains("`durability` must be local, got a number")
     );
     // A current bag without a durability states `local` back.
     let s = ok(r#"{"url":"redis://h","input_budget":4096}"#);
@@ -200,7 +198,8 @@ fn the_schema_covers_every_shape_open_accepts() {
     for bag in [
         r#"{"url":"redis://h"}"#,
         r#"{"url":"redis://h","connect_timeout_ms":"never a number"}"#,
-        r#"{"url":"redis://h","durability":"ephemeral","input_budget":4096}"#,
+        r#"{"url":"redis://h","durability":"local","input_budget":4096}"#,
+        r#"{"url":"redis://h","durability":"ephemeral"}"#,
         r#"{"url":"redis://h","license_key":"x","urll":1}"#,
     ] {
         let value: serde_json::Value = serde_json::from_str(bag).unwrap();
@@ -208,6 +207,19 @@ fn the_schema_covers_every_shape_open_accepts() {
     }
     let none: serde_json::Value = serde_json::json!({});
     assert!(!validator.is_valid(&none));
+}
+
+/// NO-SKIP-VALKEY-EPHEMERAL: this store's static describe facts never carry `FB_EPHEMERAL` (it is a durable
+/// store, and an ephemeral image is core's absent-store default), so a current bag asking for `ephemeral` is
+/// refused here with the store's own reason, never opened into core's describe-facts disagreement.
+#[test]
+fn a_current_bag_asking_for_ephemeral_is_refused_with_the_stores_own_reason() {
+    let text = err(r#"{"url":"redis://h","durability":"ephemeral","input_budget":4096}"#);
+    assert!(
+        text.contains("durability `ephemeral` is not supported"),
+        "{text}"
+    );
+    assert!(text.contains("module: memory"), "{text}");
 }
 
 /// DES-store-zeroizing-residual F-1 (busbar#463): the URL password leaves no copy in memory once

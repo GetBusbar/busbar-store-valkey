@@ -11,7 +11,7 @@
     },
     "durability": {
       "type": "string",
-      "description": "local (the default) requires verified healthy AOF, appendfsync always and no fsync suppression; ephemeral makes no crash-durable acknowledgement claim. A 1.5.5 bag has none: `open` states `local` back."
+      "description": "local (the default and the only value a current bag accepts) requires verified healthy AOF, appendfsync always and no fsync suppression. The store is durable only: ephemeral is refused (use the memory store). A 1.5.5 bag has none, or one 1.5.5 ignored: `open` states `local` back."
     },
     "input_budget": {
       "type": "integer",

@@ -30,7 +30,9 @@ busbar-plugin-abi = { workspace = true }
 
 [dev-dependencies]
 # The conformance suites (IF §14) and the R131 scan: the only busbar dev-dependency (rule 1b).
-busbar-plugin-test = { workspace = true }
+busbar-plugin-test = { workspace = true, features = ["target-sockets", "test-seal"] }
+# The disposable server (`test-support/server.rs`) readies itself with the upstream client (tests only).
+redis = { workspace = true }
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_PLUGIN_CDYLIB"]

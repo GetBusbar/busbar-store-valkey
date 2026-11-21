@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE SETTINGS BAG, and its conversion (ABI-MIN3-INTERFACE §7.2 round 31; MIGRATE-ON-BOOT r41 §A4 valkey).
-//! Called from `open` and `check` on every load path. 1.6 reads `url`, `durability` (`local` or `ephemeral`)
+//! Called from `open` and `check` on every load path. 1.6 reads `url`, `durability` (`local`, the only one)
 //! and `input_budget`; a 1.5.x bag held `url` and maybe `connect_timeout_ms` and ignored every other key.
 //!
 //! The conversion: `url` is kept as written (core maps it back to the operator's reference); `connect_timeout_ms`
@@ -35,8 +35,6 @@ const BAD: &str = "invalid valkey plugin config";
 pub(crate) struct Settled {
     /// What the store dials.
     pub(crate) target: Target,
-    /// `durability: local` (else `ephemeral`).
-    pub(crate) local: bool,
     /// The most request or reply bytes one entry holds.
     pub(crate) budget: usize,
     /// The canonical bag, when the bag held anything the store converts; `None` = the bag was canonical.
@@ -555,15 +553,23 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
     };
     let written = object.get("durability");
     let durability = match (current, written.map(|d| (d.kind, d.text()))) {
-        (true, Some((_, Some(d)))) if d == "local" || d == "ephemeral" => d,
+        (true, Some((_, Some(d)))) if d == "local" => d,
+        // The store is durable only: its static describe facts never carry FB_EPHEMERAL (an FB_EPHEMERAL image is
+        // core's absent-store default), so an instance answering DUR_EPHEMERAL could never open.
+        (true, Some((_, Some(d)))) if d == "ephemeral" => {
+            return Err(config(format!(
+                "{BAD}: durability `ephemeral` is not supported: the valkey store is durable (`local`); \
+                 for state lost on restart use the memory store (`store: {{module: memory}}`)"
+            )))
+        }
         (true, Some((_, Some(d)))) if d == "quorum" => {
             return Err(config(format!(
-                "{BAD}: durability `quorum` is not supported (accepted: local, ephemeral)"
+                "{BAD}: durability `quorum` is not supported (accepted: local)"
             )))
         }
         (true, Some((kind, _))) => {
             return Err(config(format!(
-                "{BAD}: `durability` must be local or ephemeral, got {}",
+                "{BAD}: `durability` must be local, got {}",
                 kind_of(kind)
             )))
         }
@@ -600,7 +606,6 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
     let canonical = changed.then(|| canonical_bag(&url, &durability, budget));
     Ok(Settled {
         target,
-        local: durability == "local",
         budget: usize::try_from(budget).unwrap_or(usize::MAX),
         canonical,
         core_cfg: core,
