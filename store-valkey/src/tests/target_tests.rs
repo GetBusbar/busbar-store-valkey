@@ -330,3 +330,47 @@ fn the_auth_password_is_held_by_the_sdk_secure_vec() {
         Some("Password is not valid UTF-8 string")
     );
 }
+
+// Q24 (DES-store-zeroizing-residual T4(e), busbar#463): the scan's positive control needs freed pages
+// to stay mapped, as on the shipped allocator.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// A URL `head` + the canary text + `tail`, built in a wiping buffer so the test holds no copy of
+/// the canary of its own.
+fn planted(
+    proof: &busbar_plugin_test::canary_scan::WipeProof,
+    head: &[u8],
+    tail: &[u8],
+) -> SecureVec {
+    let password = proof.text_payload();
+    let mut out = SecureVec::new();
+    out.extend_from_slice(head);
+    out.extend_from_slice(password.as_bytes());
+    out.extend_from_slice(tail);
+    out
+}
+
+/// DES-store-zeroizing-residual T4(e), F-1 (busbar#463): the AUTH password of a URL leaves no copy in
+/// memory once the parsed target drops, on the userinfo path and on the unix `?pass=` path.
+#[test]
+fn the_url_password_leaves_no_copy_after_parse_target() {
+    use busbar_plugin_test::canary_scan::WipeProof;
+    let urls: [(&[u8], &[u8]); 3] = [
+        (b"rediss://u:", b"@cache.internal:6380/0"),
+        (b"redis://:", b"@[::1]/2?protocol=resp3"),
+        (b"valkey+unix:///run/v.sock?db=1&user=al&pass=", b""),
+    ];
+    for (head, tail) in urls {
+        let proof = WipeProof::text();
+        {
+            let url = planted(&proof, head, tail);
+            let target =
+                parse_target(std::str::from_utf8(&url).expect("ASCII")).expect("the URL parses");
+            let (_, pass) = target.auth.as_ref().expect("AUTH configured");
+            assert!(!pass.is_empty());
+        }
+        proof.assert_absent("valkey URL password");
+    }
+}

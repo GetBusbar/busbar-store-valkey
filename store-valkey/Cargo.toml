@@ -46,3 +46,8 @@ tokio = { workspace = true, features = ["rt"] }
 # The live-script tests spawn a disposable valkey-server (`test-support/server.rs`) and read what landed in
 # it INDEPENDENTLY of the store, with the upstream RESP client (tests only; never in the shipped image).
 redis = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Q24 (DES-store-zeroizing-residual T4(e), busbar#463) proves freed-byte wiping with the shipped allocator and
+# both scanner controls.
+tikv-jemallocator = { workspace = true }
