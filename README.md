@@ -120,7 +120,7 @@ config, mirroring how the Postgres store plugin receives its libpq URL:
 | Setting | Required | Default | Notes |
 |---|---|---|---|
 | `url` | yes | none | A `redis://` or `rediss://` (TLS) connection string (`valkey://` / `valkeys://` read the same): `[user[:password]@]host[:port][/db]`, or a unix-socket URL (`unix://`, `redis+unix://`, `valkey+unix://` `/path?db=N&user=U&pass=P`). The operator may write it as a secret reference; the store always sees the resolved string. The store states what it dials (`rediss://`, `valkeys://`: verified TLS; `redis://`, `valkey://`, the unix forms: no TLS) and busbar judges it like any endpoint of its class: the store has no loopback, unix or plaintext rule of its own. 1.5.5's `#insecure` is refused, never converted (BUSBAR-3143): remove it, then put the server's CA under `advanced.tls.trust_anchors`, pin its key under `advanced.tls.destinations` with `verify: pin`, or accept the risk with the instance's `insecure_transport: { accept: unverified_tls, reason: "..." }` (TRANSPORT-SECURITY-POLICY). |
-| `durability` | no | `local` | `local` requires a server with healthy AOF, `appendfsync always` and no fsync suppression, and the store answers `DUR_LOCAL`; `ephemeral` makes no crash-durable claim. A 1.5.5 bag has none: the store states `local` back. |
+| `durability` | no | `local` | `local` requires a server with healthy AOF, `appendfsync always` and no fsync suppression, and the store answers `DUR_LOCAL`; `local` is the only value a current bag accepts: the store is durable only (its describe facts never state `FB_EPHEMERAL`), so `ephemeral` is refused CONFIG; for state lost on restart use the memory store (`store: {module: memory}`). A 1.5.5 bag has none, or one 1.5.5 ignored: the store states `local` back. |
 | `input_budget` | no | `67108864` | The most request or reply bytes one entry holds. |
 
 `connect_timeout_ms`, a 1.5.x setting, is moved by the store's own `open` to busbar's per-instance limits
@@ -133,7 +133,7 @@ The URL's password is held in a wiping buffer and written once, into the `AUTH` 
 ## The store's own upgrade
 
 `open` is the migration, on every load path (boot, reload, admin install): it converts the settings bag, then a
-1.5.5 keyspace (detect, ephemeral guard, server fit, lease, preflight, the recoverable-credential gate
+1.5.5 keyspace (detect, server fit, lease, preflight, the recoverable-credential gate
 `migrate_admit`, poison, move, copy every 1.5.5 key, field for field and with no meaning attached, as an opaque
 legacy row (table, then cells) into the import namespace for core's migration to interpret, verify both ways,
 record), then binds to the

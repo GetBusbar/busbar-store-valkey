@@ -224,7 +224,6 @@ fn framed<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], Fail> {
 /// One instance: its target, the dataset its marker names and the connections it has already set up.
 pub struct ValkeyStore {
     pub(crate) target: Target,
-    pub(crate) local: bool,
     /// The most request or reply bytes one entry holds.
     pub(crate) budget: usize,
     /// The opened dataset's facts (`info`).
@@ -243,7 +242,6 @@ impl std::fmt::Debug for ValkeyStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ValkeyStore")
             .field("target", &self.target)
-            .field("local", &self.local)
             .finish_non_exhaustive()
     }
 }

@@ -44,7 +44,6 @@ fn store(port: u16, budget: usize) -> ValkeyStore {
     };
     ValkeyStore {
         target: crate::target::parse_target(&format!("redis://127.0.0.1:{port}")).unwrap(),
-        local: false,
         budget,
         info,
         marker: meta::persisted(&info).unwrap(),
