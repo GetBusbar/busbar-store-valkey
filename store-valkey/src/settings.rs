@@ -15,10 +15,12 @@
 //!
 //! Off the request path: it runs once per `check` or `open`.
 
+use std::collections::BTreeMap;
+
 use crate::target::{parse_target, Target};
 use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::records::core_cfg;
-use serde_json::{Map, Value};
+use busbar_plugin_abi::secure::SecureVec;
 
 /// The JSON Schema of the settings bag: every shape `open` accepts (round 31).
 pub(crate) const SCHEMA: &str = include_str!("v4/settings.schema.json");
@@ -38,7 +40,8 @@ pub(crate) struct Settled {
     /// The most request or reply bytes one entry holds.
     pub(crate) budget: usize,
     /// The canonical bag, when the bag held anything the store converts; `None` = the bag was canonical.
-    pub(crate) canonical: Option<Vec<u8>>,
+    /// It carries the URL (and its password), so it is wiped when dropped.
+    pub(crate) canonical: Option<SecureVec>,
     /// The core config fragments the older bag held: (section, name, value JSON).
     pub(crate) core_cfg: Vec<(u32, &'static str, Vec<u8>)>,
     /// One line per converted or dropped key (its name, never its value).
@@ -49,15 +52,421 @@ fn config(text: String) -> Fail {
     Fail::refused_because(refused::R_CONFIG, text)
 }
 
-fn kind_of(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "a boolean",
-        Value::Number(_) => "a number",
-        Value::String(_) => "a string",
-        Value::Array(_) => "an array",
-        Value::Object(_) => "an object",
+/// Containers a bag may nest: the recursion limit of the serde_json reading the bag had (128
+/// counted down, refused at zero, so 127 levels).
+const DEPTH: usize = 128;
+
+/// The bag is not one JSON document.
+struct Malformed;
+
+/// A JSON value's kind.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Null,
+    Bool,
+    Number,
+    String,
+    Array,
+    Object,
+}
+
+fn kind_of(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Null => "null",
+        Kind::Bool => "a boolean",
+        Kind::Number => "a number",
+        Kind::String => "a string",
+        Kind::Array => "an array",
+        Kind::Object => "an object",
     }
+}
+
+/// One checked member value, borrowed from the bag: a string's raw text between its quotes (escapes
+/// not decoded), any other value's whole text.
+#[derive(Clone, Copy)]
+struct Raw<'a> {
+    kind: Kind,
+    text: &'a [u8],
+}
+
+impl Raw<'_> {
+    /// A number that reads as a u64 (serde_json's `as_u64` over its arbitrary-precision text).
+    fn as_u64(&self) -> Option<u64> {
+        if self.kind != Kind::Number {
+            return None;
+        }
+        std::str::from_utf8(self.text).ok()?.parse().ok()
+    }
+
+    /// A string's decoded text (for a value that is not secret).
+    fn text(&self) -> Option<String> {
+        (self.kind == Kind::String).then(|| decoded_name(self.text))
+    }
+}
+
+/// The bag's top-level value, as `settle` needs it.
+enum Top<'a> {
+    /// Not an object: its kind, for the refusal.
+    Other(Kind),
+    /// An object's members by name; a member named twice keeps its last value, as a JSON map did.
+    Object(BTreeMap<String, Raw<'a>>),
+}
+
+/// The bag's own JSON reader (busbar#463). A general reader (serde_json) decodes an escaped string
+/// through a plain scratch buffer it drops unwiped, and a `Value` tree owns every string in plain
+/// memory; the URL with its password is one of them. This one checks the whole document in place
+/// and borrows every value; only `url` is decoded, by `settle`, straight into a [`SecureVec`]. It
+/// accepts what the serde_json reading accepted: one UTF-8 JSON document, any number form, paired
+/// `\u` surrogates, at most 127 nested containers, whitespace around it and nothing else.
+struct Reader<'a> {
+    text: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.text.get(self.at).copied()
+    }
+
+    fn space(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.at += 1;
+        }
+    }
+
+    fn eat(&mut self, byte: u8) -> Result<(), Malformed> {
+        if self.peek() == Some(byte) {
+            self.at += 1;
+            Ok(())
+        } else {
+            Err(Malformed)
+        }
+    }
+
+    fn word(&mut self, word: &[u8]) -> Result<(), Malformed> {
+        if self
+            .text
+            .get(self.at..)
+            .is_some_and(|rest| rest.starts_with(word))
+        {
+            self.at += word.len();
+            Ok(())
+        } else {
+            Err(Malformed)
+        }
+    }
+
+    /// Four hex digits, as a number.
+    fn hex4(&mut self) -> Result<u32, Malformed> {
+        let digits = self.text.get(self.at..self.at + 4).ok_or(Malformed)?;
+        let mut unit = 0;
+        for digit in digits {
+            unit = unit << 4 | char::from(*digit).to_digit(16).ok_or(Malformed)?;
+        }
+        self.at += 4;
+        Ok(unit)
+    }
+
+    /// One string, the reader at its opening quote: its raw text between the quotes, every escape
+    /// checked (a `\u` surrogate must pair) but nothing decoded or copied.
+    fn string(&mut self) -> Result<&'a [u8], Malformed> {
+        self.eat(b'"')?;
+        let start = self.at;
+        loop {
+            match self.peek().ok_or(Malformed)? {
+                b'"' => {
+                    let raw = self.text.get(start..self.at).ok_or(Malformed)?;
+                    self.at += 1;
+                    return Ok(raw);
+                }
+                b'\\' => {
+                    self.at += 1;
+                    match self.peek().ok_or(Malformed)? {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => self.at += 1,
+                        b'u' => {
+                            self.at += 1;
+                            let unit = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&unit) {
+                                self.word(b"\\u")?;
+                                if !(0xDC00..0xE000).contains(&self.hex4()?) {
+                                    return Err(Malformed);
+                                }
+                            } else if (0xDC00..0xE000).contains(&unit) {
+                                return Err(Malformed);
+                            }
+                        }
+                        _ => return Err(Malformed),
+                    }
+                }
+                0x00..=0x1F => return Err(Malformed),
+                _ => self.at += 1,
+            }
+        }
+    }
+
+    /// Digits; how many.
+    fn digits(&mut self) -> usize {
+        let start = self.at;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.at += 1;
+        }
+        self.at - start
+    }
+
+    /// One number (JSON's grammar, any size): its raw text.
+    fn number(&mut self) -> Result<&'a [u8], Malformed> {
+        let start = self.at;
+        if self.peek() == Some(b'-') {
+            self.at += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.at += 1,
+            Some(b'1'..=b'9') => {
+                self.digits();
+            }
+            _ => return Err(Malformed),
+        }
+        if self.peek() == Some(b'.') {
+            self.at += 1;
+            if self.digits() == 0 {
+                return Err(Malformed);
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.at += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.at += 1;
+            }
+            if self.digits() == 0 {
+                return Err(Malformed);
+            }
+        }
+        self.text.get(start..self.at).ok_or(Malformed)
+    }
+
+    /// Check one value and step past it; `depth` is the containers still allowed.
+    fn skip(&mut self, depth: usize) -> Result<(), Malformed> {
+        match self.peek().ok_or(Malformed)? {
+            b'{' => self.container(depth, b'}', true),
+            b'[' => self.container(depth, b']', false),
+            b'"' => self.string().map(drop),
+            b't' => self.word(b"true"),
+            b'f' => self.word(b"false"),
+            b'n' => self.word(b"null"),
+            _ => self.number().map(drop),
+        }
+    }
+
+    /// The separator after a member or element: `true` at the container's end.
+    fn next_or_end(&mut self, close: u8) -> Result<bool, Malformed> {
+        self.space();
+        match self.peek() {
+            Some(b',') => {
+                self.at += 1;
+                self.space();
+                Ok(false)
+            }
+            Some(c) if c == close => {
+                self.at += 1;
+                Ok(true)
+            }
+            _ => Err(Malformed),
+        }
+    }
+
+    /// An array or object, the reader at its opening bracket.
+    fn container(&mut self, depth: usize, close: u8, object: bool) -> Result<(), Malformed> {
+        let depth = depth.checked_sub(1).filter(|d| *d > 0).ok_or(Malformed)?;
+        self.at += 1;
+        self.space();
+        if self.peek() == Some(close) {
+            self.at += 1;
+            return Ok(());
+        }
+        loop {
+            if object {
+                self.string()?;
+                self.space();
+                self.eat(b':')?;
+                self.space();
+            }
+            self.skip(depth)?;
+            if self.next_or_end(close)? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// One value, checked and borrowed.
+    fn value(&mut self, depth: usize) -> Result<Raw<'a>, Malformed> {
+        let start = self.at;
+        let kind = match self.peek().ok_or(Malformed)? {
+            b'{' => Kind::Object,
+            b'[' => Kind::Array,
+            b'"' => {
+                let text = self.string()?;
+                return Ok(Raw {
+                    kind: Kind::String,
+                    text,
+                });
+            }
+            b't' | b'f' => Kind::Bool,
+            b'n' => Kind::Null,
+            _ => Kind::Number,
+        };
+        self.skip(depth)?;
+        let text = self.text.get(start..self.at).ok_or(Malformed)?;
+        Ok(Raw { kind, text })
+    }
+
+    /// The bag object, the reader at its `{`: every member, checked and borrowed.
+    fn members(&mut self) -> Result<BTreeMap<String, Raw<'a>>, Malformed> {
+        let depth = DEPTH - 1;
+        let mut members = BTreeMap::new();
+        self.at += 1;
+        self.space();
+        if self.peek() == Some(b'}') {
+            self.at += 1;
+            return Ok(members);
+        }
+        loop {
+            let name = decoded_name(self.string()?);
+            self.space();
+            self.eat(b':')?;
+            self.space();
+            let value = self.value(depth)?;
+            members.insert(name, value);
+            if self.next_or_end(b'}')? {
+                return Ok(members);
+            }
+        }
+    }
+}
+
+/// Decode a checked string's raw text into `out`, which is at least as long (no escape decodes
+/// longer than it is written); the bytes written.
+fn unescape(raw: &[u8], out: &mut [u8]) -> usize {
+    let hex = |at: usize| {
+        raw.get(at..at + 4).map_or(0, |digits| {
+            digits.iter().fold(0, |unit, digit| {
+                unit << 4 | char::from(*digit).to_digit(16).unwrap_or(0)
+            })
+        })
+    };
+    let mut n = 0;
+    let mut at = 0;
+    while let Some(&byte) = raw.get(at) {
+        if byte != b'\\' {
+            if let Some(slot) = out.get_mut(n) {
+                *slot = byte;
+                n += 1;
+            }
+            at += 1;
+            continue;
+        }
+        let (c, step) = match raw.get(at + 1) {
+            Some(b'b') => ('\u{8}', 2),
+            Some(b'f') => ('\u{c}', 2),
+            Some(b'n') => ('\n', 2),
+            Some(b'r') => ('\r', 2),
+            Some(b't') => ('\t', 2),
+            Some(b'u') => {
+                let unit = hex(at + 2);
+                if (0xD800..0xDC00).contains(&unit) {
+                    // A checked pair: `\uD8xx\uDCxx`, the low unit's digits six bytes on.
+                    let code = 0x10000 + ((unit - 0xD800) << 10) + (hex(at + 8) & 0x3FF);
+                    (
+                        char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER),
+                        12,
+                    )
+                } else {
+                    (
+                        char::from_u32(unit).unwrap_or(char::REPLACEMENT_CHARACTER),
+                        6,
+                    )
+                }
+            }
+            Some(other) => (char::from(*other), 2),
+            None => break,
+        };
+        at += step;
+        if let Some(room) = out.get_mut(n..).filter(|room| room.len() >= c.len_utf8()) {
+            n += c.encode_utf8(room).len();
+        }
+    }
+    n
+}
+
+/// A member name, decoded (names are not secret).
+fn decoded_name(raw: &[u8]) -> String {
+    let mut out = vec![0; raw.len()];
+    let n = unescape(raw, &mut out);
+    out.truncate(n);
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Read the bag: one JSON document, an object or the kind it is instead.
+fn read_bag(bytes: &[u8]) -> Result<Top<'_>, Malformed> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| Malformed)?
+        .as_bytes();
+    let mut reader = Reader { text, at: 0 };
+    reader.space();
+    let top = if reader.peek() == Some(b'{') {
+        Top::Object(reader.members()?)
+    } else {
+        Top::Other(reader.value(DEPTH)?.kind)
+    };
+    reader.space();
+    if reader.at == text.len() {
+        Ok(top)
+    } else {
+        Err(Malformed)
+    }
+}
+
+/// A string member's raw text decoded into a wiping buffer (an escape never decodes longer than it
+/// is written, so the buffer is sized once and truncated).
+fn secret_text(raw: &[u8]) -> SecureVec {
+    let mut out = SecureVec::zeroed(raw.len());
+    let n = unescape(raw, &mut out);
+    out.truncate(n);
+    out
+}
+
+/// The canonical bag `{"durability":"…","input_budget":N,"url":"…"}`: the key order, compact spacing
+/// and string escapes serde_json wrote it with, into a wiping buffer sized for the most the URL's
+/// escapes can take, so it does not regrow.
+fn canonical_bag(url: &[u8], durability: &str, budget: u64) -> SecureVec {
+    let room = url
+        .len()
+        .saturating_mul(6)
+        .saturating_add(64 + durability.len());
+    let mut out = SecureVec::with_capacity(room).unwrap_or_default();
+    out.extend_from_slice(br#"{"durability":""#);
+    out.extend_from_slice(durability.as_bytes());
+    out.extend_from_slice(br#"","input_budget":"#);
+    out.extend_from_slice(budget.to_string().as_bytes());
+    out.extend_from_slice(br#","url":""#);
+    for &b in url {
+        match b {
+            b'"' => out.extend_from_slice(br#"\""#),
+            b'\\' => out.extend_from_slice(br"\\"),
+            0x08 => out.extend_from_slice(br"\b"),
+            0x0C => out.extend_from_slice(br"\f"),
+            b'\n' => out.extend_from_slice(br"\n"),
+            b'\r' => out.extend_from_slice(br"\r"),
+            b'\t' => out.extend_from_slice(br"\t"),
+            0x00..=0x1F => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.extend_from_slice(br"\u00");
+                out.extend_from_slice(&[HEX[usize::from(b >> 4)], HEX[usize::from(b & 0xF)]]);
+            }
+            _ => out.extend_from_slice(&[b]),
+        }
+    }
+    out.extend_from_slice(br#""}"#);
+    out
 }
 
 /// Reads the bag.
@@ -66,35 +475,44 @@ fn kind_of(value: &Value) -> &'static str {
 /// REFUSED R_CONFIG: malformed JSON, a value that is not an object, a missing or unusable `url`, a URL the store
 /// refuses, or a `durability` or `input_budget` that is not one of the accepted forms.
 pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
-    let value: Value = if bytes.trim_ascii().is_empty() {
-        Value::Object(Map::new())
+    let object = if bytes.trim_ascii().is_empty() {
+        BTreeMap::new()
     } else {
-        serde_json::from_slice(bytes).map_err(|_| config(format!("{BAD}: not valid JSON")))?
-    };
-    let Value::Object(object) = value else {
-        return Err(config(format!(
-            "{BAD}: expected a JSON object, got {}",
-            kind_of(&value)
-        )));
+        match read_bag(bytes) {
+            Ok(Top::Object(object)) => object,
+            Ok(Top::Other(kind)) => {
+                return Err(config(format!(
+                    "{BAD}: expected a JSON object, got {}",
+                    kind_of(kind)
+                )))
+            }
+            Err(Malformed) => return Err(config(format!("{BAD}: not valid JSON"))),
+        }
     };
     let url = match object.get("url") {
-        None | Some(Value::Null) => {
+        None => {
             return Err(config(format!(
                 "{BAD}: `url` is required (a redis:// connection string)"
             )))
         }
-        Some(Value::String(url)) if !url.trim().is_empty() => url.clone(),
-        Some(Value::String(_)) => {
-            return Err(config(format!("{BAD}: `url` must be a non-empty string")))
+        Some(raw) if raw.kind == Kind::Null => {
+            return Err(config(format!(
+                "{BAD}: `url` is required (a redis:// connection string)"
+            )))
         }
-        Some(other) => {
+        Some(raw) if raw.kind == Kind::String => secret_text(raw.text),
+        Some(raw) => {
             return Err(config(format!(
                 "{BAD}: `url` must be a non-empty string, got {}",
-                kind_of(other)
+                kind_of(raw.kind)
             )))
         }
     };
-    let target = parse_target(&url).map_err(|e| config(format!("{BAD}: url: {e}")))?;
+    let text = std::str::from_utf8(&url)
+        .ok()
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| config(format!("{BAD}: `url` must be a non-empty string")))?;
+    let target = parse_target(text).map_err(|e| config(format!("{BAD}: url: {e}")))?;
 
     let mut removed = Vec::new();
     let mut core = Vec::new();
@@ -135,17 +553,18 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
                 ))
             })?,
     };
-    let durability = match (current, object.get("durability")) {
-        (true, Some(Value::String(d))) if d == "local" || d == "ephemeral" => d.clone(),
-        (true, Some(Value::String(d))) if d == "quorum" => {
+    let written = object.get("durability");
+    let durability = match (current, written.map(|d| (d.kind, d.text()))) {
+        (true, Some((_, Some(d)))) if d == "local" || d == "ephemeral" => d,
+        (true, Some((_, Some(d)))) if d == "quorum" => {
             return Err(config(format!(
                 "{BAD}: durability `quorum` is not supported (accepted: local, ephemeral)"
             )))
         }
-        (true, Some(other)) => {
+        (true, Some((kind, _))) => {
             return Err(config(format!(
                 "{BAD}: `durability` must be local or ephemeral, got {}",
-                kind_of(other)
+                kind_of(kind)
             )))
         }
         (true, None) => {
@@ -178,18 +597,7 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
             ));
         }
     }
-    let canonical = if changed {
-        let mut kept = Map::new();
-        kept.insert("url".to_owned(), Value::String(url));
-        kept.insert("durability".to_owned(), Value::String(durability.clone()));
-        kept.insert("input_budget".to_owned(), Value::from(budget));
-        Some(
-            serde_json::to_vec(&Value::Object(kept))
-                .map_err(|_| config(format!("{BAD}: the converted bag does not encode")))?,
-        )
-    } else {
-        None
-    };
+    let canonical = changed.then(|| canonical_bag(&url, &durability, budget));
     Ok(Settled {
         target,
         local: durability == "local",

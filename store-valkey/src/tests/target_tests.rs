@@ -322,11 +322,10 @@ fn the_auth_password_is_held_by_the_sdk_secure_vec() {
     let u = parse_target("valkey+unix:///run/v.sock?pass=p%40ss").expect("parses");
     let (_, pass): &(Option<String>, SecureVec) = u.auth.as_ref().expect("AUTH configured");
     assert_eq!(pass.as_slice(), b"p@ss");
-    let decoded: Option<SecureVec> =
-        password(&url::Url::parse("redis://u:p%40ss@host").unwrap()).expect("UTF-8");
+    let decoded: Option<SecureVec> = password("p%40ss").expect("UTF-8");
     assert_eq!(decoded.as_deref(), Some(&b"p@ss"[..]));
     assert_eq!(
-        password(&url::Url::parse("redis://u:%ff@host").unwrap()).err(),
+        password("%ff").err(),
         Some("Password is not valid UTF-8 string")
     );
 }
@@ -372,5 +371,99 @@ fn the_url_password_leaves_no_copy_after_parse_target() {
             assert!(!pass.is_empty());
         }
         proof.assert_absent("valkey URL password");
+    }
+}
+
+/// DES-store-zeroizing-residual T4(e) (busbar#463): `password()` decodes the AUTH password from a
+/// `&str` that never went through `url::Url`, and leaves no copy once its owner drops.
+#[test]
+fn the_auth_password_decoding_leaves_no_copy() {
+    use busbar_plugin_test::canary_scan::WipeProof;
+    let proof = WipeProof::text();
+    {
+        let raw = proof.text_payload();
+        let decoded = password(&raw).expect("UTF-8").expect("a password");
+        assert_eq!(decoded.len(), raw.len());
+    }
+    proof.assert_absent("valkey AUTH password decoding");
+}
+
+/// busbar#463: the hand split reads every part as `url::Url` read it (the parser it replaces, a
+/// dev-dependency only to prove this), and refuses what it refused.
+#[test]
+fn the_split_reads_each_part_as_url_did() {
+    for text in [
+        "redis://alice:p%40ss@db.internal:7000/3",
+        "rediss://:pw@localhost:6380/0",
+        "valkey://[::1]/",
+        "valkey://[0:0:0:0:0:0:0:1]:7001/./2/",
+        "Redis://U:P@H.Example/0?protocol=resp3&x=1+2&&y&z=%zz",
+        "redis://u:p@ss@h:0/0#insecure",
+        "redis://h",
+        "redis:///0",
+        "unix:/run/valkey.sock",
+        "unix:///run/v%20s.sock?db=2&pass=a%26b",
+        "redis+unix://localhost/run/v.sock",
+        "redis:opaque?x=1#f",
+        "  redis://u:p\t@h\u{e9}st/0\n",
+        "redis://u:12?abc@127.0.0.1:6379/0",
+    ] {
+        let url = url::Url::parse(text).expect(text);
+        let held = held(text);
+        let parts = split(std::str::from_utf8(&held).expect(text)).expect(text);
+        assert!(parts.scheme.eq_ignore_ascii_case(url.scheme()), "{text}");
+        assert_eq!(
+            percent_decode_utf8(parts.user),
+            percent_decode_utf8(url.username()),
+            "{text}"
+        );
+        assert_eq!(
+            password(parts.password).map(|p| p.map(|p| p.as_slice().to_vec())),
+            password(url.password().unwrap_or("")).map(|p| p.map(|p| p.as_slice().to_vec())),
+            "{text}"
+        );
+        let host = |h: &Option<Host>| match h {
+            Some(Host::Domain(d)) => Some(d.clone()),
+            Some(Host::Ipv6(v6)) => Some(v6.to_string()),
+            None => None,
+        };
+        let theirs = match url.host() {
+            Some(url::Host::Domain(d)) => Some(d.to_owned()),
+            Some(url::Host::Ipv4(v4)) => Some(v4.to_string()),
+            Some(url::Host::Ipv6(v6)) => Some(v6.to_string()),
+            None => None,
+        };
+        assert_eq!(host(&parts.host), theirs, "{text}");
+        assert_eq!(parts.port, url.port(), "{text}");
+        assert_eq!(
+            parts.path.as_ref().map(|s| s.join("/")),
+            url.path_segments().map(|s| s.collect::<Vec<_>>().join("/")),
+            "{text}"
+        );
+        assert_eq!(parts.query, url.query(), "{text}");
+        assert_eq!(parts.fragment, url.fragment(), "{text}");
+        let ours: Vec<(Vec<u8>, Vec<u8>)> = query_pairs(parts.query.unwrap_or(""))
+            .iter()
+            .map(|(k, v)| (k.as_slice().to_vec(), v.as_slice().to_vec()))
+            .collect();
+        let theirs: Vec<(Vec<u8>, Vec<u8>)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+            .collect();
+        assert_eq!(ours, theirs, "{text}");
+    }
+    for refused in [
+        "not-a-valkey-url",
+        "1redis://h",
+        "redis://h:99999/0",
+        "redis://h:8x/0",
+        "redis://:6379/0",
+        "redis://u:p@/0",
+        "redis://h^/0",
+        "redis://[::1/0",
+        "redis://[zz]/0",
+    ] {
+        assert!(url::Url::parse(refused).is_err(), "{refused}");
+        assert!(split(refused).is_err(), "{refused}");
     }
 }
