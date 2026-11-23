@@ -22,11 +22,16 @@ use busbar_store_valkey_plugin::PLUGIN;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-// The disposable server's crash_restart() is the store's own tests'; this binary only starts servers.
-#[allow(dead_code)]
 #[path = "../../test-support/server.rs"]
 mod server;
 use server::Server;
+
+impl Server {
+    /// Conformance only needs a ready durable process; the safe host owns its connections.
+    fn durable() -> Self {
+        Self::configured(true).0
+    }
+}
 
 /// The store suite's cases, each on its own empty dataset (`busbar_plugin_test::store::run_suite`).
 const CASES: [&str; 10] = [

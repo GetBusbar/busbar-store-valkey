@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-#[path = "../../../test-support/server.rs"]
+#[path = "../../../test-support/native_server.rs"]
 mod server;
 use server::Server;
 
