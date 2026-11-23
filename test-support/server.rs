@@ -4,10 +4,9 @@
 //! A disposable Valkey server of a test's own, shared by the logic and plugin test binaries.
 //! `BUSBAR_V4_TEST_TMP` names the disposable task directory each server lives under (`std::env::temp_dir()` when unset);
 //! `BUSBAR_VALKEY_SERVER` names the server binary (`valkey-server` on `PATH` otherwise).
-//! `start()` persists nothing, so its dataset is gone with it. `durable()` runs the same binary with
+//! Ephemeral servers persist nothing, so their datasets are gone with them. Durable servers run with
 //! `--appendonly yes --appendfsync always --save ""` (DES-R-39 P1), the configuration `durability: local`
-//! requires; `crash_restart()` kills it with SIGKILL and restarts it on the same AOF directory. This is
-//! process-crash proof, not a power-loss or storage-device durability claim.
+//! requires. Native client access and crash-restart support live in `native_server.rs`.
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -15,12 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub struct Server {
-    pub child: Child,
-    pub path: PathBuf,
-    pub socket: PathBuf,
-    durable: bool,
+    pub(super) child: Child,
+    pub(super) path: PathBuf,
     _socket_directory: std::fs::File,
-    pub conn: redis::Connection,
     pub port: u16,
 }
 
@@ -58,7 +54,7 @@ fn unique() -> String {
 }
 
 /// The server process on `path`'s configuration, port, socket and data directory.
-fn spawn(
+pub(super) fn spawn(
     path: &std::path::Path,
     port: u16,
     socket: &std::path::Path,
@@ -90,7 +86,7 @@ fn spawn(
 
 /// A connection over the Unix socket once the server answers `PING` (a restarted server answers
 /// `LOADING` until its AOF is replayed): about five seconds of 10 ms retries, counted rather than clocked.
-fn ready(socket: &std::path::Path) -> Result<redis::Connection, redis::RedisError> {
+pub(super) fn ready(socket: &std::path::Path) -> Result<redis::Connection, redis::RedisError> {
     let client = redis::Client::open(format!("redis+unix://{}", socket.display()))?;
     let mut retries = 0u32;
     loop {
@@ -109,17 +105,8 @@ fn ready(socket: &std::path::Path) -> Result<redis::Connection, redis::RedisErro
 }
 
 impl Server {
-    /// An ephemeral server: no RDB, no AOF.
-    pub fn start() -> Self {
-        Self::configured(false)
-    }
-
-    /// A durable server (DES-R-39 P1): AOF on, `appendfsync always`, RDB off.
-    pub fn durable() -> Self {
-        Self::configured(true)
-    }
-
-    fn configured(durable: bool) -> Self {
+    /// Start a server and return its ready client and socket address to the caller.
+    pub(super) fn configured(durable: bool) -> (Self, redis::Connection, PathBuf) {
         let root = std::env::var_os("BUSBAR_V4_TEST_TMP")
             .unwrap_or_else(|| std::env::temp_dir().into_os_string());
         let path = std::path::Path::new(&root).join(format!("server-{}", unique()));
@@ -139,35 +126,16 @@ impl Server {
                 panic!("disposable server: {e}");
             }
         };
-        Self {
-            child,
-            path,
-            socket,
-            durable,
-            _socket_directory: socket_directory,
+        (
+            Self {
+                child,
+                path,
+                _socket_directory: socket_directory,
+                port,
+            },
             conn,
-            port,
-        }
-    }
-
-    /// `kill -9` (no graceful shutdown, no save), then the same binary, configuration, port, socket
-    /// and data directory again; returns once the restarted server has replayed its AOF.
-    pub fn crash_restart(&mut self) {
-        assert!(
-            self.durable,
-            "crash_restart proves recovery only on a durable() server"
-        );
-        // `Child::kill` is SIGKILL on Unix.
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
-        self.child = spawn(&self.path, self.port, &self.socket, self.durable)
-            .expect("restarted Valkey server");
-        self.conn = ready(&self.socket).unwrap_or_else(|e| {
-            panic!(
-                "durable Valkey did not restart on {}: {e}",
-                self.path.display()
-            )
-        });
+            socket,
+        )
     }
 }
 
