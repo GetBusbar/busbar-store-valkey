@@ -11,9 +11,10 @@
 //! **preflight** (a discarding conversion of the live names, which counts the recoverable
 //! credentials) → **the recoverable gate** → clean `busbar:v4:*` → **poison** → **move** to
 //! `busbar155:*` → **convert** from the saved copies into IMPORT → **verify** both ways →
-//! live-writer check and **reappearance** → SUMMARY → **record** `busbar:v4:metadata` with the
-//! lease `DEL`. A fresh local db is one fenced call (mode F). Every write is one call of the fenced
-//! script `MOVE155`, so a stalled node can never write after another took the lease.
+//! live-writer check and **reappearance** → SUMMARY → lease `DEL` → **record** `busbar:v4:metadata`
+//! as the final write of the same script. A fresh local db is one fenced call (mode F). Every write
+//! is one call of the fenced script `MOVE155`, so a stalled node can never write after another took
+//! the lease.
 //!
 //! A kill anywhere converges on the next boot: before the poison the keyspace is as 1.5.5 left it;
 //! after it, detect finds the redo arm (the sentinel, no metadata, `busbar155:schema` = 6), which
@@ -28,9 +29,10 @@ use crate::meta::{self as metadata, PHYSICAL_VERSION};
 use crate::resp::Value;
 use crate::Hex;
 use busbar_plugin_abi::kinds::store::plumbing::{RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION};
+use busbar_plugin_abi::secure::SecureVec;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 /// The native marker: present means current (the current path's one read).
 pub(crate) const META: &[u8] = b"busbar:v4:metadata";
@@ -119,10 +121,11 @@ fn scan_name(pattern: &[u8], key: &[u8]) -> bool {
 pub(crate) const RELEASE: &[u8] =
     b"if redis.call('GET',KEYS[1])==ARGV[1] then redis.call('DEL',KEYS[1]) return 1 end return 0";
 /// THE FENCED SCRIPT. Mode P poisons (each stub's 1.5.5 value renamed to `busbar155:`, never over
-/// a saved copy, then the sentinel), F is P then the marker and the lease `DEL` (fresh), M moves a
+/// a saved copy, then the sentinel), F is P then the lease `DEL` and marker (fresh), M moves a
 /// page of names, I inserts a page of IMPORT rows (none may exist) and adds each to its namespace
-/// index (`v4/common.lua`), D deletes a page (a record leaves its index too), C writes the marker
-/// and deletes the lease (record), R renews. Each first proves the lease is still its own.
+/// index (`v4/common.lua`), D deletes a page (a record leaves its index too), C deletes the lease
+/// then writes the marker (record), R renews. Each first proves the lease is still its own.
+/// P/F preflight every stub write; C/F preflight publication and make the marker the final write.
 pub(crate) const MOVE155: &[u8] = br"if redis.call('GET',KEYS[1])~=ARGV[1] then return 'LEASE_LOST' end
 redis.call('PEXPIRE',KEYS[1],30000)
 local m=ARGV[2]
@@ -131,16 +134,34 @@ local function indexed(k)
   local b,ns,h=string.match(k,'^(busbar:v4:{%x+}:)r:(%x+):(%x*)$')
   if b then return b..'i:'..ns,h end
 end
+local marker='busbar:v4:metadata'
+-- Check exact commands and arguments: restricted ACL selectors must authorize each command
+-- together. In F these checks must precede the poison, which has no saved schema to redo.
+if m=='F' or m=='C' then
+  if not redis.acl_check_cmd('DEL',KEYS[1]) then error('NOPERM migration lease DEL denied') end
+  if not redis.acl_check_cmd('SET',marker,ARGV[3]) then error('NOPERM migration marker SET denied') end
+end
 if m=='P' or m=='F' then
   local stubs={'busbar:schema','busbar:revision','busbar:denylist','busbar:audit'}
-  local old={}
+  local old,destinations={},{}
   for i,k in ipairs(stubs) do
     local t=redis.call('TYPE',k).ok
     old[i]=t~='none' and not (t=='string' and redis.call('GET',k)=='busbar-1.6')
-    if old[i] and redis.call('EXISTS',saved(k))==1 then return 'UNKNOWN '..k end
+    if old[i] then
+      destinations[i]=saved(k)
+      if redis.call('EXISTS',destinations[i])==1 then return 'UNKNOWN '..k end
+    end
+  end
+  -- No stub changes until every actual SET and conditional RENAME is authorized.
+  -- Reuse each saved destination for both its ACL check and the corresponding write.
+  for i,k in ipairs(stubs) do
+    if not redis.acl_check_cmd('SET',k,'busbar-1.6') then error('NOPERM migration stub SET denied') end
+    if old[i] and not redis.acl_check_cmd('RENAME',k,destinations[i]) then
+      error('NOPERM migration stub RENAME denied')
+    end
   end
   for i,k in ipairs(stubs) do
-    if old[i] then redis.call('RENAME',k,saved(k)) end
+    if old[i] then redis.call('RENAME',k,destinations[i]) end
     redis.call('SET',k,'busbar-1.6')
   end
   if m=='P' then return 'OK' end
@@ -176,8 +197,10 @@ if m=='D' then
   return 'OK'
 end
 if m=='F' or m=='C' then
-  redis.call('SET','busbar:v4:metadata',ARGV[3])
+  -- No peer can interleave here. A failure before SET leaves no published marker; once
+  -- SET succeeds, no later write can fail and send the caller into IMPORT cleanup.
   redis.call('DEL',KEYS[1])
+  redis.call('SET',marker,ARGV[3])
   return 'OK'
 end
 if m=='R' then return 'OK' end
@@ -705,7 +728,7 @@ struct Sink<'a> {
     mode: Mode,
     lease: &'a str,
     import: &'a str,
-    batch: Vec<Zeroizing<Vec<u8>>>,
+    batch: Vec<SecureVec>,
     /// The rows so far, chained: sha256(previous ‖ key ‖ value).
     digest: [u8; 32],
     /// Rows seen: a read-only pass renews the lease every page.
@@ -731,7 +754,7 @@ impl<'a> Sink<'a> {
         key: Vec<u8>,
         value: Vec<u8>,
     ) -> Result<(), Refusal> {
-        let value = Zeroizing::new(value);
+        let value = SecureVec::from(value);
         self.digest = Sha256::new()
             .chain_update(self.digest)
             .chain_update(&key)
@@ -739,14 +762,16 @@ impl<'a> Sink<'a> {
             .finalize()
             .into();
         let physical = format!("{}{}", self.import, Hex(&key)).into_bytes();
-        let mut stored = Zeroizing::new(Vec::with_capacity(value.len() + 1));
-        stored.push(1);
-        stored.extend_from_slice(&value);
+        let allocation = |_| refuse(Word::Store, "migration row allocation failed");
+        let mut stored =
+            SecureVec::with_capacity(value.len().saturating_add(1)).map_err(allocation)?;
+        stored.push(1).map_err(allocation)?;
+        stored.extend(&value).map_err(allocation)?;
         drop(value);
         match self.mode {
             Mode::Discard => {}
             Mode::Write => {
-                self.batch.push(Zeroizing::new(physical));
+                self.batch.push(SecureVec::from(physical));
                 self.batch.push(stored);
                 if self.batch.len() >= 2 * PAGE {
                     self.flush(s).await?;
@@ -1190,16 +1215,17 @@ struct OldKey {
 #[derive(serde::Deserialize)]
 struct OldCredential {
     meta: OldMeta,
-    #[serde(deserialize_with = "secret_string")]
-    secret: Zeroizing<String>,
+    #[serde(deserialize_with = "secret_bytes")]
+    secret: SecureVec,
 }
 
-/// Wrap the field immediately: a later malformed or duplicate field also drops it through a wiping owner.
-fn secret_string<'de, D>(deserializer: D) -> Result<Zeroizing<String>, D::Error>
+/// Adopt decoded text immediately so later deserialization failures still wipe the field.
+fn secret_bytes<'de, D>(deserializer: D) -> Result<SecureVec, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    <String as serde::Deserialize>::deserialize(deserializer).map(Zeroizing::new)
+    <String as serde::Deserialize>::deserialize(deserializer)
+        .map(|text| SecureVec::from(text.into_bytes()))
 }
 
 #[derive(serde::Deserialize)]
@@ -1310,7 +1336,7 @@ async fn credentials<S: Server>(
                 t.ignored += 1;
                 continue;
             };
-            let c: OldCredential = parse(&Zeroizing::new(json), &at)?;
+            let c: OldCredential = parse(&SecureVec::from(json), &at)?;
             let [created_at, updated_at, expires_at, revoked_at, revision] = legacy_numbers(
                 &at,
                 [
@@ -1336,6 +1362,8 @@ async fn credentials<S: Server>(
             }
             t.recoverable += u64::from(form == "recoverable");
             let m = &c.meta;
+            let secret = std::str::from_utf8(&c.secret)
+                .map_err(|_| unread(&at, "its secret is not text"))?;
             let row = [
                 Cell::Text(&m.id),
                 Cell::Text(&m.key_id),
@@ -1345,7 +1373,7 @@ async fn credentials<S: Server>(
                 if form == "none" {
                     Cell::Null
                 } else {
-                    Cell::Text(&c.secret)
+                    Cell::Text(secret)
                 },
                 Cell::Text(form),
                 created_at,

@@ -431,8 +431,8 @@ impl Fake {
                     self.keys.insert(k.to_vec(), Item::Str(SENTINEL.to_vec()));
                 }
                 if mode == b"F" {
-                    self.keys.insert(META.to_vec(), Item::Str(rest[0].to_vec()));
                     self.keys.remove(LOCK);
+                    self.keys.insert(META.to_vec(), Item::Str(rest[0].to_vec()));
                 }
             }
             b"M" => {
@@ -486,8 +486,8 @@ impl Fake {
                 }
             }
             b"C" => {
-                self.keys.insert(META.to_vec(), Item::Str(rest[0].to_vec()));
                 self.keys.remove(LOCK);
+                self.keys.insert(META.to_vec(), Item::Str(rest[0].to_vec()));
             }
             b"R" => {}
             other => panic!("MOVE155 mode {other:?}"),
@@ -1188,7 +1188,7 @@ fn a_peer_lease_is_waited_on_then_taken() {
 /// (9) and the fresh arm: 1.5.5 data under `durability: ephemeral` is CONFIG before any server
 /// check; an empty ephemeral db is left to `connected()`; an empty local db on an unfit server
 /// gets the fresh text, which makes no 1.5.5 claim; on a fit one it is one fenced call that
-/// writes the four sentinels and the native marker and drops the lease.
+/// writes the four sentinels, drops the lease and writes the native marker last.
 #[test]
 fn ephemeral_guard_and_fresh_arm() {
     let mut fake = Fake::fit().legacy();
