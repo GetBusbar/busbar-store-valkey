@@ -107,6 +107,13 @@ pub(super) fn ready(socket: &std::path::Path) -> Result<redis::Connection, redis
 impl Server {
     /// Start a server and return its ready client and socket address to the caller.
     pub(super) fn configured(durable: bool) -> (Self, redis::Connection, PathBuf) {
+        Self::configured_with_port(durable, None)
+    }
+
+    fn configured_with_port(
+        durable: bool,
+        initial_port: Option<u16>,
+    ) -> (Self, redis::Connection, PathBuf) {
         let root = std::env::var_os("BUSBAR_V4_TEST_TMP")
             .unwrap_or_else(|| std::env::temp_dir().into_os_string());
         let path = std::path::Path::new(&root).join(format!("server-{}", unique()));
@@ -114,7 +121,7 @@ impl Server {
         std::fs::write(path.join("valkey.conf"), b"enable-debug-command yes\n").unwrap();
         let (socket, socket_directory) = server_socket_path(&path);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let port = initial_port.unwrap_or(listener.local_addr().unwrap().port());
         drop(listener);
         let mut child = spawn(&path, port, &socket, durable).expect("disposable Valkey server");
         let conn = match ready(&socket) {
@@ -152,4 +159,28 @@ impl Drop for Server {
             let _ = std::fs::remove_dir_all(&self.path);
         }
     }
+}
+
+#[test]
+fn an_occupied_tcp_port_is_retried_on_loopback() {
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let (server, mut conn, socket) = Server::configured_with_port(false, Some(port));
+    drop(ready(&socket).expect("restart readiness helper still works"));
+    assert_ne!(server.port, port);
+    assert_eq!(
+        redis::cmd("PING").query::<String>(&mut conn).unwrap(),
+        "PONG"
+    );
+    let bind: Vec<String> = redis::cmd("CONFIG")
+        .arg(["GET", "bind"])
+        .query(&mut conn)
+        .unwrap();
+    assert_eq!(bind, ["bind", "127.0.0.1"]);
+    let client = redis::Client::open(format!("redis://127.0.0.1:{}", server.port)).unwrap();
+    let mut tcp = client.get_connection().unwrap();
+    assert_eq!(
+        redis::cmd("PING").query::<String>(&mut tcp).unwrap(),
+        "PONG"
+    );
 }

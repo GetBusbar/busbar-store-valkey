@@ -22,6 +22,92 @@ use std::time::{Duration, Instant};
 mod server;
 use server::Server;
 
+/// Populated migrate and redo paths execute MOVE155 on Valkey, then serve the converted row by scan.
+#[test]
+fn legacy_revision_migrates_and_redoes_through_the_real_lua() {
+    use crate::cells::{self, table, Cell};
+    use crate::migrate::{self, Arm, Plan};
+
+    for poison_first in [false, true] {
+        let mut server = Server::durable();
+        redis::pipe()
+            .cmd("CLIENT")
+            .arg(["SETNAME", "busbar-1.6"])
+            .ignore()
+            .cmd("SET")
+            .arg(["busbar:schema", "6"])
+            .ignore()
+            .cmd("SET")
+            .arg(["busbar:revision", "7"])
+            .ignore()
+            .query::<()>(&mut server.conn)
+            .unwrap();
+        let store = store(server.port, 64 << 20);
+        let plan = Plan {
+            local: true,
+            db: 0,
+            meta: store.marker.to_vec(),
+            import: format!("{}r:{}:", Prefix(DATASET), Hex(&wire::IMPORT_NS)),
+            token: [71; 16],
+        };
+        if poison_first {
+            // Simulate death after the real poison instruction and expiration of that process's lease.
+            redis::cmd("SET")
+                .arg(migrate::LOCK)
+                .arg("old-lease")
+                .query::<()>(&mut server.conn)
+                .unwrap();
+            assert_eq!(
+                redis::cmd("EVAL")
+                    .arg(migrate::MOVE155)
+                    .arg(1)
+                    .arg(migrate::LOCK)
+                    .arg("old-lease")
+                    .arg("P")
+                    .query::<String>(&mut server.conn)
+                    .unwrap(),
+                "OK"
+            );
+            redis::cmd("DEL")
+                .arg(migrate::LOCK)
+                .query::<()>(&mut server.conn)
+                .unwrap();
+        }
+        on_native(server.port, async |conn| {
+            let (arm, _) = migrate::run(conn, &plan, &mut |_| panic!("no recoverable credentials"))
+                .await
+                .expect("real legacy migration completes");
+            assert_eq!(
+                arm,
+                if poison_first {
+                    Arm::Redo
+                } else {
+                    Arm::Migrate
+                }
+            );
+        });
+        let saved: String = redis::cmd("GET")
+            .arg("busbar155:revision")
+            .query(&mut server.conn)
+            .unwrap();
+        assert_eq!(saved, "7");
+        let live = Live { server, store };
+        let (done, rows, _) =
+            page(&live.scan(&scan_request(wire::IMPORT_NS, b"", None, 100, None, false)));
+        assert_eq!(done.code, wire::SCAN_PAGE);
+        let revision = cells::key(table::REVISION, &[]);
+        let value = rows
+            .iter()
+            .find(|(key, _)| *key == revision)
+            .map(|(_, value)| value)
+            .expect("the converted revision is scan-visible");
+        assert_eq!(cells::decode(value).unwrap(), [Cell::Int(7)]);
+        assert!(rows
+            .iter()
+            .any(|(key, _)| *key == cells::key(table::SUMMARY, &[])));
+    }
+}
+
 const DATASET: [u8; 16] = [1; 16];
 const WRITER: [u8; 16] = [7; 16];
 const OTHER_WRITER: [u8; 16] = [8; 16];
@@ -1771,4 +1857,167 @@ fn local_durability_fits_the_durable_server_and_is_refused_on_the_ephemeral_one(
         Err(crate::fit::Unfit::Durability)
     );
     assert_eq!(fit_at(ephemeral.port, false), Ok(()));
+}
+
+/// A damaged native index must be detected before any candidate effect or Applied slot row is published.
+#[test]
+fn inconsistent_index_leaves_the_candidate_untouched() {
+    for case in 0..3 {
+        let mut live = live();
+        live.commit(&Cand::new(0, 1).put(NS, b"old", b"original"));
+        let indexed_ns = if case == 2 { wire::GENERATION_NS } else { NS };
+        let index = format!("{}i:{}", Prefix(DATASET), Hex(&indexed_ns));
+        redis::cmd("SET")
+            .arg(&index)
+            .arg("inconsistent index fixture")
+            .query::<()>(&mut live.server.conn)
+            .unwrap();
+        let snapshot = |live: &mut Live| -> BTreeMap<Vec<u8>, Vec<u8>> {
+            let keys: Vec<Vec<u8>> = redis::cmd("KEYS")
+                .arg("busbar:*")
+                .query(&mut live.server.conn)
+                .unwrap();
+            keys.into_iter()
+                .map(|key| {
+                    let dump = redis::cmd("DUMP")
+                        .arg(&key)
+                        .query(&mut live.server.conn)
+                        .unwrap();
+                    (key, dump)
+                })
+                .collect()
+        };
+        let before = snapshot(&mut live);
+        let mut cand = Cand::new(0, 2);
+        match case {
+            0 => cand.mutations.push((NS, M::Put(b"new", b"new value"))),
+            1 => cand.mutations.push((NS, M::Delete(b"old"))),
+            _ => cand.mutations.push((NS2, M::Put(b"new", b"new value"))),
+        }
+        let bytes = cand.encode();
+        let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+        let mut args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+        let answer = live.try_run(&EVAL_COMMIT, &mut args);
+        assert_eq!(
+            snapshot(&mut live),
+            before,
+            "case {case} published a partial commit"
+        );
+        assert!(
+            match answer {
+                Err(error) => error.mentions("V4_CORRUPT"),
+                Ok(rows) => rows == vec![b"corrupt".to_vec()],
+            },
+            "an inconsistent native index must report corruption"
+        );
+    }
+}
+
+fn bounded_scan_request(
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    max_rows: u32,
+    max_bytes: u64,
+) -> Reply {
+    let mut request = Reply::new();
+    request
+        .put_pod(
+            wire::tag::SCAN_HEAD,
+            &wire::ScanHead {
+                dataset: DATASET,
+                namespace: NS,
+                flags: wire::SCAN_FLAG_ALLOW_CHANGE
+                    | if after.is_some() {
+                        wire::SCAN_FLAG_AFTER
+                    } else {
+                        0
+                    },
+                max_rows,
+                generation: 0,
+                max_bytes,
+            },
+        )
+        .unwrap();
+    request.put(wire::tag::SCAN_PREFIX, prefix).unwrap();
+    if let Some(after) = after {
+        request.put(wire::tag::SCAN_AFTER, after).unwrap();
+    }
+    request
+}
+
+#[test]
+fn lex_scan_fetches_bounded_batches_and_preserves_row_and_cursor_boundaries() {
+    let mut live = live();
+    let keys: Vec<Vec<u8>> = (0..1025).map(|i| format!("p{i:04}").into_bytes()).collect();
+    let mut cand = Cand::new(0, 1);
+    for key in &keys {
+        cand.mutations.push((NS, M::Put(key, b"v")));
+    }
+    cand.mutations
+        .push((NS, M::Put(b"q0000", b"outside prefix")));
+    live.commit(&cand);
+    redis::cmd("CONFIG")
+        .arg("RESETSTAT")
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+    let (done, rows, next) = page(&live.scan(&bounded_scan_request(b"p", None, 1025, 1 << 20)));
+    assert_eq!(
+        rows.iter().map(|row| &row.0).collect::<Vec<_>>(),
+        keys.iter().collect::<Vec<_>>()
+    );
+    assert_eq!((done.continuation, next), (wire::SCAN_EXHAUSTED, None));
+    let commands = data_commands(&mut live);
+    assert!(
+        commands.get("zrangebylex").copied().unwrap_or(0) >= 5,
+        "1025 matches must be fetched in batches of at most 256: {commands:?}"
+    );
+
+    let (done, rows, next) = page(&live.scan(&bounded_scan_request(b"p", None, 256, 1 << 20)));
+    assert_eq!(rows.len(), 256);
+    assert_eq!(next.as_deref(), Some(keys[255].as_slice()));
+    assert_eq!(done.continuation, wire::SCAN_CONTINUE);
+    let (_, rows, next) =
+        page(&live.scan(&bounded_scan_request(b"p", next.as_deref(), 769, 1 << 20)));
+    assert_eq!(
+        rows.iter().map(|row| &row.0).collect::<Vec<_>>(),
+        keys[256..].iter().collect::<Vec<_>>()
+    );
+    assert_eq!(next, None);
+    let (_, rows, next) = page(&live.scan(&bounded_scan_request(b"p", Some(b"q"), 10, 1024)));
+    assert!(rows.is_empty());
+    assert_eq!(next, None);
+}
+
+#[test]
+fn lex_scan_byte_limit_is_exact_and_continuation_does_not_skip_the_next_row() {
+    let live = live();
+    live.commit(
+        &Cand::new(0, 1)
+            .put(NS, b"pa", b"12")
+            .put(NS, b"pb", b"34")
+            .put(NS, b"pc", b"56"),
+    );
+    // Each row costs its two key bytes plus its two value bytes, without native framing.
+    let (done, rows, next) = page(&live.scan(&bounded_scan_request(b"p", None, u32::MAX, 8)));
+    assert_eq!(
+        rows,
+        vec![
+            (b"pa".to_vec(), b"12".to_vec()),
+            (b"pb".to_vec(), b"34".to_vec())
+        ]
+    );
+    assert_eq!(done.continuation, wire::SCAN_CONTINUE);
+    assert_eq!(next.as_deref(), Some(&b"pb"[..]));
+    let (done, rows, next) =
+        page(&live.scan(&bounded_scan_request(b"p", next.as_deref(), u32::MAX, 4)));
+    assert_eq!(rows, vec![(b"pc".to_vec(), b"56".to_vec())]);
+    assert_eq!((done.continuation, next), (wire::SCAN_EXHAUSTED, None));
+    let (_, rows, next) = page(&live.scan(&bounded_scan_request(b"p", None, 10, 7)));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(next.as_deref(), Some(&b"pa"[..]));
+    let mut args = live
+        .store
+        .scan_args(bounded_scan_request(b"p", None, 10, 3).as_bytes())
+        .unwrap();
+    assert_eq!(live.run(&EVAL_SCAN, &mut args), vec![b"refused".to_vec()]);
 }

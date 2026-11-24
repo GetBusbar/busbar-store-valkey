@@ -1292,3 +1292,100 @@ fn import_rows_are_indexed_as_they_are_written() {
 
 #[path = "r0_rows_opaque.rs"]
 mod r0_rows_opaque;
+
+#[test]
+fn dangling_key_index_members_are_ignored_by_migration_verification() {
+    let mut fake = Fake::fixture();
+    let Some(Item::Zset(members)) = fake.keys.get_mut(b"busbar:keys:byrev".as_slice()) else {
+        panic!("the fixture's key index")
+    };
+    // Cross a page boundary as well as retaining both real keys.
+    members.extend((0..PAGE).map(|n| format!("gone_{n}").into_bytes()));
+    let (_, report) = block(run(&mut fake, &plan(true), &mut admits)).expect("migrated");
+    let tally = report.expect("a report").tally;
+    assert_eq!(tally.source[usize::from(table::ROW)], 7);
+    assert_eq!(tally.fold[usize::from(table::ROW)], 7);
+    assert_eq!(tally.ignored, 3 + PAGE as u64);
+    assert_eq!(block(detect(&mut fake)), Ok(Arm::Current));
+}
+
+#[test]
+fn legacy_unsigned_fields_refuse_overflow_before_poison_and_preserve_the_boundary() {
+    for (family, fields) in [
+        (
+            "key",
+            vec![
+                ("created_at", 8),
+                ("expires_at", 9),
+                ("deleted_at", 10),
+                ("revision", 11),
+            ],
+        ),
+        (
+            "credential",
+            vec![
+                ("created_at", 7),
+                ("updated_at", 8),
+                ("expires_at", 9),
+                ("revoked_at", 10),
+                ("revision", 12),
+            ],
+        ),
+        ("audit", vec![("seq", 0), ("ts", 1)]),
+    ] {
+        for (field, cell) in fields {
+            for value in [i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+                let mut fake = Fake::fixture();
+                let (key, bytes) = match family {
+                    "key" => ("busbar:key:vk_a", key_json("vk_a", "null").into_bytes()),
+                    "credential" => ("busbar:cred:vk_a:sigv4:0", row("Recoverable")),
+                    _ => ("busbar:audit", audit_json(1, "").into_bytes()),
+                };
+                let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if family == "credential" {
+                    json["meta"][field] = value.into();
+                } else {
+                    json[field] = value.into();
+                }
+                let bytes = serde_json::to_vec(&json).unwrap();
+                fake.put(
+                    key,
+                    if family == "audit" {
+                        Item::Zset(vec![bytes])
+                    } else {
+                        Item::Str(bytes)
+                    },
+                );
+                let before = fake.keys.clone();
+                let result = block(run(&mut fake, &plan(true), &mut admits));
+                if value > i64::MAX as u64 {
+                    let refusal = result.expect_err("unrepresentable integer refused");
+                    assert_eq!(refusal.word, Some(Word::Unknown));
+                    assert!(refusal.text.contains(key), "{refusal:?}");
+                    assert!(refusal.text.contains(field), "{refusal:?}");
+                    assert_eq!(fake.keys, before, "{family}.{field}: refused before poison");
+                    assert_eq!(fake.fenced, 0);
+                } else {
+                    result.expect("i64::MAX is representable");
+                    let value = match family {
+                        "key" => {
+                            imported(&fake, table::ROW, &[Cell::Text("keys"), Cell::Text("vk_a")])
+                        }
+                        "credential" => {
+                            imported(&fake, table::CREDENTIAL, &[Cell::Text("cred_vk_a_0")])
+                        }
+                        _ => imported(
+                            &fake,
+                            table::AUDIT,
+                            &[Cell::Int(if field == "seq" { i64::MAX } else { 1 })],
+                        ),
+                    };
+                    assert_eq!(
+                        crate::cells::decode(&value).unwrap()[cell],
+                        Cell::Int(i64::MAX)
+                    );
+                }
+            }
+        }
+    }
+}
