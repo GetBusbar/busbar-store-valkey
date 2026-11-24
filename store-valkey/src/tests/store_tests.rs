@@ -2021,3 +2021,78 @@ fn lex_scan_byte_limit_is_exact_and_continuation_does_not_skip_the_next_row() {
         .unwrap();
     assert_eq!(live.run(&EVAL_SCAN, &mut args), vec![b"refused".to_vec()]);
 }
+
+/// Normal final publication releases the owned migration lease before writing the last marker.
+#[test]
+fn migration_publication_notifies_lease_release_before_metadata_set() {
+    let mut server = Server::start();
+    let marker = store(server.port, 64 << 20).marker;
+    let token = "publication-order-owned-lease";
+    redis::cmd("SET")
+        .arg(crate::migrate::LOCK)
+        .arg(token)
+        .arg("PX")
+        .arg(30_000)
+        .query::<()>(&mut server.conn)
+        .unwrap();
+    redis::cmd("CONFIG")
+        .arg("SET")
+        .arg("notify-keyspace-events")
+        .arg("Kg$")
+        .query::<()>(&mut server.conn)
+        .unwrap();
+    let client = redis::Client::open(format!("redis://127.0.0.1:{}/0", server.port)).unwrap();
+    let mut subscriber = client
+        .get_connection_with_timeout(Duration::from_secs(2))
+        .unwrap();
+    let mut pubsub = subscriber.as_pubsub();
+    pubsub
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let lock_channel = "__keyspace@0__:busbar:migrate:lock";
+    let marker_channel = "__keyspace@0__:busbar:v4:metadata";
+    pubsub.subscribe(lock_channel).unwrap();
+    pubsub.subscribe(marker_channel).unwrap();
+
+    let answer: String = redis::cmd("EVAL")
+        .arg(crate::migrate::MOVE155)
+        .arg(1)
+        .arg(crate::migrate::LOCK)
+        .arg(token)
+        .arg("C")
+        .arg(marker.as_slice())
+        .query(&mut server.conn)
+        .unwrap();
+    assert_eq!(answer, "OK");
+    let mut publication = Vec::new();
+    // PEXPIRE renews the owned lease first and may emit `expire`. Ignore that event;
+    // at most three messages are expected, each read has a finite timeout.
+    for _ in 0..3 {
+        let message = pubsub
+            .get_message()
+            .expect("bounded publication notification read");
+        let event: String = message.get_payload().unwrap();
+        if event == "expire" && message.get_channel_name() == lock_channel {
+            continue;
+        }
+        publication.push((message.get_channel_name().to_owned(), event));
+        if publication.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        publication,
+        vec![
+            (lock_channel.to_owned(), "del".to_owned()),
+            (marker_channel.to_owned(), "set".to_owned()),
+        ],
+        "the metadata marker must be the final observable mutation"
+    );
+    let held: Option<Vec<u8>> = redis::cmd("GET")
+        .arg(crate::migrate::LOCK)
+        .query(&mut server.conn)
+        .unwrap();
+    assert_eq!(held, None);
+    let held: Vec<u8> = redis::cmd("GET").arg(META).query(&mut server.conn).unwrap();
+    assert_eq!(held, marker);
+}
