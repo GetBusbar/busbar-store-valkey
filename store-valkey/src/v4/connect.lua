@@ -12,10 +12,18 @@ local function hex(s)
     return (string.gsub(s,'.',function(c) return string.format('%02x',string.byte(c)) end))
 end
 local function keys(pattern)
-    local out,seen,cursor={},{},'0'
+    local out,seen,cursor,pages={},{},'0',0
     repeat
+        if pages>=1000000 then error('V4_RESOURCE') end
+        pages=pages+1
         local page=redis.call('SCAN',cursor,'MATCH',pattern,'COUNT',1000); cursor=page[1]
-        for _,k in ipairs(page[2]) do if not seen[k] then seen[k]=true; out[#out+1]=k end end
+        for _,k in ipairs(page[2]) do
+            if string.sub(k,1,7)~='busbar:' then error('V4_CORRUPT') end
+            if not seen[k] then
+                if #out>=1000000 then error('V4_RESOURCE') end
+                seen[k]=true; out[#out+1]=k
+            end
+        end
     until cursor=='0'
     return out
 end

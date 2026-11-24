@@ -69,6 +69,7 @@ pub(super) fn spawn(
     };
     Command::new(binary)
         .arg(path.join("valkey.conf"))
+        .args(["--bind", "127.0.0.1"])
         .args(["--port", &port.to_string(), "--save", ""])
         .args(if durable {
             &["--appendonly", "yes", "--appendfsync", "always"][..]
@@ -87,6 +88,13 @@ pub(super) fn spawn(
 /// A connection over the Unix socket once the server answers `PING` (a restarted server answers
 /// `LOADING` until its AOF is replayed): about five seconds of 10 ms retries, counted rather than clocked.
 pub(super) fn ready(socket: &std::path::Path) -> Result<redis::Connection, redis::RedisError> {
+    ready_while(socket, || true)
+}
+
+fn ready_while(
+    socket: &std::path::Path,
+    mut running: impl FnMut() -> bool,
+) -> Result<redis::Connection, redis::RedisError> {
     let client = redis::Client::open(format!("redis+unix://{}", socket.display()))?;
     let mut retries = 0u32;
     loop {
@@ -95,13 +103,27 @@ pub(super) fn ready(socket: &std::path::Path) -> Result<redis::Connection, redis
             .and_then(|mut conn| redis::cmd("PING").query::<String>(&mut conn).map(|_| conn));
         match attempt {
             Ok(conn) => return Ok(conn),
-            Err(_) if retries < 500 => {
+            Err(_) if retries < 500 && running() => {
                 retries += 1;
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Inspect only a bounded prefix of this startup attempt's output, after its child has exited.
+fn startup_port_conflict(path: &std::path::Path, offset: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut log) = std::fs::File::open(path.join("server.log")) else {
+        return false;
+    };
+    if log.seek(SeekFrom::Start(offset)).is_err() {
+        return false;
+    }
+    let mut text = String::new();
+    log.take(16 * 1024).read_to_string(&mut text).is_ok()
+        && text.to_ascii_lowercase().contains("address already in use")
 }
 
 impl Server {
@@ -120,29 +142,44 @@ impl Server {
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("valkey.conf"), b"enable-debug-command yes\n").unwrap();
         let (socket, socket_directory) = server_socket_path(&path);
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = initial_port.unwrap_or(listener.local_addr().unwrap().port());
-        drop(listener);
-        let mut child = spawn(&path, port, &socket, durable).expect("disposable Valkey server");
-        let conn = match ready(&socket) {
-            Ok(conn) => conn,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_dir_all(&path);
-                panic!("disposable server: {e}");
-            }
-        };
-        (
-            Self {
-                child,
-                path,
-                _socket_directory: socket_directory,
-                port,
-            },
-            conn,
-            socket,
-        )
+        let mut attempt = 0;
+        loop {
+            let port = match initial_port.filter(|_| attempt == 0) {
+                Some(port) => port,
+                None => {
+                    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    listener.local_addr().unwrap().port()
+                }
+            };
+            // Valkey cannot inherit the listener. If another process takes the port before the
+            // child binds, clean up that attempt and choose another one. Other startup errors
+            // remain failures, and only this attempt's log can authorize a retry.
+            let log_offset = std::fs::metadata(path.join("server.log")).map_or(0, |m| m.len());
+            let mut child = spawn(&path, port, &socket, durable).expect("disposable Valkey server");
+            let conn = match ready_while(&socket, || matches!(child.try_wait(), Ok(None))) {
+                Ok(conn) => conn,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if startup_port_conflict(&path, log_offset) && attempt < 15 {
+                        attempt += 1;
+                        continue;
+                    }
+                    let _ = std::fs::remove_dir_all(&path);
+                    panic!("disposable server: {e}");
+                }
+            };
+            return (
+                Self {
+                    child,
+                    path,
+                    _socket_directory: socket_directory,
+                    port,
+                },
+                conn,
+                socket,
+            );
+        }
     }
 }
 

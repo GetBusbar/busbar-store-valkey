@@ -30,7 +30,7 @@ use crate::Hex;
 use busbar_plugin_abi::kinds::store::plumbing::{RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The native marker: present means current (the current path's one read).
 pub(crate) const META: &[u8] = b"busbar:v4:metadata";
@@ -64,6 +64,57 @@ const DETECTS: u32 = 3;
 const PAGE: usize = 512;
 /// Server work hint for SCAN and SSCAN, encoded as a command argument.
 const SCAN_COUNT: &[u8] = b"1000";
+/// Maximum cursor pages and distinct retained keys in one operation.
+const SCAN_LIMIT: usize = 1_000_000;
+
+struct CursorBudget {
+    pages: usize,
+    max_pages: usize,
+    max_keys: usize,
+}
+
+impl CursorBudget {
+    fn new() -> Self {
+        Self::within(SCAN_LIMIT, SCAN_LIMIT)
+    }
+
+    fn within(max_pages: usize, max_keys: usize) -> Self {
+        Self {
+            pages: 0,
+            max_pages,
+            max_keys,
+        }
+    }
+
+    fn page(&mut self) -> Result<(), Refusal> {
+        if self.pages >= self.max_pages {
+            return Err(refuse(Word::Store, "SCAN exceeds the page limit"));
+        }
+        self.pages += 1;
+        Ok(())
+    }
+
+    fn retain(&self, count: usize) -> Result<(), Refusal> {
+        if count > self.max_keys {
+            return Err(refuse(Word::Store, "SCAN exceeds the collected key limit"));
+        }
+        Ok(())
+    }
+}
+
+/// SCAN callers use a literal prefix followed by `*`, except the legacy exclusion.
+/// SSCAN members are opaque values and never pass through this check.
+fn scan_name(pattern: &[u8], key: &[u8]) -> bool {
+    if pattern == OLD {
+        return key
+            .strip_prefix(LIVE)
+            .is_some_and(|rest| rest.first().is_some_and(|b| *b != b'v'));
+    }
+    pattern
+        .strip_suffix(b"*")
+        .is_some_and(|prefix| key.starts_with(prefix))
+}
+
 /// The fenced release: deletes the lease only while it is still this attempt's.
 pub(crate) const RELEASE: &[u8] =
     b"if redis.call('GET',KEYS[1])==ARGV[1] then redis.call('DEL',KEYS[1]) return 1 end return 0";
@@ -618,8 +669,21 @@ fn int<'a>(v: u64) -> Cell<'a> {
     Cell::Int(i64::try_from(v).unwrap_or(i64::MAX))
 }
 
-fn opt_int<'a>(v: Option<u64>) -> Cell<'a> {
-    v.map_or(Cell::Null, int)
+/// Legacy unsigned fields must fit R0's signed integer cells without changing their value.
+fn legacy_numbers<const N: usize>(
+    key: &[u8],
+    fields: [(&str, Option<u64>); N],
+) -> Result<[Cell<'static>; N], Refusal> {
+    let mut cells = [Cell::Null; N];
+    for (cell, (field, value)) in cells.iter_mut().zip(fields) {
+        if let Some(value) = value {
+            *cell = Cell::Int(
+                i64::try_from(value)
+                    .map_err(|_| unread(key, &format!("{field} exceeds the R0 integer range")))?,
+            );
+        }
+    }
+    Ok(cells)
 }
 
 fn opt_text(v: Option<&str>) -> Cell<'_> {
@@ -641,7 +705,7 @@ struct Sink<'a> {
     mode: Mode,
     lease: &'a str,
     import: &'a str,
-    batch: Vec<Vec<u8>>,
+    batch: Vec<Zeroizing<Vec<u8>>>,
     /// The rows so far, chained: sha256(previous ‖ key ‖ value).
     digest: [u8; 32],
     /// Rows seen: a read-only pass renews the lease every page.
@@ -665,23 +729,24 @@ impl<'a> Sink<'a> {
         &mut self,
         s: &mut S,
         key: Vec<u8>,
-        mut value: Vec<u8>,
+        value: Vec<u8>,
     ) -> Result<(), Refusal> {
-        let mut link = Vec::with_capacity(32 + key.len() + value.len());
-        link.extend_from_slice(&self.digest);
-        link.extend_from_slice(&key);
-        link.extend_from_slice(&value);
-        self.digest = Sha256::digest(&link).into();
-        link.zeroize();
+        let value = Zeroizing::new(value);
+        self.digest = Sha256::new()
+            .chain_update(self.digest)
+            .chain_update(&key)
+            .chain_update(value.as_slice())
+            .finalize()
+            .into();
         let physical = format!("{}{}", self.import, Hex(&key)).into_bytes();
-        let mut stored = Vec::with_capacity(value.len() + 1);
+        let mut stored = Zeroizing::new(Vec::with_capacity(value.len() + 1));
         stored.push(1);
         stored.extend_from_slice(&value);
-        value.zeroize();
+        drop(value);
         match self.mode {
-            Mode::Discard => stored.zeroize(),
+            Mode::Discard => {}
             Mode::Write => {
-                self.batch.push(physical);
+                self.batch.push(Zeroizing::new(physical));
                 self.batch.push(stored);
                 if self.batch.len() >= 2 * PAGE {
                     self.flush(s).await?;
@@ -690,11 +755,10 @@ impl<'a> Sink<'a> {
             Mode::Check => {
                 let get: [&[u8]; 2] = [b"GET", &physical];
                 let held = s.call(&get).await.map_err(store("GET"))?;
-                let same = matches!(&held, Value::Data(v) if *v == stored);
+                let same = matches!(&held, Value::Data(v) if v.as_slice() == stored.as_slice());
                 if let Value::Data(mut v) = held {
                     v.zeroize();
                 }
-                stored.zeroize();
                 if !same {
                     return Err(refuse(
                         Word::Verify,
@@ -716,7 +780,7 @@ impl<'a> Sink<'a> {
 
     /// Writes the page (or renews the lease when nothing is written), then wipes it.
     async fn flush<S: Server>(&mut self, s: &mut S) -> Result<(), Refusal> {
-        let page: Vec<&[u8]> = self.batch.iter().map(Vec::as_slice).collect();
+        let page: Vec<&[u8]> = self.batch.iter().map(|v| v.as_slice()).collect();
         let done = if self.mode != Mode::Write {
             fenced(s, self.lease, b"R", &[]).await
         } else if page.is_empty() {
@@ -725,9 +789,6 @@ impl<'a> Sink<'a> {
             fenced(s, self.lease, b"I", &page).await
         };
         drop(page);
-        for v in &mut self.batch {
-            v.zeroize();
-        }
         self.batch.clear();
         done
     }
@@ -751,7 +812,7 @@ async fn fenced<S: Server>(
             return Err(refuse(
                 Word::Store,
                 format!("MOVE155 answered {}", other.shape()),
-            ))
+            ));
         }
     };
     let (what, key) = answer.split_once(' ').unwrap_or((answer.as_str(), ""));
@@ -788,7 +849,9 @@ async fn sweep<S: Server>(
 ) -> Result<(u64, Option<Vec<u8>>), Refusal> {
     let (mut found, mut first) = (0, None);
     let mut cursor = b"0".to_vec();
+    let mut budget = CursorBudget::new();
     loop {
+        budget.page()?;
         let (next, keys) = page(
             s,
             &[b"SCAN".as_slice()],
@@ -850,7 +913,7 @@ async fn page<S: Server>(
     let answer = match s.call(&args).await {
         Ok(answer) => answer,
         Err(fail) if fail.text.starts_with("WRONGTYPE") => {
-            return Err(unread(head[head.len() - 1], "it is not a set"))
+            return Err(unread(head[head.len() - 1], "it is not a set"));
         }
         Err(fail) => return Err(store("SCAN")(fail)),
     };
@@ -863,11 +926,24 @@ async fn page<S: Server>(
     else {
         return Err(shape());
     };
+    let pattern = if head[0] == b"SCAN" {
+        Some(
+            tail.windows(2)
+                .find(|pair| pair[0] == b"MATCH")
+                .map(|pair| pair[1])
+                .ok_or_else(shape)?,
+        )
+    } else {
+        None
+    };
     let mut keys = Vec::with_capacity(items.len());
     for item in items {
         let Value::Data(key) = item else {
             return Err(shape());
         };
+        if pattern.is_some_and(|p| !scan_name(p, &key)) {
+            return Err(shape());
+        }
         keys.push(key);
     }
     Ok((next, keys))
@@ -881,9 +957,16 @@ async fn cursor_all<S: Server>(
 ) -> Result<BTreeSet<Vec<u8>>, Refusal> {
     let mut out = BTreeSet::new();
     let mut cursor = b"0".to_vec();
+    let mut budget = CursorBudget::new();
     loop {
+        budget.page()?;
         let (next, keys) = page(s, head, &cursor, tail).await?;
-        out.extend(keys);
+        for key in keys {
+            if out.len() == budget.max_keys && !out.contains(&key) {
+                budget.retain(out.len() + 1)?;
+            }
+            out.insert(key);
+        }
         if next == b"0" {
             return Ok(out);
         }
@@ -1006,9 +1089,10 @@ async fn convert<S: Server>(
         let members = zpage(s, &set, start).await?;
         for member in &members {
             let a: OldAudit = parse(member, &set)?;
+            let [seq, ts] = legacy_numbers(&set, [("seq", Some(a.seq)), ("ts", Some(a.ts))])?;
             let row = [
-                int(a.seq),
-                int(a.ts),
+                seq,
+                ts,
                 Cell::Text(&a.action),
                 Cell::Text(&a.resource),
                 Cell::Text(&a.outcome),
@@ -1016,7 +1100,7 @@ async fn convert<S: Server>(
                 Cell::Text(&a.prev_hash),
                 Cell::Text(&a.hash),
             ];
-            emit(s, sink, t, table::AUDIT, &[int(a.seq)], &row, 1).await?;
+            emit(s, sink, t, table::AUDIT, &[seq], &row, 1).await?;
         }
         if members.len() < PAGE {
             break;
@@ -1106,7 +1190,16 @@ struct OldKey {
 #[derive(serde::Deserialize)]
 struct OldCredential {
     meta: OldMeta,
-    secret: String,
+    #[serde(deserialize_with = "secret_string")]
+    secret: Zeroizing<String>,
+}
+
+/// Wrap the field immediately: a later malformed or duplicate field also drops it through a wiping owner.
+fn secret_string<'de, D>(deserializer: D) -> Result<Zeroizing<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <String as serde::Deserialize>::deserialize(deserializer).map(Zeroizing::new)
 }
 
 #[derive(serde::Deserialize)]
@@ -1157,6 +1250,15 @@ async fn keys<S: Server>(
                 continue;
             };
             let k: OldKey = parse(&json, &at)?;
+            let [created_at, expires_at, deleted_at, revision] = legacy_numbers(
+                &at,
+                [
+                    ("created_at", Some(k.created_at)),
+                    ("expires_at", k.expires_at),
+                    ("deleted_at", k.deleted_at),
+                    ("revision", Some(k.revision)),
+                ],
+            )?;
             let encode = |e: String| unread(&at, &format!("a field does not re-encode ({e})"));
             let pools = k
                 .allowed_pools
@@ -1172,10 +1274,10 @@ async fn keys<S: Server>(
                 Cell::Text(&labels),
                 Cell::Int(i64::from(k.enabled)),
                 Cell::Text(&k.generation_hash),
-                int(k.created_at),
-                opt_int(k.expires_at),
-                opt_int(k.deleted_at),
-                int(k.revision),
+                created_at,
+                expires_at,
+                deleted_at,
+                revision,
             ];
             legacy_row(s, sink, t, &KEYS, &row).await?;
         }
@@ -1204,13 +1306,21 @@ async fn credentials<S: Server>(
                 Some(()) => get(s, &at).await?,
                 None => None,
             };
-            let Some(mut json) = read else {
+            let Some(json) = read else {
                 t.ignored += 1;
                 continue;
             };
-            let parsed: Result<OldCredential, _> = parse(&json, &at);
-            json.zeroize();
-            let mut c = parsed?;
+            let c: OldCredential = parse(&Zeroizing::new(json), &at)?;
+            let [created_at, updated_at, expires_at, revoked_at, revision] = legacy_numbers(
+                &at,
+                [
+                    ("meta.created_at", Some(c.meta.created_at)),
+                    ("meta.updated_at", Some(c.meta.updated_at)),
+                    ("meta.expires_at", c.meta.expires_at),
+                    ("meta.revoked_at", c.meta.revoked_at),
+                    ("meta.revision", Some(c.meta.revision)),
+                ],
+            )?;
             // serde's variant names, exact (§0, r36); the R0 cell takes 1.6's lowercase words.
             let form = match c.meta.secret_form.as_str() {
                 "None" => "none",
@@ -1219,7 +1329,6 @@ async fn credentials<S: Server>(
                 _ => "",
             };
             if form.is_empty() {
-                c.secret.zeroize();
                 return Err(unread(
                     &at,
                     "its secret_form is not None, Recoverable or Digest",
@@ -1239,16 +1348,14 @@ async fn credentials<S: Server>(
                     Cell::Text(&c.secret)
                 },
                 Cell::Text(form),
-                int(m.created_at),
-                int(m.updated_at),
-                opt_int(m.expires_at),
-                opt_int(m.revoked_at),
+                created_at,
+                updated_at,
+                expires_at,
+                revoked_at,
                 opt_text(m.revoke_reason.as_deref()),
-                int(m.revision),
+                revision,
             ];
-            let done = emit(s, sink, t, table::CREDENTIAL, &[Cell::Text(&m.id)], &row, 1).await;
-            c.secret.zeroize();
-            done?;
+            emit(s, sink, t, table::CREDENTIAL, &[Cell::Text(&m.id)], &row, 1).await?;
         }
         if members.len() < PAGE {
             return Ok(());
@@ -1386,11 +1493,23 @@ async fn source_rows<S: Server>(s: &mut S) -> Result<[u64; TAGS], Refusal> {
     // The legacy tables (keys, usage, metering) are counted together under R0_ROW, as they are written.
     let row = usize::from(table::ROW);
     let mut n = [0_u64; TAGS];
-    n[row] = count(
-        s,
-        &[b"ZCARD".as_slice(), b"busbar155:keys:byrev".as_slice()],
-    )
-    .await?;
+    let mut start = 0;
+    loop {
+        let members = zpage(s, b"busbar155:keys:byrev", start).await?;
+        let rows: Vec<Vec<u8>> = members
+            .iter()
+            .map(|id| [SAVED, b"key:".as_slice(), id.as_slice()].concat())
+            .collect();
+        if !rows.is_empty() {
+            let mut exists: Vec<&[u8]> = vec![b"EXISTS".as_slice()];
+            exists.extend(rows.iter().map(Vec::as_slice));
+            n[row] += count(s, &exists).await?;
+        }
+        if members.len() < PAGE {
+            break;
+        }
+        start += PAGE;
+    }
     let mut start = 0;
     loop {
         let members = zpage(s, b"busbar155:creds:byrev", start).await?;
@@ -1552,13 +1671,13 @@ fn fit_refusal(arm: Arm, unfit: &Unfit) -> Refusal {
                     "{}; point `url` at the primary, then start 1.6.0",
                     unfit.text()
                 ),
-            )
+            );
         }
         _ => {
             return refuse(
                 Word::Config,
                 format!("{}; fix the server setting, then start 1.6.0", unfit.text()),
-            )
+            );
         }
     };
     let text = match arm {
@@ -1619,7 +1738,7 @@ async fn live_writers<S: Server>(s: &mut S, db: i64) -> Result<(), Refusal> {
             return Err(refuse(
                 Word::Store,
                 format!("CLIENT ID answered {}", other.shape()),
-            ))
+            ));
         }
     };
     let list: [&[u8]; 2] = [b"CLIENT", b"LIST"];
@@ -1635,7 +1754,7 @@ async fn live_writers<S: Server>(s: &mut S, db: i64) -> Result<(), Refusal> {
                 return Err(refuse(
                     Word::Store,
                     format!("CLIENT LIST answered {}", other.shape()),
-                ))
+                ));
             }
         };
         if found.is_empty() {
@@ -1757,7 +1876,9 @@ pub(crate) async fn preflight<S: Server>(s: &mut S) -> Result<Tally, Refusal> {
 /// kept, and no other client waits behind it.
 pub(crate) async fn foreign<S: Server>(s: &mut S, prefix: &[u8]) -> Result<bool, Refusal> {
     let mut cursor = b"0".to_vec();
+    let mut budget = CursorBudget::new();
     loop {
+        budget.page()?;
         let (next, keys) = page(
             s,
             &[b"SCAN".as_slice()],
@@ -1809,7 +1930,9 @@ async fn get<S: Server>(s: &mut S, key: &[u8]) -> Result<Option<Vec<u8>>, Refusa
 /// The first `busbar:*` key other than the lease, if any.
 async fn first_key<S: Server>(s: &mut S) -> Result<Option<Vec<u8>>, Refusal> {
     let mut cursor = b"0".to_vec();
+    let mut budget = CursorBudget::new();
     loop {
+        budget.page()?;
         let (next, keys) = page(
             s,
             &[b"SCAN".as_slice()],

@@ -22,9 +22,8 @@ at the pin); change them there, not here.
 ## This repo tests itself against busbar
 
 Internal CI tests against the commit in `.busbar-ref`. It runs formatting,
-strict Clippy, dependency checks and this repository's ordinary Rust tests. The tests load the
-actual linked door and the freshly built library through the public plugin loader. CI exports the
-absolute library path as `BUSBAR_PLUGIN_CDYLIB`; a missing library fails the tests.
+strict Clippy, dependency checks and this repository's ordinary Rust tests. The store conformance tests drive the linked plugin through the safe test host. CI also builds
+the dropped-in library and exports its absolute path as `BUSBAR_PLUGIN_CDYLIB`.
 
 Keep product assertions in this repository. Exercise both actual loading paths and retain negative
 cases that distinguish a refused input or failed operation from success. There is no shared kind
@@ -39,7 +38,7 @@ this does not make the two complete dependency graphs or every resolved version 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --release --locked -p busbar-store-valkey-plugin --lib
+cargo build --release --locked -p busbar-store-valkey-plugin --lib --features dropped-in
 BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_store_valkey_plugin.so" cargo test --release --workspace --locked
 ```
 

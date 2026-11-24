@@ -1389,3 +1389,42 @@ fn legacy_unsigned_fields_refuse_overflow_before_poison_and_preserve_the_boundar
         }
     }
 }
+
+#[test]
+fn cursor_page_and_retained_key_limits_are_inclusive() {
+    let mut budget = CursorBudget::within(2, 2);
+    assert!(budget.page().is_ok());
+    assert!(budget.page().is_ok());
+    assert_eq!(budget.page().unwrap_err().word, Some(Word::Store));
+    assert!(budget.retain(2).is_ok());
+    assert_eq!(budget.retain(3).unwrap_err().word, Some(Word::Store));
+}
+
+#[test]
+fn scan_literal_prefix_and_legacy_exclusion_match_callers() {
+    assert!(scan_name(b"busbar155:usage:*", b"busbar155:usage:"));
+    assert!(!scan_name(b"busbar155:usage:*", b"x"));
+    assert!(!scan_name(b"busbar155:usage:*", b"busbar155:metering:x"));
+    assert!(scan_name(OLD, b"busbar:schema"));
+    assert!(scan_name(OLD, b"busbar:migrate:lock"));
+    assert!(scan_name(OLD, b"busbar:V"));
+    assert!(!scan_name(OLD, b"busbar:"));
+    assert!(!scan_name(OLD, b"busbar:v4:metadata"));
+    assert!(!scan_name(OLD, b"busbar155:schema"));
+}
+
+#[test]
+fn sscan_members_remain_opaque() {
+    let mut fake = Fake::fit();
+    fake.put(
+        "members",
+        Item::Set([s("x"), s("outside:prefix")].into_iter().collect()),
+    );
+    let members = block(cursor_all(
+        &mut fake,
+        &[b"SSCAN", b"members"],
+        &[b"COUNT", SCAN_COUNT],
+    ))
+    .unwrap();
+    assert_eq!(members, [s("x"), s("outside:prefix")].into_iter().collect());
+}

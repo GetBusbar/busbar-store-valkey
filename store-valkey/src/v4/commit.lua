@@ -130,6 +130,17 @@ for ns,_ in pairs(spaces) do
     put(k,string.char(1)..next)
     if not old then add_index(k) end
 end
+-- ZADD and ZREM must not discover a wrong-type index after the slot row or MSET is
+-- published. Check each affected index once against the pre-publication state.
+local checked_indexes={}
+local function check_index(k)
+    if checked_indexes[k] then return end
+    local kind=redis.call('TYPE',k).ok
+    if kind~='none' and kind~='zset' then error('V4_CORRUPT') end
+    checked_indexes[k]=true
+end
+for _,a in ipairs(adds) do check_index(a[1]) end
+for _,d in ipairs(drops) do check_index(d[1]) end
 -- No authoritative write has occurred. Stage the slot bytes, reply and complete MSET arguments before
 -- publication. Tail calls avoid unpack's stack cap; native command allocation and crash recovery still require
 -- separate qualification.

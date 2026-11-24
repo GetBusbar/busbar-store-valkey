@@ -27,8 +27,8 @@ loads it in-process at boot. One
 Valkey behind a fleet of busbar nodes means every record core commits is shared
 across the fleet — the multi-node story a single-file store cannot offer.
 
-Use a standalone or replicated Valkey endpoint. Valkey Cluster is unsupported: the store's
-multi-key transactions and scripts span keys without a shared cluster hash tag.
+Use a standalone Valkey 8+ primary, optionally with replicas. Valkey Cluster is unsupported;
+open checks the server version, topology and writable primary role.
 
 ### Renamed: `redis` → `valkey` (BREAKING)
 
@@ -54,11 +54,10 @@ breaking changes, and none is silently compatible:
   identity is **v1.0.5**.
 
 Internally, the lib/plugin crates are `busbar-store-valkey` /
-`busbar-store-valkey-plugin`, the store type is `ValkeyStore`, and the test
-env var is `VALKEY_URL`. The only pre-fork spellings left in this tree are
-things upstream owns and we cannot rename: the RESP driver crate on crates.io
-(still published under its pre-fork name) and the `redis://` / `rediss://` URL
-schemes that driver parses. Nothing busbar-owned says "redis" any more.
+`busbar-store-valkey-plugin`, and the store type is `ValkeyStore`. Tests locate a disposable
+server through `BUSBAR_VALKEY_SERVER` or `valkey-server` on `PATH`. The upstream test client
+crate and compatible URL schemes retain the `redis` spelling, as do historical migration
+diagnostics.
 
 ### Versioning
 
@@ -73,17 +72,18 @@ explicitly in production; do not assume they move together.
 Stop every older busbar node before opening this build on the existing Valkey. The first open converts
 a busbar 1.5.5 keyspace in place (see [The store's own upgrade](#the-stores-own-upgrade) below) and writes
 its marker last, so a crash mid-upgrade re-runs the step on the next open (two nodes upgrading at once land
-in the same place). A keyspace this build already converted costs one read. A keyspace written by a newer
+in the same place). An already converted keyspace is detected with one marker read; open also
+checks server fitness and scans for foreign keys. A keyspace written by a newer
 store is refused; run a build of that version or later.
 
-The server must run `maxmemory-policy noeviction`; the connect step refuses to start otherwise.
+The server must run `maxmemory-policy noeviction`; `open` refuses to start otherwise.
 
 It is a `cdylib` that implements busbar's MIN-3 store kind (`busbar_plugin_abi::Store`: `read`, `scan`,
 `commit`, `clock` and `info`, plus `Open`) and is loaded in-process by busbar — `dlopen`'d, not spawned as a
 separate process. The logic crate states the store's header (`plugin!`, `busbar_store_valkey::PLUGIN`); the cdylib
 exports it (`export!`), and a busbar build can LINK `&PLUGIN` as a row. Both run the same code.
 
-The store is a driver: it keeps neutral records in Valkey, one key per record under `busbar:v4:{<dataset>}:r:<namespace>:<key>` (hex components), and one hash of slot rows per writer under `busbar:v4:{<dataset>}:s:<writer>`. Each op is one script (`src/v4/*.lua`), one atomic native transaction: `commit.lua` is STORE-TRANSACTIONS §2.5 M1 (bind to the dataset, the slot row with its replay, STALE and OPID_CONFLICT, the fences, the time guard, the predicates, one MSET, the generation bump of every mutated namespace). Core owns every domain record, the fences, the retries and the readback; the store knows no writer, epoch, closure or upgrade of its own.
+The store is a driver: it keeps neutral records in Valkey, one key per record under `busbar:v4:{<dataset>}:r:<namespace>:<key>` (hex components), and one hash of slot rows per writer under `busbar:v4:{<dataset>}:s:<writer>`. Each op is one script (`store-valkey/src/v4/*.lua`), one atomic native transaction: `commit.lua` is STORE-TRANSACTIONS §2.5 M1 (bind to the dataset, the slot row with its replay, STALE and OPID_CONFLICT, the fences, the time guard, the predicates, one MSET, the generation bump of every mutated namespace). Core owns every domain record, the fences, the retries and the readback; the store knows no writer, epoch, closure or upgrade of its own.
 
 - **Multi-node deployments**: a fleet of busbar nodes sharing one Valkey
   instance shares every record core commits through the store kind — the
@@ -97,16 +97,14 @@ that turns the engine's JSON config into a `ValkeyStore` — lives in the
 `busbar-store-valkey` library crate it re-exports, in the `store-valkey/`
 directory of this repository.
 
-The store holds **no socket and no TLS stack of its own**: it declares one
-outbound `tcp` need and speaks RESP2 over the connection busbar's connector
-dials, secures and wakes for it. The store keeps up to eight connections across ops
-(each dialled, secured, `AUTH`, `SELECT` once); one op holds one connection, and a read that has nothing yet pends on the op's ticket
-instead of blocking a thread. 1.5.5's reconnect-and-retry is kept: a dropped
-connection is re-dialled and a read (or idempotent write) retried once on the
-fresh one; the non-idempotent writes are never replayed. `open` only parses the
-settings; its connect step makes the first connection, migrates the schema and
-checks `maxmemory-policy noeviction`, so an unreachable or misconfigured server
-still refuses the store at boot, in the store's own words.
+The store holds **no socket and no TLS stack of its own**: it speaks RESP2 over a connection
+busbar's connector dials, secures, pools and wakes for it. Each op borrows one host connection;
+the store remembers which pooled connection IDs have completed `AUTH` and `SELECT`.
+Connection failures return to core, which owns retries and commit readback. A `NOSCRIPT`
+reply triggers one script reload and retry because the server has not executed that script.
+`open` parses settings, dials the first connection, migrates the keyspace and verifies server
+fitness, including `maxmemory-policy noeviction` and the AOF requirements for local durability.
+An unreachable or misconfigured server therefore refuses the store at boot.
 
 ## Config
 
@@ -124,7 +122,8 @@ config, mirroring how the Postgres store plugin receives its libpq URL:
 | `input_budget` | no | `67108864` | The most request or reply bytes one entry holds. |
 
 `connect_timeout_ms`, a 1.5.x setting, is moved by the store's own `open` to busbar's per-instance limits
-(`limits.connect_timeout_ms`) and dropped from the bag. Every other 1.5.x key the store never read is dropped with
+(`limits.connect_timeout_ms`) when it is a positive integer; otherwise it is dropped. In both
+cases it leaves the bag. Every other 1.5.x key the store never read is dropped with
 one report line each. `open` states the canonical bag back (`url`, `durability`, `input_budget`), so a second
 open of it changes nothing.
 
@@ -134,34 +133,39 @@ The URL's password is held in a wiping buffer and written once, into the `AUTH` 
 
 `open` is the migration, on every load path (boot, reload, admin install): it converts the settings bag, then a
 1.5.5 keyspace (detect, server fit, lease, preflight, the recoverable-credential gate
-`migrate_admit`, poison, move, copy every 1.5.5 key, field for field and with no meaning attached, as an opaque
-legacy row (table, then cells) into the import namespace for core's migration to interpret, verify both ways,
+`migrate_admit`, poison, move, copy records returned by the 1.5.5 read paths as legacy
+rows (table, then cells) into the import namespace for core's migration to interpret, verify both ways,
 record), then binds to the
-dataset its marker names. Current data costs one read. Data written by a newer store is refused R_VERSION; a
+dataset its marker names. Current data detection costs one marker read; open also checks server
+fitness and scans for foreign keys. Data written by a newer store is refused R_VERSION; a
 pre-release 1.6.0 format (physical version 1 or 2) is refused with an explanation. A live 1.5.5 writer, or a peer
 holding the lease, is refused R_CONFLICT or waited on, and nothing is written.
 
 ## Differences from 1.5.5
 
-The store refuses unknown URL query options instead of silently ignoring them. RESP replies
-are bounded to 512 MiB including framing, one million array entries and 64 KiB status/header
-lines; SCAN is bounded to one million pages per operation and one million collected keys.
-Malformed replies and control characters in server diagnostics are handled defensively.
+The store refuses unknown URL query options instead of silently ignoring them. Each connection
+bounds complete RESP replies, including framing, by `input_budget` (64 MiB by default),
+with at most one million array entries and 64 KiB status/header lines. A SCAN or SSCAN walk
+accepts up to one million pages and retains up to one million distinct matching keys. Malformed replies and control
+characters in server diagnostics are handled defensively.
 
 ## Build
 
 Needs a Rust toolchain ([rustup](https://rustup.rs); `rust-toolchain.toml` pins the version CI uses).
 Nothing else: busbar is a pinned git dependency (see [Dependencies](#dependencies)).
 
+Build the dropped-in artifact separately from ordinary test units so it exports the plugin header:
+
 ```sh
-cargo build --release      # cdylib: target/release/libbusbar_store_valkey_plugin.{so,dylib}
-cargo test                 # the store's suite, the linked + dropped-in conformance, the end-to-end tests
-cargo clippy --workspace --all-targets -- -D warnings
+cargo build --release --locked -p busbar-store-valkey-plugin --lib --features dropped-in
+# target/release/libbusbar_store_valkey_plugin.{so,dylib}
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all -- --check
 ```
 
-The end-to-end tests boot a REAL `busbar`; they build it from a busbar checkout named by
-`BUSBAR_CHECKOUT` (default: a sibling `../busbar`), which must be at the `.busbar-ref` rev.
+The live tests need a Valkey 8+ server binary (`BUSBAR_VALKEY_SERVER`, otherwise `valkey-server`
+on `PATH`); fixtures start isolated disposable processes. Builds, linting and tests run in CI.
 
 ### Dependencies
 
@@ -207,35 +211,17 @@ for the full store config reference.
 
 ## Tests
 
-`cargo test` runs the pure unit tests (config parsing) and the real-ABI
-end-to-end test in [`store-valkey-plugin/tests/e2e.rs`](store-valkey-plugin/tests/e2e.rs), which `dlopen`s the
-*built* cdylib over the real `busbar-plugin-loader` ABI seam — the same
-seam busbar's engine uses — against a **real, live Valkey** (not a mock
-or an in-process fake).
+The unit suite covers settings, URLs, RESP framing and the store's request builders, answer
+decoders and Lua scripts. Native script tests use disposable Valkey processes and independently
+read stored bytes with the upstream RESP client. Migration tests exercise the 1.5.5 conversion
+through a scripted server.
 
-Unlike a file-backed store, Valkey has no "reopen the same file"
-persistence check available — so this crate's coverage proves
-persistence the way that's actually meaningful for a shared backend:
-write a key/usage through the `dlopen`'d plugin over the C ABI, drop the
-plugin (closing its connection), then read the SAME Valkey instance back
-through a **fresh connection** — the same library's linked door opened
-through `busbar-plugin-loader` and the same store ABI. The admin e2e test
-also reads the stored bytes through the independent upstream RESP client. These checks prove that
-`store: valkey` operations over the ABI actually land in Valkey, not just
-in an in-process cache.
-
-The live-Valkey coverage is gated on the `VALKEY_URL` environment
-variable: it skips cleanly when unset locally (no server needed for a
-default `cargo test`), but under CI (`CI` set) a missing `VALKEY_URL` is
-a **hard failure**, never a silent skip.
-Destructive namespace tests run in both the normal suite and CI's `--ignored` pass.
-Their private databases are protected for the complete fixture lifetime by endpoint-and-database
-file locks shared across test binaries and nextest processes. They flush before use and on drop,
-including panic unwinding; the shared database selected by `VALKEY_URL` is never flushed. See
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml), which runs a
-real `valkey/valkey:8` GitHub Actions service container on every push and PR.
-On macOS, where GitHub runs no service containers, CI starts a brew-installed `valkey-server`
-instead.
+[`store-valkey-plugin/tests/conformance.rs`](store-valkey-plugin/tests/conformance.rs) drives
+the linked plugin header through `busbar-plugin-test` store and migration suites. Each case
+uses its own durable disposable Valkey server, with loopback connections provided by the safe
+test host. The ABI scan enforces the safe test boundary. Host connection pooling, TLS and
+full engine boot are covered by the host SDK and QA rather than this repository's old kernel
+e2e tests. See [ASSERTION-MIGRATION.md](ASSERTION-MIGRATION.md) for the MIN-3 test ledger.
 
 ## License
 
