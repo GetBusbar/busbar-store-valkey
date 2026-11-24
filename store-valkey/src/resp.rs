@@ -107,8 +107,8 @@ impl RedisError {
         }
     }
 
-    /// The store's own refusal of an op (an unknown id, a tombstoned id): `text` reads verbatim,
-    /// with no ` - Client` suffix, in the siblings' `<op>: <reason>` shape.
+    /// The store's own refusal (a script the server lost, a refused URL form): `text` reads verbatim, in the
+    /// siblings' `<op>: <reason>` shape.
     #[must_use]
     pub fn refused(text: impl Into<String>) -> Self {
         Self {

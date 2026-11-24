@@ -46,6 +46,8 @@ struct Fake {
     dead: bool,
     /// Run once, right after the first IMPORT page is written.
     hook: Option<fn(&mut Fake)>,
+    /// Run once, as the first `CLIENT LIST` is answered: a peer acting between detect and the list.
+    on_list: Option<fn(&mut Fake)>,
 }
 
 /// This connection's `CLIENT ID`.
@@ -110,6 +112,7 @@ impl Fake {
             kill: None,
             dead: false,
             hook: None,
+            on_list: None,
         }
     }
     /// 1.5.5's markers alone: `busbar:schema` 6, a revision and a key index.
@@ -354,7 +357,12 @@ impl Fake {
                     ..Fail::default()
                 });
             }
-            ("CLIENT", Some("LIST")) => data(self.clients.clone()),
+            ("CLIENT", Some("LIST")) => {
+                if let Some(peer) = self.on_list.take() {
+                    peer(self);
+                }
+                data(self.clients.clone())
+            }
             ("SET", _) if self.lease_busy > 0 => {
                 self.lease_busy -= 1;
                 Value::Nil
@@ -1585,4 +1593,71 @@ fn exists_count_is_bounded_by_named_keys_including_duplicates() {
         count_value(&args, Value::Nil).unwrap_err().word,
         Some(Word::Store)
     );
+}
+
+/// The verify's source count is a read-only pass under the 30 s lease: it renews the lease every page, so a
+/// 1.5.5 keyspace with more usage hashes than one page holds does not lose the lease to its own walk, and a
+/// lease another node took is noticed there.
+#[test]
+fn the_source_count_renews_the_lease_every_page() {
+    let mut fake = Fake::fit();
+    fake.put("busbar:migrate:lock", str_item("token"));
+    let hashes = 2 * PAGE + 1;
+    for n in 0..hashes {
+        fake.put(
+            &format!("busbar155:usage:{n:05}"),
+            hash(&[("requests", "1")]),
+        );
+    }
+    let counted = block(source_rows(&mut fake, "token")).expect("counted under the lease");
+    assert_eq!(counted[usize::from(table::ROW)], hashes as u64);
+    assert_eq!(fake.fenced, 2, "one renewal per full page of usage hashes");
+
+    fake.keys.remove(LOCK);
+    let lost = block(source_rows(&mut fake, "token")).unwrap_err();
+    assert_eq!(lost.text, LEASE_LOST);
+}
+
+/// A peer 1.6 node that finishes the upgrade between this node's detect and its live-writer check serves through
+/// unnamed connections: they read as live writers, but the keyspace is current, so the open binds instead of
+/// refusing LIVE_WRITER, and nothing is written.
+#[test]
+fn a_peer_finishing_the_upgrade_during_the_live_writer_check_binds_current() {
+    let mut fake = Fake::fixture();
+    fake.clients = format!(
+        "id={OWN} addr=127.0.0.1:50000 name=busbar-1.6 flags=N db=0\n\
+         id=12 addr=10.0.0.5:43000 name= flags=N db=0\n"
+    );
+    fake.on_list = Some(|peer| {
+        peer.keys
+            .insert(META.to_vec(), Item::Str(native(PHYSICAL_VERSION)));
+    });
+    let before = fake.clone();
+    let (arm, report) = block(run(&mut fake, &plan(true), &mut never)).expect("bound");
+    assert_eq!(arm, Arm::Current);
+    assert!(report.is_none());
+    assert_eq!(fake.fenced, 0, "no fenced write");
+    let mut expected = before.keys;
+    expected.insert(META.to_vec(), Item::Str(native(PHYSICAL_VERSION)));
+    assert_eq!(fake.keys, expected);
+}
+
+/// Text the server chose reaches the operator escaped: a client name or a setting value carrying a terminal
+/// escape or a line break is reported with the control characters spelled out, never raw.
+#[test]
+fn server_chosen_text_is_escaped_before_it_is_reported() {
+    let list = format!("id={OWN} name=busbar-1.6 flags=N db=0\nid=12 addr=10.0.0.5:1 name=\u{1b}[2J flags=N db=0\n");
+    let found = others(list.as_bytes(), 0, OWN);
+    assert_eq!(found, ["id=12 addr=10.0.0.5:1 name=\\u{1b}[2J"]);
+    assert_eq!(
+        lossy(b"busbar:keys:\x1b]0;x\x07\r\n"),
+        "busbar:keys:\\u{1b}]0;x\\u{7}\\r\\n"
+    );
+
+    let mut fake = Fake::fit();
+    fake.timeout = "30\u{1b}[2J";
+    let warn = block(idle_timeout(&mut fake))
+        .unwrap()
+        .expect("a nonzero timeout");
+    assert_eq!(warn, "30\\u{1b}[2J");
 }

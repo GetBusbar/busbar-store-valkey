@@ -130,6 +130,19 @@ fn unix_socket_urls_parse_as_the_upstream_driver_read_them() {
             .to_string(),
         "Invalid database number - InvalidClientConfig"
     );
+    // A path or user that is not UTF-8 is refused, never dialled or sent as a rewritten name.
+    assert_eq!(
+        parse_target("unix:///run/%FF.sock")
+            .unwrap_err()
+            .to_string(),
+        "Socket path is not valid UTF-8 - InvalidClientConfig"
+    );
+    assert_eq!(
+        parse_target("unix:///run/v.sock?user=%FF&pass=x")
+            .unwrap_err()
+            .to_string(),
+        "Username is not valid UTF-8 string - InvalidClientConfig"
+    );
 }
 
 #[test]

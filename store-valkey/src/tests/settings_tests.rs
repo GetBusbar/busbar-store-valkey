@@ -366,3 +366,29 @@ fn the_bag_reader_refuses_exactly_what_serde_json_refused() {
         .iter()
         .any(|l| l == "removed settings.pool: the valkey store never used this setting"));
 }
+
+/// `input_budget` reads every whole number the schema's `integer` admits (a fraction or an exponent that is
+/// whole), saturates one past the address space, and refuses anything else with the one sentence.
+#[test]
+fn the_budget_reads_every_whole_number_the_schema_admits() {
+    let budget = |n: &str| {
+        ok(&format!(
+            r#"{{"url":"redis://h","durability":"local","input_budget":{n}}}"#
+        ))
+        .budget
+    };
+    assert_eq!(budget("4096"), 4096);
+    assert_eq!(budget("4096.0"), 4096);
+    assert_eq!(budget("1e3"), 1000);
+    assert_eq!(budget("18446744073709551615"), isize::MAX as usize);
+    assert_eq!(budget("1e30"), isize::MAX as usize);
+    for bad in ["0", "0.0", "-1", "-1e3", "1.5", "\"4096\"", "null", "true"] {
+        assert_eq!(
+            err(&format!(
+                r#"{{"url":"redis://h","durability":"local","input_budget":{bad}}}"#
+            )),
+            "invalid valkey plugin config: `input_budget` must be a positive integer (bytes)",
+            "{bad}"
+        );
+    }
+}

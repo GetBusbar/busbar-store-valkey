@@ -96,6 +96,25 @@ impl Raw<'_> {
         std::str::from_utf8(self.text).ok()?.parse().ok()
     }
 
+    /// A byte count the schema's `integer` admits: a whole number, also when written with a fraction or an
+    /// exponent (`4096.0`, `1e3`). One past the address space saturates at `isize::MAX` (the most any buffer
+    /// can hold, so it bounds nothing smaller); a negative number or a fraction is `None`.
+    fn whole_bytes(&self) -> Option<usize> {
+        let n = match self.as_u64() {
+            Some(n) => n,
+            None if self.kind == Kind::Number => {
+                let f: f64 = std::str::from_utf8(self.text).ok()?.parse().ok()?;
+                if f < 0.0 || f.fract() != 0.0 {
+                    return None;
+                }
+                // `as` saturates: a whole number past u64 becomes u64::MAX.
+                f as u64
+            }
+            None => return None,
+        };
+        Some(usize::try_from(n).map_or(isize::MAX as usize, |n| n.min(isize::MAX as usize)))
+    }
+
     /// A string's decoded text (for a value that is not secret).
     fn text(&self) -> Option<String> {
         (self.kind == Kind::String).then(|| decoded_name(self.text))
@@ -552,14 +571,11 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
             changed = true;
             DEFAULT_BUDGET
         }
-        Some(v) => v
-            .as_u64()
-            .filter(|n| *n > 0 && usize::try_from(*n).is_ok_and(|n| n <= isize::MAX as usize))
-            .ok_or_else(|| {
-                config(format!(
-                    "{BAD}: `input_budget` must be a positive integer (bytes)"
-                ))
-            })?,
+        Some(v) => v.whole_bytes().filter(|n| *n > 0).ok_or_else(|| {
+            config(format!(
+                "{BAD}: `input_budget` must be a positive integer (bytes)"
+            ))
+        })?,
     };
     let written = object.get("durability");
     let durability = match (current, written.map(|d| (d.kind, d.text()))) {

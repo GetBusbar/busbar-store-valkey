@@ -28,8 +28,9 @@ use busbar_plugin_abi::store as wire;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
-/// The answer's own bound: one `read` or `scan` page may carry up to the store ceiling (16 MiB).
-const OUT_MAX: u64 = 16 << 20;
+/// The answer's own bound: one `read` answer or `scan` page, framing included, holds at most this many bytes (the
+/// SDK `Reply`'s ceiling, 16 MiB, stated as `describe`'s `max_out`). `scan.lua` ends a page short of it.
+pub(crate) const OUT_MAX: u64 = 16 << 20;
 
 /// 16 random bytes that are not all zero (a zero identity reads as absent).
 fn identity(h: &Host) -> Result<[u8; 16], Fail> {

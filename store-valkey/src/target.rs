@@ -501,7 +501,17 @@ fn parse_unix(parts: &Parts<'_>, mut pairs: Vec<(SecureVec, SecureVec)>) -> Redi
         &["db", "user", "pass", "protocol"],
         last(&pairs, "pass").is_some() || last(&pairs, "password").is_some(),
     )?;
-    let user = last(&pairs, "user").map(|u| String::from_utf8_lossy(u).into_owned());
+    // Both are text: a byte sequence that is not UTF-8 is refused here, never rewritten into another name.
+    let user = match last(&pairs, "user") {
+        Some(u) => Some(
+            std::str::from_utf8(u)
+                .map_err(|_| url_refused("Username is not valid UTF-8 string"))?
+                .to_owned(),
+        ),
+        None => None,
+    };
+    let path =
+        String::from_utf8(bytes).map_err(|_| url_refused("Socket path is not valid UTF-8"))?;
     // A unix-socket URL carries its password in `?pass=` (the userinfo of a unix URL is not read):
     // the decoded value moves out of the query pairs, uncopied.
     let secret = pairs
@@ -510,7 +520,7 @@ fn parse_unix(parts: &Parts<'_>, mut pairs: Vec<(SecureVec, SecureVec)>) -> Redi
         .map(|at| pairs.swap_remove(at).1)
         .filter(|p| !p.is_empty());
     Ok(Target {
-        addr: format!("unix:{}", String::from_utf8_lossy(&bytes)),
+        addr: format!("unix:{path}"),
         host: String::new(),
         tls: false,
         auth: secret.map(|p| (user, p)),

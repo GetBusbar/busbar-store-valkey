@@ -54,3 +54,39 @@ fn the_marker_names_the_indexed_format_and_format_one_still_decodes() {
     legacy[4] = 3;
     assert!(decode(&legacy).is_none());
 }
+
+/// Every identity and the physical version must be set, whether written or read, every trailing byte must be
+/// zero, and the durability byte decodes to exactly its three values.
+#[test]
+fn every_validity_clause_and_durability_byte_is_checked() {
+    let fields: [fn(&mut InfoRec); 4] = [
+        |i| i.dataset = [0; 16],
+        |i| i.atomic_domain = [0; 16],
+        |i| i.clock_authority = [0; 16],
+        |i| i.physical_version = 0,
+    ];
+    let good = persisted(&info()).unwrap();
+    for (n, clear) in fields.iter().enumerate() {
+        let mut incomplete = info();
+        clear(&mut incomplete);
+        assert!(persisted(&incomplete).is_none(), "field {n} written");
+    }
+    for range in [8..24, 24..40, 40..56, 56..60] {
+        let mut bytes = good;
+        bytes[range.clone()].fill(0);
+        assert!(decode(&bytes).is_none(), "{range:?} zero decoded");
+    }
+    for at in 61..64 {
+        let mut bytes = good;
+        bytes[at] = 1;
+        assert!(decode(&bytes).is_none(), "trailing byte {at} decoded");
+    }
+    for (byte, durability) in [(0, DUR_EPHEMERAL), (1, DUR_LOCAL), (2, DUR_QUORUM)] {
+        let mut bytes = good;
+        bytes[60] = byte;
+        assert_eq!(decode(&bytes).unwrap().durability, durability);
+    }
+    let mut bytes = good;
+    bytes[60] = 3;
+    assert!(decode(&bytes).is_none());
+}

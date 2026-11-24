@@ -22,3 +22,19 @@ pub(crate) fn unavailable_in(
         format!("valkey {op}: {why}"),
     )
 }
+
+/// Bytes the server chose (a setting's value, a client list entry, a key name) as text an operator reads: invalid
+/// UTF-8 replaced and every control character escaped, as a server error line is, so no byte that crossed the
+/// connection reaches a terminal or a log line raw.
+#[cold]
+pub(crate) fn printable(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for c in String::from_utf8_lossy(bytes).chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}

@@ -41,7 +41,8 @@ const SCHEMA: &[u8] = b"busbar:schema";
 const SAVED_SCHEMA: &[u8] = b"busbar155:schema";
 /// The lease: a fencing token, `SET NX PX` with 16 random bytes.
 pub(crate) const LOCK: &[u8] = b"busbar:migrate:lock";
-/// The sentinel the poison leaves under 1.5.5's names, and every 1.6 connection's client name.
+/// The sentinel the poison leaves under 1.5.5's names, and the migration connection's client name (op
+/// connections carry none).
 pub(crate) const SENTINEL: &[u8] = b"busbar-1.6";
 /// The four 1.5.5 names the poison leaves holding the sentinel (1.5.5's own open fails on them).
 pub(crate) const STUBS: [&[u8]; 4] = [
@@ -378,8 +379,8 @@ fn store(what: &str) -> impl FnOnce(Fail) -> Refusal + '_ {
     move |fail| refuse(Word::Store, format!("valkey {what}: {}", fail.text))
 }
 
-fn lossy(key: &[u8]) -> std::borrow::Cow<'_, str> {
-    String::from_utf8_lossy(key)
+fn lossy(key: &[u8]) -> String {
+    crate::cold::printable(key)
 }
 
 /// A value 1.5.5's own read fails on: UNKNOWN naming its key.
@@ -484,8 +485,8 @@ pub(crate) struct Plan {
     pub(crate) token: [u8; 16],
 }
 
-/// The store's own upgrade, run before `connected()`. `Ok` is the arm `connected()` then serves,
-/// with the report of a migrate or redo arm.
+/// The store's own upgrade, run by `open` before it binds (`connect.lua`). `Ok` is the arm the open then
+/// serves, with the report of a migrate or redo arm.
 ///
 /// # Errors
 /// The arm's refusal. Before the poison nothing is written but the lease, which is released.
@@ -536,7 +537,14 @@ where
                 )
             })?;
             report.idle_timeout = idle_timeout(s).await?;
-            live_writers(s, plan.db).await?;
+            if let Err(refusal) = live_writers(s, plan.db).await {
+                // A peer 1.6 node that finished the upgrade since the detect serves through connections
+                // that carry no client name: the keyspace is current, not held by a 1.5.5.
+                if matches!(detect(s).await, Ok(Arm::Current)) {
+                    return Ok((Arm::Current, None));
+                }
+                return Err(refusal);
+            }
         }
         let lease = take_lease(s, &plan.token).await?;
         match detect(s).await {
@@ -600,7 +608,7 @@ where
     let done = data_step(s, plan, lease, report).await;
     if let Err(refusal) = &done {
         if refusal.text != LEASE_LOST {
-            // Poison, move and lease stay; the next boot redoes. A failed delete is redone there.
+            // Poison and move stay (run() releases the lease); the next boot redoes. A failed delete is redone there.
             if let Ok(rows) = scan_all(s, format!("{}*", plan.import).as_bytes()).await {
                 let _ = delete(s, lease, &rows).await;
             }
@@ -638,7 +646,7 @@ async fn data_step<S: Server>(
         ));
     }
     // (ii) Nothing dropped: per table, the rows imported equal the source's own count.
-    tally.source = source_rows(s).await?;
+    tally.source = source_rows(s, lease).await?;
     let counts = TABLES
         .iter()
         .zip(tally.source.iter().zip(&tally.fold))
@@ -822,6 +830,11 @@ impl<'a> Sink<'a> {
     }
 }
 
+/// Renews the lease (mode R) on a read-only pass, so a long walk under it never outlives its 30 s.
+async fn renew<S: Server>(s: &mut S, lease: &str) -> Result<(), Refusal> {
+    fenced(s, lease, b"R", &[]).await
+}
+
 /// One fenced call of `MOVE155` in `mode`.
 async fn fenced<S: Server>(
     s: &mut S,
@@ -834,8 +847,8 @@ async fn fenced<S: Server>(
     call.extend_from_slice(&head);
     call.extend_from_slice(args);
     let answer = match s.call(&call).await.map_err(store("MOVE155"))? {
-        Value::Data(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Value::Status(text) => text,
+        Value::Data(bytes) => crate::cold::printable(&bytes),
+        Value::Status(text) => crate::cold::printable(text.as_bytes()),
         other => {
             return Err(refuse(
                 Word::Store,
@@ -898,6 +911,9 @@ async fn sweep<S: Server>(
         if apply && !keys.is_empty() {
             let names: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
             fenced(s, lease, b"M", &names).await?;
+        } else {
+            // A page that moves nothing still renews the lease: a whole-keyspace walk outlasts 30 s.
+            renew(s, lease).await?;
         }
         if next == b"0" {
             return Ok((found, first));
@@ -943,7 +959,10 @@ async fn page<S: Server>(
         Err(fail) if fail.text.starts_with("WRONGTYPE") => {
             return Err(unread(head[head.len() - 1], "it is not a set"));
         }
-        Err(fail) => return Err(store("SCAN")(fail)),
+        Err(fail) => {
+            let what = if head[0] == b"SSCAN" { "SSCAN" } else { "SCAN" };
+            return Err(store(what)(fail));
+        }
     };
     let Value::Array(answer) = answer else {
         return Err(shape());
@@ -1533,8 +1552,9 @@ async fn metering<S: Server>(
     Ok(())
 }
 
-/// The source's own row counts per table, read from `busbar155:*` without the converter (§A4).
-async fn source_rows<S: Server>(s: &mut S) -> Result<[u64; TAGS], Refusal> {
+/// The source's own row counts per table, read from `busbar155:*` without the converter (§A4). It runs under the
+/// lease and renews it every page, as the converter's check pass does: a large keyspace outlasts the lease's 30 s.
+async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], Refusal> {
     // The legacy tables (keys, usage, metering) are counted together under R0_ROW, as they are written.
     let row = usize::from(table::ROW);
     let mut n = [0_u64; TAGS];
@@ -1554,6 +1574,7 @@ async fn source_rows<S: Server>(s: &mut S) -> Result<[u64; TAGS], Refusal> {
             break;
         }
         start += PAGE;
+        renew(s, lease).await?;
     }
     let mut start = 0;
     loop {
@@ -1572,12 +1593,16 @@ async fn source_rows<S: Server>(s: &mut S) -> Result<[u64; TAGS], Refusal> {
             break;
         }
         start += PAGE;
+        renew(s, lease).await?;
     }
     n[usize::from(table::REVISION)] =
         count(s, &[b"EXISTS".as_slice(), b"busbar155:revision".as_slice()]).await?;
     n[usize::from(table::DENY)] =
         count(s, &[b"SCARD".as_slice(), b"busbar155:denylist".as_slice()]).await?;
-    for name in &scan_all(s, b"busbar155:usage:*").await? {
+    for (at, name) in scan_all(s, b"busbar155:usage:*").await?.iter().enumerate() {
+        if at > 0 && at.is_multiple_of(PAGE) {
+            renew(s, lease).await?;
+        }
         let args: [&[u8]; 2] = [b"HKEYS", name];
         let Value::Array(fields) = s.call(&args).await.map_err(store("HKEYS"))? else {
             return Err(unread(name, "it is not a hash"));
@@ -1596,7 +1621,14 @@ async fn source_rows<S: Server>(s: &mut S) -> Result<[u64; TAGS], Refusal> {
         }
         n[row] += head + models.len() as u64;
     }
-    for set in &scan_all(s, b"busbar155:metering:*").await? {
+    for (at, set) in scan_all(s, b"busbar155:metering:*")
+        .await?
+        .iter()
+        .enumerate()
+    {
+        if at > 0 && at.is_multiple_of(PAGE) {
+            renew(s, lease).await?;
+        }
         if set["busbar155:metering:".len()..].contains(&b':') {
             continue;
         }
@@ -1704,7 +1736,7 @@ fn text_e(found: &str) -> Refusal {
 }
 
 /// `server_fit`'s refusal, its text chosen by the arm: version or cluster → UNSUPPORTED; role,
-/// eviction or AOF → CONFIG with `connected()`'s own text.
+/// eviction or AOF → CONFIG with the open's own text (`Unfit::text`).
 fn fit_refusal(arm: Arm, unfit: &Unfit) -> Refusal {
     let (server, keyspace) = match unfit {
         Unfit::Version(n) => (n.to_string(), format!("on redis/valkey {n}")),
@@ -1760,7 +1792,7 @@ async fn idle_timeout<S: Server>(s: &mut S) -> Result<Option<String>, Refusal> {
     Ok(pairs
         .iter()
         .find(|(k, _)| k.as_slice() == b"timeout")
-        .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+        .map(|(_, v)| crate::cold::printable(v))
         .filter(|v| v.trim() != "0"))
 }
 
@@ -1838,9 +1870,8 @@ pub(crate) fn others(list: &[u8], db: i64, own: i64) -> Vec<String> {
         {
             continue;
         }
-        found.push(format!(
-            "id={id} addr={} name={name}",
-            field("addr").unwrap_or("?")
+        found.push(crate::cold::printable(
+            format!("id={id} addr={} name={name}", field("addr").unwrap_or("?")).as_bytes(),
         ));
     }
     found
@@ -1918,9 +1949,9 @@ pub(crate) async fn preflight<S: Server>(s: &mut S) -> Result<Tally, Refusal> {
 }
 
 /// Whether the keyspace holds a `busbar:*` key that no store of the dataset under `prefix` wrote: anything but the
-/// marker, the poison's stubs (each holding the sentinel) and the dataset's own records, namespace indexes, slot
-/// rows and (so a receipt-era dataset reaches its explained refusal) receipts. Walked a page at a time: nothing is
-/// kept, and no other client waits behind it.
+/// marker, the migration lease, the poison's stubs (each holding the sentinel) and the dataset's own records,
+/// namespace indexes, slot rows and (so a receipt-era dataset reaches its explained refusal) receipts. Walked a
+/// page at a time: nothing is kept, and no other client waits behind it.
 pub(crate) async fn foreign<S: Server>(s: &mut S, prefix: &[u8]) -> Result<bool, Refusal> {
     let mut cursor = b"0".to_vec();
     let mut budget = CursorBudget::new();
@@ -1940,7 +1971,11 @@ pub(crate) async fn foreign<S: Server>(s: &mut S, prefix: &[u8]) -> Result<bool,
         .await?;
         for key in &keys {
             let family = key.strip_prefix(prefix).and_then(|rest| rest.get(..2));
-            if matches!(family, Some(b"r:" | b"i:" | b"s:" | b"o:")) || key.as_slice() == META {
+            // The lease is a store key too: a peer booting beside this one holds it briefly.
+            if matches!(family, Some(b"r:" | b"i:" | b"s:" | b"o:"))
+                || key.as_slice() == META
+                || key.as_slice() == LOCK
+            {
                 continue;
             }
             if !STUBS.contains(&key.as_slice()) {

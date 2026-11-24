@@ -52,15 +52,17 @@ if existing then
         local stub=stubs[k] and redis.call('TYPE',k).ok=='string' and redis.call('GET',k)=='busbar-1.6'
         if k~=KEYS[1] and not stub and family~=prefix..'r:' and family~=prefix..'i:' and family~=prefix..'s:'
             and family~=prefix..'o:' then return {'refused'} end
+        -- Every record is checked before the first write: a script that errors keeps what it already wrote.
+        if family==prefix..'r:' and (redis.call('TYPE',k).ok~='string'
+            or not string.match(string.sub(k,#prefix+3),'^'..string.rep('[0-9a-f]',32)..':[0-9a-f]*$')) then
+            error('V4_CORRUPT')
+        end
     end
     for _,k in ipairs(all) do
         if string.sub(k,1,#prefix+2)==prefix..'i:' then redis.call('DEL',k) end
     end
     for _,k in ipairs(all) do
         if string.sub(k,1,#prefix+2)==prefix..'r:' then
-            if not string.match(string.sub(k,#prefix+3),'^'..string.rep('[0-9a-f]',32)..':[0-9a-f]*$') then
-                error('V4_CORRUPT')
-            end
             local v=get(k)
             if v==string.char(0) then
                 redis.call('DEL',k)

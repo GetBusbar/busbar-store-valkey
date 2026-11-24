@@ -3,12 +3,13 @@
 
 //! THE SERVER FIT, and the one round trip the store's own upgrade needs of a connection.
 //!
-//! `server_fit` is the check `connected()` runs first on every connect: dev's checks, moved
-//! unchanged (eviction policy, version, cluster, role, AOF), their texts word for word. The
+//! `server_fit` is the check `open` runs (`door.rs` `upgrade`) after the store's own upgrade: dev's checks,
+//! moved unchanged (eviction policy, version, cluster, role, AOF), their texts word for word. The
 //! migration calls the same function after detect has chosen its arm, before it writes or names
-//! anything (MIGRATE-ON-BOOT r41 §A5 valkey, "Server fit").
+//! anything (MIGRATE-ON-BOOT r41 §A5 valkey, "Server fit"). An op's connection is never re-checked: a
+//! server whose settings change after open is not noticed until the next open.
 //!
-//! Off the request path: it runs once per connect and once per migration, never per op, so this
+//! Off the request path: it runs once per open and once per migration, never per op, so this
 //! module carries no request-path marker.
 
 use crate::resp::{cmd, Args, Conn, RedisError, Value};
@@ -113,7 +114,7 @@ pub(crate) enum Unfit {
 }
 
 impl Unfit {
-    /// `connected()`'s own text for this refusal, as dev wrote it.
+    /// The open's own text for this refusal, as dev wrote it.
     pub(crate) fn text(&self) -> String {
         match self {
             Self::Version(_) => "Valkey v4 requires server 8 or newer".into(),
@@ -230,7 +231,7 @@ pub(crate) async fn eviction<S: Server>(s: &mut S) -> Result<(), Unfit> {
     let policy = pairs
         .iter()
         .find(|(k, _)| k.as_slice() == b"maxmemory-policy")
-        .map(|(_, v)| String::from_utf8_lossy(v));
+        .map(|(_, v)| crate::cold::printable(v));
     match policy.as_deref() {
         Some("noeviction") => Ok(()),
         Some(other) => Err(Unfit::Eviction(format!(

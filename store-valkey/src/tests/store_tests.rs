@@ -575,10 +575,12 @@ fn a_dataset_in_service_is_walked_for_foreign_keys_a_page_at_a_time() {
     }
     set(&mut live.server.conn, &format!("{prefix}o:receipt"), "x");
     set(&mut live.server.conn, "busbar:schema", "busbar-1.6");
+    // A peer booting beside this node holds the migration lease for a moment.
+    set(&mut live.server.conn, "busbar:migrate:lock", "peer-token");
     assert_eq!(
         walk(),
         Some(false),
-        "the marker, records, indexes, slot rows, receipts and stubs are the store's own"
+        "the marker, the lease, records, indexes, slot rows, receipts and stubs are the store's own"
     );
     // Another dataset's record, a stub that does not hold the sentinel, a stub of another type, any other name.
     let other = format!("{}r:{}:00", Prefix([2; 16]), Hex(&NS));
@@ -1226,6 +1228,73 @@ fn a_dataset_without_the_index_is_indexed_once_at_open() {
     ranged.mutations.push((NS, M::Range(b"k", 2)));
     assert_eq!(live.commit(&ranged).code, wire::COMMIT_APPLIED);
     assert_eq!((live.raw(NS, b"ka"), live.raw(NS, b"kc")), (None, None));
+}
+
+/// The format-1 upgrade checks every record before its first write: a malformed record name or a record of
+/// another type is corruption, refused with the keyspace exactly as it was (a script that errors keeps what it
+/// wrote, so no index is deleted and no tombstone removed first).
+#[test]
+fn a_format_1_dataset_with_a_malformed_record_is_refused_untouched() {
+    for bad in ["zz", "wrongtype"] {
+        let server = Server::start();
+        let mut live = Live {
+            store: store(server.port, 64 << 20),
+            server,
+        };
+        let mut legacy = live.store.marker;
+        legacy[4] = 1;
+        let base = Prefix(DATASET).to_string();
+        let conn = &mut live.server.conn;
+        let set = |conn: &mut redis::Connection, name: String, value: &[u8]| {
+            redis::cmd("SET")
+                .arg(name)
+                .arg(value)
+                .query::<()>(conn)
+                .unwrap();
+        };
+        set(conn, META.to_owned(), &legacy);
+        set(
+            conn,
+            format!("{base}r:{}:{}", Hex(&NS), Hex(b"ka")),
+            b"\x01one",
+        );
+        set(conn, format!("{base}r:{}:{}", Hex(&NS), Hex(b"kb")), b"\0");
+        redis::cmd("ZADD")
+            .arg(format!("{base}i:{}", Hex(&NS)))
+            .arg(0)
+            .arg("stale")
+            .query::<()>(conn)
+            .unwrap();
+        if bad == "zz" {
+            set(conn, format!("{base}r:zz"), b"\x01x");
+        } else {
+            redis::cmd("RPUSH")
+                .arg(format!("{base}r:{}:{}", Hex(&NS), Hex(b"kz")))
+                .arg("x")
+                .query::<()>(conn)
+                .unwrap();
+        }
+        let dump = |conn: &mut redis::Connection| {
+            let mut all: Vec<String> = redis::cmd("KEYS").arg("busbar:*").query(conn).unwrap();
+            all.sort();
+            all
+        };
+        let before = dump(conn);
+        let mut args = Args::new();
+        args.bulk(&live.store.marker);
+        let err = live.try_run(&EVAL_CONNECT, &mut args).unwrap_err();
+        assert!(err.mentions("V4_CORRUPT"), "{bad}: {err}");
+        assert_eq!(
+            dump(&mut live.server.conn),
+            before,
+            "{bad}: nothing written"
+        );
+        let marker: Vec<u8> = redis::cmd("GET")
+            .arg(META)
+            .query(&mut live.server.conn)
+            .unwrap();
+        assert_eq!(marker, legacy, "{bad}: the marker still names format 1");
+    }
 }
 
 /// Deny one command on this test's isolated server, run the production commit script, then restore access
@@ -2121,45 +2190,95 @@ fn read_and_scan_reply_budgets_accept_exact_frames_and_reject_one_byte_short() {
     let (mut args, _) = live.store.read_args(read.as_bytes()).unwrap();
     let err = live.try_run(&EVAL_READ, &mut args).unwrap_err();
     assert!(err.mentions("V4_REPLY_BUDGET"));
-    assert_eq!(fault(&err, "read").code(), failed::F_UNAVAILABLE);
+    assert_eq!(fault(&err, "read").code(), failed::F_LIMIT);
 
     let scan = bounded_scan_request(b"p", None, 3, 1024);
     // Packed rows: 3 * (two LE32 lengths + key 2 + tagged value 97) = 321.
     // RESP array/tag/generation/packed/empty-next/more = 4+10+14+329+6+7.
     live.store.budget = 370;
-    let (_, rows, next) = page(&live.scan(&scan));
+    let (done, rows, next) = page(&live.scan(&scan));
     assert_eq!(rows.len(), 3);
-    assert_eq!(next, None);
+    assert_eq!((done.continuation, next), (wire::SCAN_EXHAUSTED, None));
     assert!(rows.iter().all(|(_, v)| v.as_slice() == value.as_slice()));
+    // One byte short, the page ends before the third row and continues after "pb" (2 rows, a 2-byte
+    // cursor: 4+10+14+222+8+7 = 265), instead of failing the scan.
     live.store.budget -= 1;
-    let mut args = live.store.scan_args(scan.as_bytes()).unwrap();
-    let err = live.try_run(&EVAL_SCAN, &mut args).unwrap_err();
-    assert!(err.mentions("V4_REPLY_BUDGET"));
-    assert_eq!(fault(&err, "scan").code(), failed::F_UNAVAILABLE);
+    let (done, rows, next) = page(&live.scan(&scan));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (done.continuation, next.as_deref()),
+        (wire::SCAN_CONTINUE, Some(&b"pb"[..]))
+    );
+    let (_, rows, next) = page(&live.scan(&bounded_scan_request(b"p", next.as_deref(), 3, 1024)));
+    assert_eq!(
+        (
+            rows.iter().map(|r| r.0.as_slice()).collect::<Vec<_>>(),
+            next
+        ),
+        (vec![&b"pc"[..]], None)
+    );
 
-    // A continued page includes its final cursor bulk in the exact frame budget.
+    // A continued page includes its final cursor bulk in the exact frame budget: one byte short of the two-row
+    // page with its cursor (265), the second row is given back so that the cursor fits (1 row, 158).
     let scan = bounded_scan_request(b"p", None, 2, 1024);
     live.store.budget = 265;
     let (_, rows, next) = page(&live.scan(&scan));
     assert_eq!(rows.len(), 2);
     assert_eq!(next.as_deref(), Some(&b"pb"[..]));
     live.store.budget -= 1;
-    let mut args = live.store.scan_args(scan.as_bytes()).unwrap();
-    let err = live.try_run(&EVAL_SCAN, &mut args).unwrap_err();
-    assert!(err.mentions("V4_REPLY_BUDGET"));
-    assert_eq!(fault(&err, "scan").code(), failed::F_UNAVAILABLE);
+    let (_, rows, next) = page(&live.scan(&scan));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(next.as_deref(), Some(&b"pa"[..]));
 
-    // The early payload bound also refuses before retaining a third ordinary row.
+    // The early payload bound also refuses before retaining a third ordinary row; a scan pages there.
     live.store.budget = 300;
     let (mut args, _) = live.store.read_args(read.as_bytes()).unwrap();
     assert!(live
         .try_run(&EVAL_READ, &mut args)
         .unwrap_err()
         .mentions("V4_REPLY_BUDGET"));
-    let scan = bounded_scan_request(b"p", None, 3, 1024);
-    let mut args = live.store.scan_args(scan.as_bytes()).unwrap();
-    assert!(live
-        .try_run(&EVAL_SCAN, &mut args)
-        .unwrap_err()
-        .mentions("V4_REPLY_BUDGET"));
+    let (_, rows, next) = page(&live.scan(&bounded_scan_request(b"p", None, 3, 1024)));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(next.as_deref(), Some(&b"pb"[..]));
+
+    // Only a row that no page can hold with its cursor fails: "pa" alone is 156, with its cursor 158.
+    live.store.budget = 157;
+    let mut args = live
+        .store
+        .scan_args(bounded_scan_request(b"p", None, 1, 1024).as_bytes())
+        .unwrap();
+    let err = live.try_run(&EVAL_SCAN, &mut args).unwrap_err();
+    assert!(err.mentions("V4_REPLY_BUDGET"));
+    assert_eq!(fault(&err, "scan").code(), failed::F_LIMIT);
+}
+
+/// Core asks for pages larger than the store's 16 MiB answer (`max_out`): a page ends where the answer is full,
+/// with the continuation after its last row, and the store writes it without overflowing its reply. Three 6 MiB
+/// records under a 32 MiB page: two fit one answer, the third is the next page.
+#[test]
+fn a_scan_page_ends_at_the_answer_limit_and_continues() {
+    let live = live();
+    let big = vec![b'v'; 6 << 20];
+    // One record per candidate: a candidate is itself one 16 MiB record buffer.
+    for (seq, key) in [(1, b"pa"), (2, b"pb"), (3, b"pc")] {
+        let applied = live.commit(&Cand::new(0, seq).put(NS, key, &big));
+        assert_eq!(applied.code, wire::COMMIT_APPLIED);
+    }
+    let (done, rows, next) = page(&live.scan(&bounded_scan_request(b"p", None, 1000, 32 << 20)));
+    assert_eq!(
+        rows.iter().map(|r| r.0.as_slice()).collect::<Vec<_>>(),
+        [&b"pa"[..], &b"pb"[..]]
+    );
+    assert!(rows.iter().all(|(_, v)| v.as_slice() == big.as_slice()));
+    assert_eq!(
+        (done.continuation, next.as_deref()),
+        (wire::SCAN_CONTINUE, Some(&b"pb"[..]))
+    );
+    let (done, rows, next) =
+        page(&live.scan(&bounded_scan_request(b"p", next.as_deref(), 1000, 32 << 20)));
+    assert_eq!(
+        rows.iter().map(|r| r.0.as_slice()).collect::<Vec<_>>(),
+        [&b"pc"[..]]
+    );
+    assert_eq!((done.continuation, next), (wire::SCAN_EXHAUSTED, None));
 }
