@@ -1056,7 +1056,11 @@ async fn hgetall<S: Server>(s: &mut S, key: &[u8]) -> Result<Vec<(String, String
 
 /// A count reply (`ZCARD`, `SCARD`, `EXISTS`).
 async fn count<S: Server>(s: &mut S, args: &[&[u8]]) -> Result<u64, Refusal> {
-    match s.call(args).await.map_err(store("count"))? {
+    count_value(args, s.call(args).await.map_err(store("count"))?)
+}
+
+fn count_value(args: &[&[u8]], value: Value) -> Result<u64, Refusal> {
+    match value {
         Value::Int(n) => Ok(u64::try_from(n).unwrap_or(0)),
         other => Err(refuse(
             Word::Store,

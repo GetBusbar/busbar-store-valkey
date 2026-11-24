@@ -352,7 +352,7 @@ impl Fake {
                            command"
                         .into(),
                     ..Fail::default()
-                })
+                });
             }
             ("CLIENT", Some("LIST")) => data(self.clients.clone()),
             ("SET", _) if self.lease_busy > 0 => {
@@ -1427,4 +1427,162 @@ fn sscan_members_remain_opaque() {
     ))
     .unwrap();
     assert_eq!(members, [s("x"), s("outside:prefix")].into_iter().collect());
+}
+
+/// A normal scripted server with one inspection command unavailable or definitively denied.
+struct InspectionFailure {
+    inner: Fake,
+    command: Vec<&'static [u8]>,
+    denied: bool,
+}
+
+impl Server for InspectionFailure {
+    fn call<'a>(&'a mut self, args: &'a [&'a [u8]]) -> Reply<'a, Value> {
+        let answer = if args.starts_with(&self.command) {
+            Err(Fail {
+                denied: self.denied,
+                text: if self.denied {
+                    "NOPERM inspection denied"
+                } else {
+                    "read: timed out"
+                }
+                .into(),
+                ..Fail::default()
+            })
+        } else {
+            self.inner.answer(args)
+        };
+        Box::pin(async move { answer })
+    }
+
+    fn peek<'a, R: Send + 'a>(
+        &'a mut self,
+        key: &'a [u8],
+        read: fn(&[u8]) -> R,
+    ) -> Reply<'a, Option<R>> {
+        self.inner.peek(key, read)
+    }
+}
+
+#[test]
+fn inspection_failures_keep_transient_and_capability_denials_distinct_before_migration() {
+    let commands: Vec<Vec<&[u8]>> = vec![
+        vec![b"CONFIG", b"GET", b"maxmemory-policy"],
+        vec![b"INFO", b"server"],
+        vec![b"INFO", b"cluster"],
+        vec![b"ROLE"],
+        vec![b"CONFIG", b"GET", b"appendonly"],
+        vec![b"INFO", b"persistence"],
+    ];
+    for legacy in [false, true] {
+        for command in &commands {
+            for denied in [false, true] {
+                let inner = if legacy {
+                    Fake::fit().legacy()
+                } else {
+                    Fake::fit()
+                };
+                let before = inner.keys.clone();
+                let mut server = InspectionFailure {
+                    inner,
+                    command: command.clone(),
+                    denied,
+                };
+                let error = block(run(&mut server, &plan(true), &mut |_| Ok(()))).unwrap_err();
+                assert_eq!(
+                    error.word,
+                    Some(if denied { Word::Config } else { Word::Store }),
+                    "legacy={legacy} denied={denied} command={command:?}: {}",
+                    error.render()
+                );
+                assert_eq!(server.inner.keys, before);
+                if !denied {
+                    assert!(!error.text.contains("fix the server setting"));
+                    assert!(!error.text.contains("grant"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn migration_client_setup_and_timeout_inspection_keep_transient_failures_retryable() {
+    for command in [
+        vec![b"CLIENT".as_slice(), b"SETNAME".as_slice()],
+        vec![
+            b"CONFIG".as_slice(),
+            b"GET".as_slice(),
+            b"timeout".as_slice(),
+        ],
+    ] {
+        for denied in [false, true] {
+            let inner = Fake::fit().legacy();
+            let before = inner.keys.clone();
+            let mut server = InspectionFailure {
+                inner,
+                command: command.clone(),
+                denied,
+            };
+            let error = block(run(&mut server, &plan(true), &mut |_| Ok(()))).unwrap_err();
+            assert_eq!(
+                error.word,
+                Some(if denied { Word::Config } else { Word::Store })
+            );
+            assert_eq!(server.inner.keys, before);
+            assert_eq!(error.text.contains("grant"), denied, "{}", error.render());
+            if !denied {
+                assert!(error.text.contains("read: timed out"));
+            }
+        }
+    }
+}
+
+#[test]
+fn converted_credentials_preserve_json_string_escapes() {
+    for (token, expected) in [
+        (r#""""#, ""),
+        (r#""line\nquote\"slash\\""#, "line\nquote\"slash\\"),
+        (r#""日本語 \uD83D\uDE03""#, "日本語 😃"),
+    ] {
+        let mut fake = Fake::fixture();
+        let fixture = String::from_utf8(row("Recoverable")).unwrap();
+        fake.put(
+            "busbar:cred:vk_a:sigv4:0",
+            str_item(&fixture.replace(r#""v1:plain:test-only-secret-0""#, token)),
+        );
+        block(run(&mut fake, &plan(true), &mut admits)).unwrap();
+        let encoded = imported(&fake, table::CREDENTIAL, &[Cell::Text("cred_vk_a_0")]);
+        assert_eq!(cells::decode(&encoded).unwrap()[5], Cell::Text(expected));
+    }
+}
+
+#[test]
+fn count_replies_require_nonnegative_cardinalities() {
+    for command in [b"ZCARD".as_slice(), b"SCARD", b"EXISTS"] {
+        let args = [command, b"key".as_slice()];
+        assert_eq!(count_value(&args, Value::Int(0)).unwrap(), 0);
+        assert_eq!(count_value(&args, Value::Int(1)).unwrap(), 1);
+        assert_eq!(
+            count_value(&args, Value::Int(-1)).unwrap_err().word,
+            Some(Word::Store)
+        );
+    }
+}
+
+#[test]
+fn exists_count_is_bounded_by_named_keys_including_duplicates() {
+    let args: [&[u8]; 3] = [b"EXISTS", b"key", b"key"];
+    assert_eq!(count_value(&args, Value::Int(2)).unwrap(), 2);
+    assert_eq!(
+        count_value(&args, Value::Int(3)).unwrap_err().word,
+        Some(Word::Store)
+    );
+    assert_eq!(
+        count_value(&[b"ZCARD", b"key"], Value::Int(i64::MAX)).unwrap(),
+        i64::MAX as u64
+    );
+    assert_eq!(
+        count_value(&args, Value::Nil).unwrap_err().word,
+        Some(Word::Store)
+    );
 }

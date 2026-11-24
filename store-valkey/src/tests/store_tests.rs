@@ -2096,3 +2096,67 @@ fn migration_publication_notifies_lease_release_before_metadata_set() {
     let held: Vec<u8> = redis::cmd("GET").arg(META).query(&mut server.conn).unwrap();
     assert_eq!(held, marker);
 }
+
+/// Ordinary records exercise exact RESP envelope admission before packed concatenation.
+#[test]
+fn read_and_scan_reply_budgets_accept_exact_frames_and_reject_one_byte_short() {
+    let mut live = live();
+    let value = [b'x'; 96];
+    live.commit(
+        &Cand::new(0, 1)
+            .put(NS, b"pa", &value)
+            .put(NS, b"pb", &value)
+            .put(NS, b"pc", &value),
+    );
+    let read = read_request(&[(NS, b"pa"), (NS, b"pb"), (NS, b"pc")], NO_GUARD);
+    // Packed values: 3 * (LE32 length + presence tag + 96 bytes) = 303.
+    // RESP: array header 4, values tag 12, time 14, packed bulk 311 = 341.
+    live.store.budget = 341;
+    let (_, got) = values(&live.read(&read));
+    assert_eq!(got, vec![Some(value.to_vec()); 3]);
+    live.store.budget -= 1;
+    let (mut args, _) = live.store.read_args(read.as_bytes()).unwrap();
+    let err = live.try_run(&EVAL_READ, &mut args).unwrap_err();
+    assert!(err.mentions("V4_REPLY_BUDGET"));
+    assert_eq!(fault(&err, "read").code(), failed::F_UNAVAILABLE);
+
+    let scan = bounded_scan_request(b"p", None, 3, 1024);
+    // Packed rows: 3 * (two LE32 lengths + key 2 + tagged value 97) = 321.
+    // RESP array/tag/generation/packed/empty-next/more = 4+10+14+329+6+7.
+    live.store.budget = 370;
+    let (_, rows, next) = page(&live.scan(&scan));
+    assert_eq!(rows.len(), 3);
+    assert_eq!(next, None);
+    assert!(rows.iter().all(|(_, v)| v.as_slice() == value.as_slice()));
+    live.store.budget -= 1;
+    let mut args = live.store.scan_args(scan.as_bytes()).unwrap();
+    let err = live.try_run(&EVAL_SCAN, &mut args).unwrap_err();
+    assert!(err.mentions("V4_REPLY_BUDGET"));
+    assert_eq!(fault(&err, "scan").code(), failed::F_UNAVAILABLE);
+
+    // A continued page includes its final cursor bulk in the exact frame budget.
+    let scan = bounded_scan_request(b"p", None, 2, 1024);
+    live.store.budget = 265;
+    let (_, rows, next) = page(&live.scan(&scan));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(next.as_deref(), Some(&b"pb"[..]));
+    live.store.budget -= 1;
+    let mut args = live.store.scan_args(scan.as_bytes()).unwrap();
+    let err = live.try_run(&EVAL_SCAN, &mut args).unwrap_err();
+    assert!(err.mentions("V4_REPLY_BUDGET"));
+    assert_eq!(fault(&err, "scan").code(), failed::F_UNAVAILABLE);
+
+    // The early payload bound also refuses before retaining a third ordinary row.
+    live.store.budget = 300;
+    let (mut args, _) = live.store.read_args(read.as_bytes()).unwrap();
+    assert!(live
+        .try_run(&EVAL_READ, &mut args)
+        .unwrap_err()
+        .mentions("V4_REPLY_BUDGET"));
+    let scan = bounded_scan_request(b"p", None, 3, 1024);
+    let mut args = live.store.scan_args(scan.as_bytes()).unwrap();
+    assert!(live
+        .try_run(&EVAL_SCAN, &mut args)
+        .unwrap_err()
+        .mentions("V4_REPLY_BUDGET"));
+}

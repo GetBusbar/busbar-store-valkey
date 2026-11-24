@@ -209,6 +209,28 @@ fn the_schema_covers_every_shape_open_accepts() {
     assert!(!validator.is_valid(&none));
 }
 
+#[test]
+fn legacy_durability_shapes_pass_schema_and_convert_without_weakening_current_bags() {
+    let schema: serde_json::Value = serde_json::from_str(SCHEMA).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    for durability in [
+        serde_json::json!(null),
+        serde_json::json!(true),
+        serde_json::json!(7),
+        serde_json::json!([]),
+        serde_json::json!({}),
+    ] {
+        let mut bag = serde_json::json!({"url": "redis://h", "durability": durability});
+        assert!(validator.is_valid(&bag), "legacy {bag}");
+        let settled = ok(&bag.to_string());
+        assert_eq!(canonical(&settled)["durability"], "local");
+
+        bag["input_budget"] = serde_json::json!(4096);
+        assert!(!validator.is_valid(&bag), "current {bag}");
+        assert!(err(&bag.to_string()).contains("`durability` must be local"));
+    }
+}
+
 /// NO-SKIP-VALKEY-EPHEMERAL: this store's static describe facts never carry `FB_EPHEMERAL` (it is a durable
 /// store, and an ephemeral image is core's absent-store default), so a current bag asking for `ephemeral` is
 /// refused here with the store's own reason, never opened into core's describe-facts disagreement.
