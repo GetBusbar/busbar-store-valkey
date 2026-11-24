@@ -1669,6 +1669,8 @@ struct Paged {
     pages: Vec<Vec<Vec<u8>>>,
     at: usize,
     renewals: usize,
+    /// The names of each `MOVE155` mode D call, in order.
+    deleted: Vec<usize>,
 }
 
 impl Server for Paged {
@@ -1687,6 +1689,11 @@ impl Server for Paged {
                     self.at.to_string()
                 };
                 Value::Array(vec![data(next), Value::Array(keys)])
+            }
+            b"EVAL" if args[5] == b"D" => {
+                assert_eq!(args[1], MOVE155);
+                self.deleted.push(args.len() - 6);
+                data("OK")
             }
             b"EVAL" => {
                 assert_eq!((args[1], args[5]), (MOVE155, b"R".as_slice()));
@@ -1722,6 +1729,7 @@ fn a_cursor_walk_follows_every_page_renews_the_lease_and_bounds_its_bytes() {
         pages,
         at: 0,
         renewals: 0,
+        deleted: Vec::new(),
     };
     let keys = block(scan_all(&mut server, "token", b"busbar155:usage:*")).unwrap();
     assert_eq!(keys.len(), RENEW_PAGES + 8, "every page, each key once");
@@ -1779,4 +1787,57 @@ fn two_rows_converting_to_one_import_row_are_refused_before_the_poison() {
         fake.keys, before,
         "the keyspace as 1.5.5 left it: no poison, no move, the lease released"
     );
+}
+
+/// The purge deletes every page of a walk, PAGE names per fenced call, and renews the lease on a page that holds
+/// nothing to delete: any number of IMPORT or native keys is removed without keeping them.
+#[test]
+fn a_purge_deletes_every_page_in_fenced_batches() {
+    let first: Vec<Vec<u8>> = (0..PAGE + 88)
+        .map(|n| format!("busbar:v4:{{01}}:r:00:{n:04x}").into_bytes())
+        .collect();
+    let mut server = Paged {
+        pages: vec![first, Vec::new(), vec![s("busbar:v4:{01}:i:00")]],
+        at: 0,
+        renewals: 0,
+        deleted: Vec::new(),
+    };
+    block(purge(&mut server, "token", b"busbar:v4:*")).unwrap();
+    assert_eq!(server.at, 3, "every page walked");
+    assert_eq!(server.deleted, [PAGE, 88, 1]);
+    assert_eq!(server.renewals, 1, "the empty page renews");
+}
+
+/// The verify counts the IMPORT namespace index: an index member no row was written for (an earlier attempt's,
+/// or one a peer added) fails it, and no marker is written.
+#[test]
+fn an_import_index_holding_more_than_was_written_fails_the_verify() {
+    let mut fake = Fake::fixture();
+    fake.hook = Some(|f| {
+        let index = plan(true).import.replacen("}:r:", "}:i:", 1);
+        let index = index.trim_end_matches(':').as_bytes().to_vec();
+        let Some(Item::Zset(members)) = f.keys.get_mut(&index) else {
+            panic!("the first IMPORT page is indexed")
+        };
+        members.push(s("ffff"));
+        members.sort();
+    });
+    let refusal = block(run(&mut fake, &plan(true), &mut admits)).expect_err("verify");
+    assert_eq!(refusal.word, Some(Word::Verify), "{refusal:?}");
+    assert!(refusal.text.contains("IMPORT holds"), "{refusal:?}");
+    assert!(fake.import().is_empty(), "IMPORT rows deleted");
+    assert!(!fake.keys.contains_key(META));
+}
+
+/// A live-writer refusal on a db shared with many clients names the first few and counts the rest.
+#[test]
+fn a_live_writer_refusal_names_a_bounded_list() {
+    let mut fake = Fake::fit();
+    fake.clients = (0..LISTED_WRITERS + 5)
+        .map(|n| format!("id={} addr=10.0.0.9:{n} name= flags=N db=0\n", 100 + n))
+        .collect();
+    let refusal = block(live_writers(&mut fake, 0)).expect_err("live writers");
+    assert_eq!(refusal.word, Some(Word::LiveWriter));
+    assert!(refusal.text.ends_with(" and 5 more"), "{refusal:?}");
+    assert_eq!(refusal.text.matches("id=").count(), LISTED_WRITERS);
 }

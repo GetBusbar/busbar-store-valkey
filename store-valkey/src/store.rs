@@ -332,6 +332,12 @@ impl ValkeyStore {
         wire.close().await;
     }
 
+    /// The reply budget `read.lua` packs within: the instance budget, but never more than the answer holds
+    /// ([`OUT_MAX`]), so a read no answer can carry fails in the script, before its bytes cross the connection.
+    fn read_budget(&self) -> u64 {
+        u64::try_from(self.budget).map_or(OUT_MAX, |budget| budget.min(OUT_MAX))
+    }
+
     fn admit(&self, request: &[u8]) -> Result<(), Fail> {
         if request.len() > self.budget {
             return Err(invalid("request exceeds the configured input_budget"));
@@ -394,7 +400,7 @@ impl ValkeyStore {
         let mut args = Args::sized(req.len().saturating_mul(4));
         args.bulk(&self.marker);
         guard(&mut args, &head.guard)?;
-        args.num(self.budget);
+        args.num(self.read_budget());
         let mut count = 0;
         while let Some(rec) = next(&mut recs)? {
             if rec.tag != wire::tag::ADDRESS {
@@ -748,7 +754,7 @@ impl ValkeyStore {
         args.bulk(&self.marker);
         args.bulk(b"");
         args.bulk(b"");
-        args.num(self.budget);
+        args.num(self.read_budget());
         Ok(args)
     }
 

@@ -30,6 +30,6 @@ the store. The host's own steps (`need::open`, pooling, TLS) belong to the SDK s
 | `tests/former_names.rs`, `tests/reference_url.rs`, `tests/settings_schema.rs` (Statement carrier) | dropped with reason: former names are C-ALIAS (`former_names: "valkey,busbar-store-valkey-plugin"`), the reference-capable url is C-REF-PATH (`d.ref_path("/url")`), and there is no Statement: D_SCHEMA is one describe item (`the_schema_covers_every_shape_open_accepts`) |
 | `tests/no_retention.rs` (LR-118 `no_growth`, `clean_exit_and_crash`) | dropped with reason: the cases live in the SDK (`busbar-plugin-test` `store_no_growth_case`) and run against any store the suite drives; the slot-row bound itself is checked here by `closing_a_writer_deletes_its_slot_rows_and_no_one_elses` |
 | `tests/e2e.rs`, `tests/kernel_startup_kit.rs`, `tests/support/**`, `test-support/{database,tcp_carrier,valkey_io}` | dropped with reason: they booted a whole busbar and drove the kernel's store kit over the real connector; a full boot is QA's (#217), and the kernel `store_kit` needs epoch rows, so it gates at the W2-SW-STORE re-pin, not in this port |
-| `store-valkey/declares.json` | deleted: its `needs: [tcp]` and contract ABI range described the old Statement; the stamp carries kind and ABI now |
+| `store-valkey/declares.json` | rewritten (797423d): its `needs: [tcp]` and the old Statement range are gone; it states only `contract_abi` 3, the value conformance packs with (busbar's plugins.yaml names the path) |
 
 Nothing here was run locally (no builds on the Mac); CI runs it.

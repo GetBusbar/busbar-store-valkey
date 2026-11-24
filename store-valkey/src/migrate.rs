@@ -59,6 +59,8 @@ const OLD: &[u8] = b"busbar:[^v]*";
 const LEASE_MS: &[u8] = b"30000";
 /// The live-writer check: retried every second for 10 s.
 const LIVE_CHECKS: u32 = 10;
+/// The sessions a live-writer refusal names; the rest are counted.
+const LISTED_WRITERS: usize = 20;
 /// A peer's lease is waited on every second for 15 minutes.
 const LEASE_POLLS: u32 = 900;
 /// Detects in a row that may find the keyspace changed under the lease before the store refuses.
@@ -633,7 +635,8 @@ where
             // there, and the refusal says so rather than that the rows are gone.
             if let Err(failed) = purge(s, lease, format!("{}*", plan.import).as_bytes()).await {
                 let instead = format!(
-                    "deleting the IMPORT rows failed ({}), so the next boot deletes them",
+                    "deleting the IMPORT rows failed ({}); the next open deletes them, or binds if the server completed \
+                     this upgrade before its answer was lost",
                     failed.render()
                 );
                 if refusal.text.contains(DELETED) {
@@ -779,7 +782,7 @@ struct Sink<'a> {
     /// Bytes the write batch holds: it is flushed at [`BATCH_BYTES`] as well as at a page of rows.
     held: usize,
     /// The preflight (Discard) pass: the digest of every IMPORT key it would write.
-    keys: BTreeSet<[u8; 32]>,
+    keys: BTreeSet<[u8; 16]>,
 }
 
 impl<'a> Sink<'a> {
@@ -821,7 +824,10 @@ impl<'a> Sink<'a> {
             Mode::Discard => {
                 // Two rows that convert to one IMPORT key would be refused by the write (mode I), after the poison:
                 // the preflight refuses them here, with the source untouched.
-                let id: [u8; 32] = Sha256::digest(&key).into();
+                // 128 bits of SHA-256 per row: a collision is negligible at any row count, at half the memory.
+                let digest = Sha256::digest(&key);
+                let mut id = [0_u8; 16];
+                id.copy_from_slice(&digest[..16]);
                 if !self.keys.insert(id) {
                     return Err(refuse(
                         Word::Unknown,
@@ -1539,7 +1545,12 @@ async fn usage<S: Server>(
 ) -> Result<(), Refusal> {
     head(s, sink, t, &USAGE).await?;
     let base = [root, b"usage:".as_slice()].concat();
-    for name in &scan_all(s, sink.lease, &[base.as_slice(), b"*".as_slice()].concat()).await? {
+    let names = scan_all(s, sink.lease, &[base.as_slice(), b"*".as_slice()].concat()).await?;
+    for (n, name) in names.iter().enumerate() {
+        // One HGETALL per hash, whether or not it emits a row: the walk renews the lease every page of hashes.
+        if n > 0 && n.is_multiple_of(PAGE) {
+            renew(s, sink.lease).await?;
+        }
         let (bucket, window) = text(&name[base.len()..], name)?
             .rsplit_once(':')
             .and_then(|(b, w)| Some((b, i64::try_from(w.parse::<u64>().ok()?).ok()?)))
@@ -1602,6 +1613,8 @@ async fn metering<S: Server>(
     let (sets, rows): (Vec<&Vec<u8>>, Vec<&Vec<u8>>) =
         names.iter().partition(|n| !n[base.len()..].contains(&b':'));
     let mut unread_rows: BTreeSet<&[u8]> = rows.into_iter().map(Vec::as_slice).collect();
+    // One HGETALL per member, whether or not it emits a row: the walk renews the lease every page of members.
+    let mut walked = 0_usize;
     for set in sets {
         let bucket = text(&set[base.len()..], set)?;
         for member in &cursor_all(
@@ -1618,6 +1631,10 @@ async fn metering<S: Server>(
             };
             let at = [root, rest].concat();
             unread_rows.remove(at.as_slice());
+            walked += 1;
+            if walked.is_multiple_of(PAGE) {
+                renew(s, sink.lease).await?;
+            }
             let fields = hgetall(s, &at).await?;
             if fields.is_empty() {
                 t.ignored += 1;
@@ -1941,10 +1958,18 @@ async fn live_writers<S: Server>(s: &mut S, db: i64) -> Result<(), Refusal> {
             return Ok(());
         }
     }
+    // A shared db can hold thousands of clients: the refusal names the first few and counts the rest.
+    let more = found.len().saturating_sub(LISTED_WRITERS);
+    found.truncate(LISTED_WRITERS);
+    let tail = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
     Err(refuse(
         Word::LiveWriter,
         format!(
-            "stop every 1.5.5 instance; close the listed sessions on db {db}: {}",
+            "stop every 1.5.5 instance; close the listed sessions on db {db}: {}{tail}",
             found.join(", ")
         ),
     ))

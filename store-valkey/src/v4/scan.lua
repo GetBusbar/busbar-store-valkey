@@ -14,7 +14,15 @@ local generation=generation(ARGV[3]) or zero
 if ARGV[4]~='' and ARGV[5]~='1' and generation~=ARGV[4] then return {'stale',generation} end
 local p=ARGV[10]
 local lo='['..p
-if ARGV[11]=='1' and ARGV[6]>=p then lo='('..ARGV[6] end
+-- Byte order, as ZRANGEBYLEX orders: Lua's string comparison follows the server's collation locale.
+local function at_or_after(a,b)
+    for i=1,math.min(#a,#b) do
+        local x,y=string.byte(a,i),string.byte(b,i)
+        if x~=y then return x>y end
+    end
+    return #a>=#b
+end
+if ARGV[11]=='1' and at_or_after(ARGV[6],p) then lo='('..ARGV[6] end
 local idx=ARGV[2]..'i:'..string.sub(ARGV[9],#ARGV[2]+3,#ARGV[2]+34)
 local out,bytes,count,last,more={},0,0,'',false
 local packed,budget=0,tonumber(ARGV[12])

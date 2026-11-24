@@ -157,6 +157,10 @@ impl ValkeyStore {
         }
         server_fit(c, true).await.map_err(|unfit| match unfit {
             Unfit::Inspect(text) => unavailable(text),
+            // As the migration arms answer them (`fit_refusal`: UNSUPPORTED): a server this store cannot use at all.
+            unusable @ (Unfit::Version(_) | Unfit::Cluster) => {
+                Fail::refused_because(refused::R_VERSION, unusable.text())
+            }
             other => Fail::refused_because(refused::R_CONFIG, other.text()),
         })?;
         let mut args = Args::new();

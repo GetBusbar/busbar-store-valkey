@@ -2311,3 +2311,18 @@ fn a_range_deletes_a_key_put_earlier_in_the_same_commit() {
         "the index holds exactly the surviving keys"
     );
 }
+
+/// A key deleted and then put again by one commit, absent before it, is still found by a later range of the same
+/// commit.
+#[test]
+fn a_range_deletes_a_key_deleted_then_put_earlier_in_the_same_commit() {
+    let mut live = live();
+    let mut cand = Cand::new(0, 1);
+    cand.mutations.push((NS, M::Delete(b"ab3")));
+    cand.mutations.push((NS, M::Put(b"ab3", b"again")));
+    cand.mutations.push((NS, M::Range(b"ab", 3)));
+    assert_eq!(live.commit(&cand).code, wire::COMMIT_APPLIED);
+    assert_eq!(live.raw(NS, b"ab3"), None);
+    let (_, rows, _) = page(&live.scan(&scan_request(NS, b"ab", None, 10, None, false)));
+    assert!(rows.is_empty());
+}

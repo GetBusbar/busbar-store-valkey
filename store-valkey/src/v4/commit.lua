@@ -81,11 +81,15 @@ end
 local nm=tonumber(ARGV[i]); i=i+1
 local base=ARGV[2]
 local staged,order,present,spaces,closed={},{},{},{},{}
+-- Keys a put of this commit staged that were absent before it: the only ones a later range finds outside the index.
+local fresh={}
 local function stage(k,v,indexed)
     if staged[k]==nil then
         order[#order+1]=k
         present[k]=stored(k)~=nil
     end
+    -- A put after a delete of the same key counts too (a repeat only costs a second look).
+    if v and not present[k] then fresh[#fresh+1]=k end
     -- Index membership is a claim about the pre-mutation state, even when this key was staged earlier.
     if indexed and not present[k] then error('V4_CORRUPT') end
     staged[k]=v
@@ -110,8 +114,8 @@ for m=1,nm do
         end
         -- In order: a key an earlier mutation of this commit put, not yet in the index, is in the range too.
         local length=tonumber(v)
-        for _,sk in ipairs(order) do
-            if staged[sk] and not present[sk] and #sk==length and string.sub(sk,1,#k)==k then staged[sk]=false end
+        for _,sk in ipairs(fresh) do
+            if staged[sk] and #sk==length and string.sub(sk,1,#k)==k then staged[sk]=false end
         end
     elseif kind=='close' then
         closed[#closed+1]=k
