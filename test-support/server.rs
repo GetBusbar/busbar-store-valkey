@@ -210,7 +210,8 @@ fn an_occupied_tcp_port_is_retried_on_loopback() {
         "PONG"
     );
     let bind: Vec<String> = redis::cmd("CONFIG")
-        .arg(["GET", "bind"])
+        .arg("GET")
+        .arg("bind")
         .query(&mut conn)
         .unwrap();
     assert_eq!(bind, ["bind", "127.0.0.1"]);
