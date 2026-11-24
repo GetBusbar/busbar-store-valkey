@@ -14,16 +14,19 @@ if ARGV[11]=='1' and ARGV[6]>=p then lo='('..ARGV[6] end
 local idx=ARGV[2]..'i:'..string.sub(ARGV[9],#ARGV[2]+3,#ARGV[2]+34)
 local out,bytes,count,last,more={},0,0,'',false
 local maxitems,maxbytes=tonumber(ARGV[7]),tonumber(ARGV[8])
+-- Hex pairs to their bytes (`string.gsub(h,'..',unhex)`): each pair is decoded once per script, then looked up.
+local unhex=setmetatable({},{__index=function(t,s) local c=string.char(tonumber(s,16)); t[s]=c; return c end})
 for _,h in ipairs(members(idx,lo,'('..p..'g',maxitems+1)) do
     if #h%2~=0 or not string.match(h,'^[0-9a-f]*$') then return {'corrupt'} end
     local v=stored(ARGV[9]..h)
     if v==nil then error('V4_CORRUPT') end
-    local raw=(string.gsub(h,'..',unhex))
-    local size=#raw+#v-1
+    local keybytes=#h/2
+    local size=keybytes+#v-1
     if count>=maxitems or bytes+size>maxbytes then
         if count==0 then return {'refused'} end
         more=true; break
     end
+    local raw=(string.gsub(h,'..',unhex))
     count=count+1; bytes=bytes+size; last=raw
     local n=#out
     out[n+1]=le32(#raw); out[n+2]=raw; out[n+3]=le32(#v); out[n+4]=v

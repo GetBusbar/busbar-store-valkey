@@ -81,8 +81,13 @@ end
 local nm=tonumber(ARGV[i]); i=i+1
 local base=ARGV[2]
 local staged,order,present,spaces,closed={},{},{},{},{}
-local function stage(k,v,was)
-    if staged[k]==nil then order[#order+1]=k; present[k]=was end
+local function stage(k,v,indexed)
+    if staged[k]==nil then
+        order[#order+1]=k
+        present[k]=stored(k)~=nil
+    end
+    -- Index membership is a claim about the pre-mutation state, even when this key was staged earlier.
+    if indexed and not present[k] then error('V4_CORRUPT') end
     staged[k]=v
 end
 for m=1,nm do
@@ -91,16 +96,15 @@ for m=1,nm do
     if kind=='put' then
         -- The value arrives as it is stored (tagged present), so it is never copied to add the tag.
         if string.byte(v,1)~=1 then return {'refused'} end
-        stage(k,v,stored(k)~=nil)
+        stage(k,v)
     elseif kind=='delete' then
-        stage(k,false,stored(k)~=nil)
+        stage(k,false)
     elseif kind=='range' then
         local p=string.sub(k,#base+36); local width=tonumber(v)-#base-35
         for _,h in ipairs(members(base..'i:'..ns,'['..p,'('..p..'g')) do
             if #h%2~=0 or not string.match(h,'^[0-9a-f]*$') then return {'corrupt'} end
             if #h==width then
                 local at=base..'r:'..ns..':'..h
-                if stored(at)==nil then error('V4_CORRUPT') end
                 stage(at,false,true)
             end
         end
@@ -109,18 +113,22 @@ for m=1,nm do
     else return {'refused'} end
     spaces[ns]=true
 end
-local writes,added,removed={},{},{}
+local writes,adds,drops={},{},{}
 local function put(k,v) writes[#writes+1]=k; writes[#writes+1]=v end
+local function add_index(k) adds[#adds+1]={index_of(base,k)} end
 for _,k in ipairs(order) do
     if staged[k] then
-        put(k,staged[k]); if not present[k] then added[#added+1]=k end
-    elseif present[k] then removed[#removed+1]=k end
+        put(k,staged[k]); if not present[k] then add_index(k) end
+    elseif present[k] then
+        local idx,h=index_of(base,k)
+        drops[#drops+1]={idx,h,k}
+    end
 end
 for ns,_ in pairs(spaces) do
     local k=ARGV[9]..ns; local old=generation(k)
     local next=inc(old or zero); if not next then return {'refused'} end
     put(k,string.char(1)..next)
-    if not old then added[#added+1]=k end
+    if not old then add_index(k) end
 end
 -- No authoritative write has occurred. Stage the slot bytes, reply and complete MSET arguments before
 -- publication. Tail calls avoid unpack's stack cap; native command allocation and crash recovery still require
@@ -129,10 +137,6 @@ local packed
 if not fenced_self then packed='BVS1'..ARGV[6]..ARGV[4]..string.char(1)..n end
 local applied={'applied',n}
 local write_count,close_count=#writes,#closed
--- The namespace index entries the new records add and the deleted records drop, named before publication.
-local adds,drops={},{}
-for j,k in ipairs(added) do local idx,h=index_of(base,k); adds[j]={idx,h} end
-for j,k in ipairs(removed) do local idx,h=index_of(base,k); drops[j]={idx,h,k} end
 local function emit(i, ...)
     if i==0 then
         -- Exact command/argument checks preserve ACL selector correlation. Check EVERY closure before

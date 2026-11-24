@@ -5,7 +5,8 @@
 if get(KEYS[1])~=ARGV[1] then return {'corrupt'} end
 local n=now()
 if not permits(n,ARGV[2],ARGV[3]) then return {'time',n} end
-local counters=':r:'..hex('busbar.scan.v1'..string.char(0,0))..':'
+-- The physical record delimiter for GENERATION_NS ('busbar.scan.v1' followed by two zero bytes).
+local counters=':r:6275736261722e7363616e2e76310000:'
 local out={}
 for i=4,#ARGV do
     local v

@@ -36,8 +36,6 @@ end
 local function hex(s)
     return (string.gsub(s,'.',function(c) return string.format('%02x',string.byte(c)) end))
 end
--- Hex pairs to their bytes (`string.gsub(h,'..',unhex)`): each pair is decoded once per script, then looked up.
-local unhex=setmetatable({},{__index=function(t,s) local c=string.char(tonumber(s,16)); t[s]=c; return c end})
 local function keys(pattern)
     local out,seen,cursor={},{},'0'
     repeat
