@@ -145,7 +145,8 @@ holding the lease, is refused R_CONFLICT or waited on, and nothing is written.
 
 The store refuses unknown URL query options instead of silently ignoring them. Each connection
 bounds complete RESP replies, including framing, by `input_budget` (64 MiB by default),
-with at most one million array entries and 64 KiB status/header lines. A SCAN or SSCAN walk
+with at most one million array entries and 64 KiB status/header lines. A store `scan` page ends early,
+with its continuation, where that reply or the 16 MiB answer (`max_out`) is full. A SCAN or SSCAN walk
 accepts up to one million pages and retains up to one million distinct matching keys. Malformed replies and control
 characters in server diagnostics are handled defensively.
 

@@ -38,3 +38,12 @@ pub(crate) fn printable(bytes: &[u8]) -> String {
     }
     out
 }
+
+/// A FAILED F_LIMIT answer naming the op and why: a reply no budget holds, the same on every retry.
+#[cold]
+pub(crate) fn limit_in(op: &str, why: &dyn std::fmt::Display) -> busbar_plugin_abi::fail::Fail {
+    busbar_plugin_abi::fail::Fail::failed_because(
+        busbar_plugin_abi::fail::failed::F_LIMIT,
+        format!("valkey {op}: {why}"),
+    )
+}

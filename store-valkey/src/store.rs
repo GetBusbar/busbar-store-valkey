@@ -162,10 +162,7 @@ pub(crate) fn fault(error: &RedisError, op: &str) -> Fail {
         corrupt()
     } else if error.mentions("V4_REPLY_BUDGET") {
         // A reply no budget holds is the same every time: a limit, as a full Reply is, not an outage to retry.
-        Fail::failed_because(
-            failed::F_LIMIT,
-            format!("valkey {op}: reply exceeds the byte limit"),
-        )
+        crate::cold::limit_in(op, &"reply exceeds the byte limit")
     } else if error.mentions("V4_RESOURCE") {
         invalid("the request exceeds a bound of the valkey store")
     } else if error.mentions(SCRIPT_UNAVAILABLE) || error.is_noscript() {

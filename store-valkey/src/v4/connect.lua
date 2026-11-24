@@ -50,8 +50,9 @@ if existing then
         -- ('o:') are admitted here only so a receipt-era dataset reaches the explained physical-version refusal.
         local family=string.sub(k,1,#prefix+2)
         local stub=stubs[k] and redis.call('TYPE',k).ok=='string' and redis.call('GET',k)=='busbar-1.6'
-        if k~=KEYS[1] and not stub and family~=prefix..'r:' and family~=prefix..'i:' and family~=prefix..'s:'
-            and family~=prefix..'o:' then return {'refused'} end
+        -- The migration lease is a store key too: a peer booting beside this one holds it briefly.
+        if k~=KEYS[1] and k~='busbar:migrate:lock' and not stub and family~=prefix..'r:' and family~=prefix..'i:'
+            and family~=prefix..'s:' and family~=prefix..'o:' then return {'refused'} end
         -- Every record is checked before the first write: a script that errors keeps what it already wrote.
         if family==prefix..'r:' and (redis.call('TYPE',k).ok~='string'
             or not string.match(string.sub(k,#prefix+3),'^'..string.rep('[0-9a-f]',32)..':[0-9a-f]*$')) then

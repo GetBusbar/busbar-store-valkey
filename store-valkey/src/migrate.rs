@@ -538,6 +538,9 @@ where
             })?;
             report.idle_timeout = idle_timeout(s).await?;
             if let Err(refusal) = live_writers(s, plan.db).await {
+                if refusal.word != Some(Word::LiveWriter) {
+                    return Err(refusal);
+                }
                 // A peer 1.6 node that finished the upgrade since the detect serves through connections
                 // that carry no client name: the keyspace is current, not held by a 1.5.5.
                 if matches!(detect(s).await, Ok(Arm::Current)) {

@@ -104,10 +104,10 @@ impl Raw<'_> {
             Some(n) => n,
             None if self.kind == Kind::Number => {
                 let f: f64 = std::str::from_utf8(self.text).ok()?.parse().ok()?;
-                if f < 0.0 || f.fract() != 0.0 {
+                if f < 0.0 || (f.is_finite() && f.fract() != 0.0) {
                     return None;
                 }
-                // `as` saturates: a whole number past u64 becomes u64::MAX.
+                // `as` saturates: a whole number past u64 (or past f64, read as infinity) becomes u64::MAX.
                 f as u64
             }
             None => return None,
