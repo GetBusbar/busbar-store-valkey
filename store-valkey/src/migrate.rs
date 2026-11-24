@@ -223,6 +223,8 @@ if m=='F' or m=='C' then
 end
 if m=='R' then return 'OK' end
 return redis.error_reply('MOVE155: unknown mode')";
+/// How a VERIFY refusal ends when the IMPORT rows it wrote were cleaned up.
+const DELETED: &str = "the IMPORT rows were deleted";
 /// What a fenced call refuses with when another node holds the lease now.
 const LEASE_LOST: &str = "another busbar 1.6 node took busbar:migrate:lock from this one, so this \
                           one wrote nothing more; start it again once that node is done";
@@ -630,10 +632,15 @@ where
             // Poison and move stay (run() releases the lease); the next boot redoes. A failed delete is redone
             // there, and the refusal says so rather than that the rows are gone.
             if let Err(failed) = purge(s, lease, format!("{}*", plan.import).as_bytes()).await {
-                refusal.text.push_str(&format!(
-                    "; deleting the IMPORT rows failed ({}), so the next boot deletes them",
+                let instead = format!(
+                    "deleting the IMPORT rows failed ({}), so the next boot deletes them",
                     failed.render()
-                ));
+                );
+                if refusal.text.contains(DELETED) {
+                    refusal.text = refusal.text.replace(DELETED, &instead);
+                } else {
+                    refusal.text = format!("{}; {instead}", refusal.text);
+                }
             }
         }
     }

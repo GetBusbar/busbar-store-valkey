@@ -1059,7 +1059,7 @@ fn a_kill_at_each_step_boundary_converges_on_the_next_boot() {
 #[test]
 fn rg4_the_redo_arm_refused_by_the_gate_is_unchanged_and_resumes_once_admitted() {
     let mut fake = Fake::fixture();
-    fake.kill = Some((2, true));
+    fake.kill = Some((3, true));
     let _ = block(run(&mut fake, &plan(true), &mut admits));
     fake.reboot();
     assert_eq!(block(detect(&mut fake)), Ok(Arm::Redo));
