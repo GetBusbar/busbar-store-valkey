@@ -524,6 +524,9 @@ where
         if arm != Arm::Fresh {
             let name: [&[u8]; 3] = [b"CLIENT", b"SETNAME", SENTINEL];
             s.call(&name).await.map_err(|f| {
+                if !f.denied {
+                    return store("CLIENT SETNAME")(f);
+                }
                 refuse(
                     Word::Config,
                     format!(
@@ -1054,19 +1057,33 @@ async fn hgetall<S: Server>(s: &mut S, key: &[u8]) -> Result<Vec<(String, String
     Ok(out)
 }
 
+/// Validate a nonnegative cardinality; EXISTS cannot exceed its supplied key count.
+fn count_value(args: &[&[u8]], value: Value) -> Result<u64, Refusal> {
+    let command = args.first().copied().unwrap_or(b"count");
+    let invalid = || {
+        refuse(
+            Word::Store,
+            format!("{} answered an invalid cardinality", lossy(command)),
+        )
+    };
+    match value {
+        Value::Int(n) => {
+            let n = u64::try_from(n).map_err(|_| invalid())?;
+            if command == b"EXISTS" && n > args.len().saturating_sub(1) as u64 {
+                return Err(invalid());
+            }
+            Ok(n)
+        }
+        other => Err(refuse(
+            Word::Store,
+            format!("{} answered {}", lossy(command), other.shape()),
+        )),
+    }
+}
+
 /// A count reply (`ZCARD`, `SCARD`, `EXISTS`).
 async fn count<S: Server>(s: &mut S, args: &[&[u8]]) -> Result<u64, Refusal> {
     count_value(args, s.call(args).await.map_err(store("count"))?)
-}
-
-fn count_value(args: &[&[u8]], value: Value) -> Result<u64, Refusal> {
-    match value {
-        Value::Int(n) => Ok(u64::try_from(n).unwrap_or(0)),
-        other => Err(refuse(
-            Word::Store,
-            format!("{} answered {}", lossy(args[0]), other.shape()),
-        )),
-    }
 }
 
 fn text<'k>(bytes: &'k [u8], key: &[u8]) -> Result<&'k str, Refusal> {
@@ -1217,19 +1234,10 @@ struct OldKey {
 
 /// v1.0.7's `CredentialSecret` JSON. Never printed: `secret` is the credential.
 #[derive(serde::Deserialize)]
-struct OldCredential {
+struct OldCredential<'a> {
     meta: OldMeta,
-    #[serde(deserialize_with = "secret_bytes")]
-    secret: SecureVec,
-}
-
-/// Adopt decoded text immediately so later deserialization failures still wipe the field.
-fn secret_bytes<'de, D>(deserializer: D) -> Result<SecureVec, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    <String as serde::Deserialize>::deserialize(deserializer)
-        .map(|text| SecureVec::from(text.into_bytes()))
+    #[serde(borrow)]
+    secret: &'a serde_json::value::RawValue,
 }
 
 #[derive(serde::Deserialize)]
@@ -1340,19 +1348,25 @@ async fn credentials<S: Server>(
                 t.ignored += 1;
                 continue;
             };
-            let c: OldCredential = parse(&SecureVec::from(json), &at)?;
+            let (m, decoded) = {
+                let json = SecureVec::from(json);
+                let c: OldCredential<'_> = parse(&json, &at)?;
+                let decoded = crate::settings::checked_secret_string(c.secret.get())
+                    .ok_or_else(|| unread(&at, "its JSON does not read"))?;
+                (c.meta, decoded)
+            };
             let [created_at, updated_at, expires_at, revoked_at, revision] = legacy_numbers(
                 &at,
                 [
-                    ("meta.created_at", Some(c.meta.created_at)),
-                    ("meta.updated_at", Some(c.meta.updated_at)),
-                    ("meta.expires_at", c.meta.expires_at),
-                    ("meta.revoked_at", c.meta.revoked_at),
-                    ("meta.revision", Some(c.meta.revision)),
+                    ("meta.created_at", Some(m.created_at)),
+                    ("meta.updated_at", Some(m.updated_at)),
+                    ("meta.expires_at", m.expires_at),
+                    ("meta.revoked_at", m.revoked_at),
+                    ("meta.revision", Some(m.revision)),
                 ],
             )?;
             // serde's variant names, exact (§0, r36); the R0 cell takes 1.6's lowercase words.
-            let form = match c.meta.secret_form.as_str() {
+            let form = match m.secret_form.as_str() {
                 "None" => "none",
                 "Recoverable" => "recoverable",
                 "Digest" => "digest",
@@ -1365,9 +1379,8 @@ async fn credentials<S: Server>(
                 ));
             }
             t.recoverable += u64::from(form == "recoverable");
-            let m = &c.meta;
-            let secret = std::str::from_utf8(&c.secret)
-                .map_err(|_| unread(&at, "its secret is not text"))?;
+            let secret =
+                std::str::from_utf8(&decoded).map_err(|_| unread(&at, "its secret is not text"))?;
             let row = [
                 Cell::Text(&m.id),
                 Cell::Text(&m.key_id),
@@ -1696,6 +1709,7 @@ fn fit_refusal(arm: Arm, unfit: &Unfit) -> Refusal {
     let (server, keyspace) = match unfit {
         Unfit::Version(n) => (n.to_string(), format!("on redis/valkey {n}")),
         Unfit::Cluster => ("a cluster endpoint".into(), "on a cluster endpoint".into()),
+        Unfit::Inspect(text) => return refuse(Word::Store, *text),
         Unfit::Role => {
             return refuse(
                 Word::Config,
@@ -1733,15 +1747,16 @@ fn fit_refusal(arm: Arm, unfit: &Unfit) -> Refusal {
 
 /// `CONFIG GET timeout`: `Some(seconds)` when the server closes idle clients.
 async fn idle_timeout<S: Server>(s: &mut S) -> Result<Option<String>, Refusal> {
-    let pairs = config_get(s, &[b"timeout".as_slice()])
-        .await
-        .ok_or_else(|| {
-            refuse(
-                Word::Config,
-                "CONFIG GET timeout was refused: grant +config|get for the upgrade (1.5.5 already \
+    let pairs = config_get(s, &[b"timeout".as_slice()]).await.map_err(|f| {
+        if !f.denied {
+            return store("CONFIG GET timeout")(f);
+        }
+        refuse(
+            Word::Config,
+            "CONFIG GET timeout was refused: grant +config|get for the upgrade (1.5.5 already \
                  needed it)",
-            )
-        })?;
+        )
+    })?;
     Ok(pairs
         .iter()
         .find(|(k, _)| k.as_slice() == b"timeout")

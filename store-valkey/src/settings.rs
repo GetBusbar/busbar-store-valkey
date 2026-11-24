@@ -432,6 +432,16 @@ fn secret_text(raw: &[u8]) -> SecureVec {
     out
 }
 
+/// Decode one checked JSON string directly into wiping storage, without a general parser's scratch.
+pub(crate) fn checked_secret_string(token: &str) -> Option<SecureVec> {
+    let mut reader = Reader {
+        text: token.as_bytes(),
+        at: 0,
+    };
+    let raw = reader.string().ok()?;
+    (reader.at == token.len()).then(|| secret_text(raw))
+}
+
 /// The canonical bag `{"durability":"…","input_budget":N,"url":"…"}`: the key order, compact spacing
 /// and string escapes serde_json wrote it with, into a wiping buffer sized for the most the URL's
 /// escapes can take, so it does not regrow.

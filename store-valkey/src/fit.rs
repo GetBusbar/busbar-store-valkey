@@ -108,6 +108,8 @@ pub(crate) enum Unfit {
     Durability,
     /// The server could not be inspected: the fixed text.
     Inspect(&'static str),
+    /// A required inspection command was definitively denied.
+    Denied(&'static str),
 }
 
 impl Unfit {
@@ -123,8 +125,17 @@ impl Unfit {
             Self::Durability => "local durability requires healthy AOF with appendfsync always \
                                  and no fsync suppression"
                 .into(),
-            Self::Inspect(text) => (*text).into(),
+            Self::Inspect(text) | Self::Denied(text) => (*text).into(),
         }
+    }
+}
+
+/// Preserve capability denials separately from transient or unreadable inspection replies.
+fn inspection(error: Fail, text: &'static str) -> Unfit {
+    if error.denied {
+        Unfit::Denied(text)
+    } else {
+        Unfit::Inspect(text)
     }
 }
 
@@ -133,10 +144,10 @@ impl Unfit {
 /// # Errors
 /// The first check the server fails.
 pub(crate) async fn server_fit<S: Server>(s: &mut S, local: bool) -> Result<(), Unfit> {
-    eviction(s).await.map_err(Unfit::Eviction)?;
+    eviction(s).await?;
     let server = info(s, b"server")
         .await
-        .ok_or(Unfit::Inspect("cannot inspect Valkey version"))?;
+        .map_err(|e| inspection(e, "cannot inspect Valkey version"))?;
     let version = server
         .lines()
         .find_map(|line| line.strip_prefix("valkey_version:"))
@@ -152,7 +163,7 @@ pub(crate) async fn server_fit<S: Server>(s: &mut S, local: bool) -> Result<(), 
     }
     let cluster = info(s, b"cluster")
         .await
-        .ok_or(Unfit::Inspect("cannot inspect cluster topology"))?;
+        .map_err(|e| inspection(e, "cannot inspect cluster topology"))?;
     if !cluster
         .lines()
         .any(|line| line.trim() == "cluster_enabled:0")
@@ -162,7 +173,7 @@ pub(crate) async fn server_fit<S: Server>(s: &mut S, local: bool) -> Result<(), 
     let role = s
         .call(&[b"ROLE".as_slice()])
         .await
-        .map_err(|_| Unfit::Inspect("cannot inspect authoritative role"))?;
+        .map_err(|e| inspection(e, "cannot inspect authoritative role"))?;
     if !matches!(&role, Value::Array(rows) if matches!(rows.first(), Some(Value::Data(name)) if name == b"master"))
     {
         return Err(Unfit::Role);
@@ -176,7 +187,7 @@ pub(crate) async fn server_fit<S: Server>(s: &mut S, local: bool) -> Result<(), 
         ],
     )
     .await
-    .ok_or(Unfit::Inspect("cannot inspect durability configuration"))?;
+    .map_err(|e| inspection(e, "cannot inspect durability configuration"))?;
     let configured = |k: &str, v: &str| {
         config
             .iter()
@@ -184,7 +195,7 @@ pub(crate) async fn server_fit<S: Server>(s: &mut S, local: bool) -> Result<(), 
     };
     let persistence = info(s, b"persistence")
         .await
-        .ok_or(Unfit::Inspect("cannot inspect persistence status"))?;
+        .map_err(|e| inspection(e, "cannot inspect persistence status"))?;
     let durable = configured("appendonly", "yes")
         && configured("appendfsync", "always")
         && configured("no-appendfsync-on-rewrite", "no")
@@ -202,14 +213,18 @@ pub(crate) async fn server_fit<S: Server>(s: &mut S, local: bool) -> Result<(), 
 ///
 /// # Errors
 /// The refusal's text (a failed query's text unredacted: the caller redacts).
-pub(crate) async fn eviction<S: Server>(s: &mut S) -> Result<(), String> {
-    let pairs = config_get_raw(s, &[b"maxmemory-policy".as_slice()])
+pub(crate) async fn eviction<S: Server>(s: &mut S) -> Result<(), Unfit> {
+    let pairs = config_get(s, &[b"maxmemory-policy".as_slice()])
         .await
         .map_err(|e| {
-            if e.refused {
-                e.text
+            if e.refused || e.denied {
+                Unfit::Eviction(if e.refused {
+                    e.text
+                } else {
+                    format!("valkey inspect eviction policy: {}", e.text)
+                })
             } else {
-                format!("valkey inspect eviction policy: {}", e.text)
+                Unfit::Inspect("cannot inspect eviction policy")
             }
         })?;
     let policy = pairs
@@ -218,41 +233,38 @@ pub(crate) async fn eviction<S: Server>(s: &mut S) -> Result<(), String> {
         .map(|(_, v)| String::from_utf8_lossy(v));
     match policy.as_deref() {
         Some("noeviction") => Ok(()),
-        Some(other) => Err(format!(
+        Some(other) => Err(Unfit::Eviction(format!(
             "maxmemory-policy is '{other}', not 'noeviction': an eviction policy \
              can silently drop any record core committed (a revocation or a ledger count among \
              them) under memory pressure with no error anywhere. \
              Refusing to start. Run `CONFIG SET maxmemory-policy noeviction` (and persist it in \
              the server's own config, since CONFIG SET does not survive a restart) before \
              pointing busbar at this instance."
-        )),
-        None => Err(
+        ))),
+        None => Err(Unfit::Eviction(
             "CONFIG GET maxmemory-policy returned no value — either this server \
              restricts CONFIG GET via ACL, or something unexpected happened. Refusing to start: \
              cannot verify the noeviction invariant governance data durability depends on."
                 .to_string(),
-        ),
+        )),
     }
 }
 
-/// `INFO <section>` as text; `None` when it fails or is not text.
-async fn info<S: Server>(s: &mut S, section: &[u8]) -> Option<String> {
-    match s.call(&[b"INFO".as_slice(), section]).await.ok()? {
-        Value::Data(bytes) => String::from_utf8(bytes).ok(),
-        Value::Status(text) => Some(text),
-        _ => None,
+/// `INFO <section>` as text, retaining capability denials and transport failures.
+async fn info<S: Server>(s: &mut S, section: &[u8]) -> Result<String, Fail> {
+    let malformed = || Fail {
+        text: "INFO answered something other than text".into(),
+        ..Fail::default()
+    };
+    match s.call(&[b"INFO".as_slice(), section]).await? {
+        Value::Data(bytes) => String::from_utf8(bytes).map_err(|_| malformed()),
+        Value::Status(text) => Ok(text),
+        _ => Err(malformed()),
     }
 }
 
-/// `CONFIG GET` of `names`, as (name, value) pairs; `None` when it fails or is not pairs.
+/// `CONFIG GET` pairs, retaining capability denials and transport failures.
 pub(crate) async fn config_get<S: Server>(
-    s: &mut S,
-    names: &[&[u8]],
-) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
-    config_get_raw(s, names).await.ok()
-}
-
-async fn config_get_raw<S: Server>(
     s: &mut S,
     names: &[&[u8]],
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Fail> {

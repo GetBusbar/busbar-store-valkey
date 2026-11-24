@@ -23,7 +23,7 @@ crate-type = ["rlib"]
 busbar-plugin-abi = { workspace = true }
 # NO RESP CLIENT AND NO TLS STACK: the store speaks RESP2 itself (`src/resp.rs`) over the HOST'S
 # CONNECTOR: every op is one connection the host dials, secures and wakes; the plugin image holds no socket.
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 # The 1.5.5 rows the conversion reads are JSON documents.
 serde = { workspace = true }
 # The URL is split by hand over a wiping buffer (src/target.rs) and the settings bag is read by the store's

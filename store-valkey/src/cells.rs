@@ -87,7 +87,22 @@ pub(crate) fn key(tag: u8, primary: &[Cell<'_>]) -> Vec<u8> {
 
 /// A row's value: its cells in the table's column order.
 pub(crate) fn value(cells: &[Cell<'_>]) -> Vec<u8> {
-    let mut out = Vec::new();
+    // Reserve the entire encoded run before copying any credential bytes, so Vec never
+    // reallocates a partially encoded secret row into an unwiped allocation.
+    let size = cells.iter().fold(0usize, |total, cell| {
+        let tail = match cell {
+            Cell::Null => 0,
+            Cell::Int(_) => 8,
+            Cell::Text(text) => text.len(),
+            Cell::Blob(bytes) => bytes.len(),
+        };
+        let body = 8usize.saturating_add(tail);
+        total
+            .saturating_add(8)
+            .saturating_add(body)
+            .saturating_add((8 - body % 8) % 8)
+    });
+    let mut out = Vec::with_capacity(size);
     encode(cells, &mut out);
     out
 }

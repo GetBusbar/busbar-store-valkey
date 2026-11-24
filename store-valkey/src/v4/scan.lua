@@ -1,5 +1,5 @@
 -- meta, prefix, generation address, expected generation, allow change, cursor,
--- max items, max bytes, namespace record prefix, raw prefix hex.
+-- max items, max bytes, namespace record prefix, raw prefix hex, has cursor, reply budget.
 -- The page is read from the namespace index in key order: the members under the prefix, after the cursor when
 -- continued, one more than the page holds (so a full page knows whether more remain). Every member is a present
 -- record; one that is not is corruption.
@@ -13,6 +13,7 @@ local lo='['..p
 if ARGV[11]=='1' and ARGV[6]>=p then lo='('..ARGV[6] end
 local idx=ARGV[2]..'i:'..string.sub(ARGV[9],#ARGV[2]+3,#ARGV[2]+34)
 local out,bytes,count,last,more={},0,0,'',false
+local packed,budget=0,tonumber(ARGV[12])
 local maxitems,maxbytes=tonumber(ARGV[7]),tonumber(ARGV[8])
 -- Hex pairs to their bytes (`string.gsub(h,'..',unhex)`): each pair is decoded once per script, then looked up.
 local unhex=setmetatable({},{__index=function(t,s) local c=string.char(tonumber(s,16)); t[s]=c; return c end})
@@ -31,6 +32,12 @@ while true do
             if count==0 then return {'refused'} end
             more=true; break
         end
+        -- Caller maxbytes counts only key/value bytes. Independently bound packed assembly,
+        -- including both length prefixes and the stored presence tag, before concatenation.
+        -- The connection parser remains authoritative for the complete RESP frame.
+        local size_packed=8+keybytes+#v
+        if size_packed>budget-packed then error('V4_REPLY_BUDGET') end
+        packed=packed+size_packed
         local raw=(string.gsub(h,'..',unhex))
         count=count+1; bytes=bytes+size; last=raw
         local n=#out
@@ -40,4 +47,9 @@ while true do
     -- The fetched member is already hex; using the raw output cursor here changes key order.
     lo='('..page[#page]
 end
-return {'page',generation,table.concat(out),more and last or '',more and '1' or '0'}
+-- Only the final page knows its continuation length. Check the exact five-bulk frame
+-- before table.concat; the incremental packed-byte check bounds intermediate assembly.
+local next=more and last or ''
+if 4+reply_bulk_bytes(4)+reply_bulk_bytes(8)+reply_bulk_bytes(packed)
+    +reply_bulk_bytes(#next)+reply_bulk_bytes(1)>budget then error('V4_REPLY_BUDGET') end
+return {'page',generation,table.concat(out),next,more and '1' or '0'}

@@ -62,3 +62,9 @@ local function le32(n)
     if n>=4294967296 then error('V4_RESOURCE') end
     return string.char(n%256,math.floor(n/256)%256,math.floor(n/65536)%256,math.floor(n/16777216))
 end
+
+-- Encoded RESP2 bulk size, including its decimal length and terminators. Actual string
+-- lengths are exact integers; tostring is safe for Valkey's bounded string sizes.
+local function reply_bulk_bytes(n)
+    return n+#tostring(n)+5
+end

@@ -160,6 +160,8 @@ pub(crate) fn fault(error: &RedisError, op: &str) -> Fail {
         Fail::failed(failed::F_LIMIT)
     } else if error.mentions("V4_CORRUPT") {
         corrupt()
+    } else if error.mentions("V4_REPLY_BUDGET") {
+        crate::cold::unavailable_in(op, &crate::resp::bad("reply exceeds the byte limit"))
     } else if error.mentions("V4_RESOURCE") {
         invalid("the request exceeds a bound of the valkey store")
     } else if error.mentions(SCRIPT_UNAVAILABLE) || error.is_noscript() {
@@ -377,7 +379,7 @@ impl ValkeyStore {
         args.close();
     }
 
-    /// The `read` request as the script's arguments: the marker, the guard, one physical address per ADDRESS.
+    /// The `read` request as the script's arguments: the marker, the guard, the reply budget, one physical address per ADDRESS.
     fn read_args(&self, req: &[u8]) -> Result<(Args, usize), Fail> {
         self.admit(req)?;
         let mut recs = Records::new(req);
@@ -387,6 +389,7 @@ impl ValkeyStore {
         let mut args = Args::sized(req.len().saturating_mul(4));
         args.bulk(&self.marker);
         guard(&mut args, &head.guard)?;
+        args.num(self.budget);
         let mut count = 0;
         while let Some(rec) = next(&mut recs)? {
             if rec.tag != wire::tag::ADDRESS {
@@ -444,6 +447,7 @@ impl ValkeyStore {
         self.address(&mut args, &ns, &[]);
         args.bulk_hex(prefix);
         args.bulk(if after.is_some() { b"1" } else { b"0" });
+        args.num(self.budget);
         Ok(args)
     }
 
@@ -738,6 +742,7 @@ impl ValkeyStore {
         args.bulk(&self.marker);
         args.bulk(b"");
         args.bulk(b"");
+        args.num(self.budget);
         Ok(args)
     }
 
