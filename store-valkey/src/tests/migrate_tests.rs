@@ -1430,6 +1430,7 @@ fn sscan_members_remain_opaque() {
     );
     let members = block(cursor_all(
         &mut fake,
+        "token",
         &[b"SSCAN", b"members"],
         &[b"COUNT", SCAN_COUNT],
     ))
@@ -1660,4 +1661,122 @@ fn server_chosen_text_is_escaped_before_it_is_reported() {
         .unwrap()
         .expect("a nonzero timeout");
     assert_eq!(warn, "30\\u{1b}[2J");
+}
+
+/// A server whose SCAN answers one scripted page per call, the cursor naming the next, and which counts the
+/// lease renewals (`MOVE155` mode R) it is sent.
+struct Paged {
+    pages: Vec<Vec<Vec<u8>>>,
+    at: usize,
+    renewals: usize,
+}
+
+impl Server for Paged {
+    fn call<'a>(&'a mut self, args: &'a [&'a [u8]]) -> Reply<'a, Value> {
+        let answer = match args[0] {
+            b"SCAN" | b"SSCAN" => {
+                let keys = self.pages[self.at]
+                    .iter()
+                    .cloned()
+                    .map(Value::Data)
+                    .collect();
+                self.at += 1;
+                let next = if self.at == self.pages.len() {
+                    "0".to_owned()
+                } else {
+                    self.at.to_string()
+                };
+                Value::Array(vec![data(next), Value::Array(keys)])
+            }
+            b"EVAL" => {
+                assert_eq!((args[1], args[5]), (MOVE155, b"R".as_slice()));
+                self.renewals += 1;
+                data("OK")
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+        Box::pin(async move { Ok(answer) })
+    }
+    fn peek<'a, R: Send + 'a>(
+        &'a mut self,
+        _key: &'a [u8],
+        _read: fn(&[u8]) -> R,
+    ) -> Reply<'a, Option<R>> {
+        unreachable!("a walk peeks nothing")
+    }
+}
+
+/// A walk follows the cursor over every page, keeps each key once, and renews the lease every RENEW_PAGES pages;
+/// the bytes it keeps are bounded as well as the keys.
+#[test]
+fn a_cursor_walk_follows_every_page_renews_the_lease_and_bounds_its_bytes() {
+    let pages: Vec<Vec<Vec<u8>>> = (0..RENEW_PAGES + 8)
+        .map(|n| {
+            vec![
+                format!("busbar155:usage:{n}").into_bytes(),
+                s("busbar155:usage:0"),
+            ]
+        })
+        .collect();
+    let mut server = Paged {
+        pages,
+        at: 0,
+        renewals: 0,
+    };
+    let keys = block(scan_all(&mut server, "token", b"busbar155:usage:*")).unwrap();
+    assert_eq!(keys.len(), RENEW_PAGES + 8, "every page, each key once");
+    assert_eq!(server.at, RENEW_PAGES + 8);
+    assert_eq!(server.renewals, 1);
+
+    let mut budget = CursorBudget::new();
+    assert!(budget.hold(SCAN_BYTES).is_ok());
+    assert_eq!(budget.hold(1).unwrap_err().word, Some(Word::Store));
+}
+
+/// A sorted set that never answers a short page cannot hold the open: past SCAN_LIMIT pages the walk is refused,
+/// and every page after the first renews the lease.
+#[test]
+fn a_sorted_set_walk_renews_the_lease_and_is_bounded() {
+    let mut fake = Fake::fit();
+    fake.put("busbar:migrate:lock", str_item("token"));
+    let refused = block(zpage(
+        &mut fake,
+        "token",
+        b"busbar155:audit",
+        SCAN_LIMIT * PAGE,
+    ))
+    .unwrap_err();
+    assert_eq!(refused.word, Some(Word::Store));
+    assert_eq!(fake.fenced, 0, "refused before anything is sent");
+    assert!(block(zpage(&mut fake, "token", b"busbar155:audit", PAGE))
+        .unwrap()
+        .is_empty());
+    assert_eq!(fake.fenced, 1, "a later page renews");
+    assert!(block(zpage(&mut fake, "token", b"busbar155:audit", 0))
+        .unwrap()
+        .is_empty());
+    assert_eq!(fake.fenced, 1, "the first page does not");
+}
+
+/// Two 1.5.5 rows that convert to one IMPORT row (`usage:<bucket>:5` and `usage:<bucket>:05` name one window) are
+/// refused by the preflight, before the poison, with the keyspace as 1.5.5 left it: refusing them at the write
+/// would leave a keyspace neither 1.5.5 nor 1.6 opens.
+#[test]
+fn two_rows_converting_to_one_import_row_are_refused_before_the_poison() {
+    let mut fake = Fake::fixture();
+    fake.put("busbar:usage:vk_b:5", hash(&[("requests", "1")]));
+    fake.put("busbar:usage:vk_b:05", hash(&[("requests", "2")]));
+    let before = fake.keys.clone();
+    let refusal = block(run(&mut fake, &plan(true), &mut admits)).expect_err("a duplicate row");
+    assert_eq!(refusal.word, Some(Word::Unknown), "{refusal:?}");
+    assert!(
+        refusal
+            .text
+            .contains("two 1.5.5 rows convert to one IMPORT row"),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        fake.keys, before,
+        "the keyspace as 1.5.5 left it: no poison, no move, the lease released"
+    );
 }

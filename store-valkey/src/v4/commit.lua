@@ -108,6 +108,11 @@ for m=1,nm do
                 stage(at,false,true)
             end
         end
+        -- In order: a key an earlier mutation of this commit put, not yet in the index, is in the range too.
+        local length=tonumber(v)
+        for _,sk in ipairs(order) do
+            if staged[sk] and not present[sk] and #sk==length and string.sub(sk,1,#k)==k then staged[sk]=false end
+        end
     elseif kind=='close' then
         closed[#closed+1]=k
     else return {'refused'} end
@@ -126,8 +131,8 @@ for _,k in ipairs(order) do
 end
 for ns,_ in pairs(spaces) do
     local k=ARGV[9]..ns; local old=generation(k)
-    local next=inc(old or zero); if not next then return {'refused'} end
-    put(k,string.char(1)..next)
+    local bumped=inc(old or zero); if not bumped then return {'refused'} end
+    put(k,string.char(1)..bumped)
     if not old then add_index(k) end
 end
 -- ZADD and ZREM must not discover a wrong-type index after the slot row or MSET is

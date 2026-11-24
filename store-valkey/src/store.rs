@@ -34,6 +34,10 @@ use std::sync::{Mutex, OnceLock};
 /// The native marker's key.
 pub(crate) const META: &str = "busbar:v4:metadata";
 
+/// The answer's own bound: one `read` answer or `scan` page, framing included, holds at most this many bytes (the
+/// SDK `Reply`'s ceiling, 16 MiB, stated as `describe`'s `max_out`). `scan.lua` ends a page short of it.
+pub(crate) const OUT_MAX: u64 = 16 << 20;
+
 /// Connections whose AUTH and SELECT the store remembers (the host pools the sockets; IF §6.1 round 19).
 const KNOWN_CONNECTIONS: usize = 64;
 
@@ -449,7 +453,7 @@ impl ValkeyStore {
         args.bulk_hex(prefix);
         args.bulk(if after.is_some() { b"1" } else { b"0" });
         args.num(self.budget);
-        args.num(crate::door::OUT_MAX);
+        args.num(OUT_MAX);
         Ok(args)
     }
 

@@ -2282,3 +2282,32 @@ fn a_scan_page_ends_at_the_answer_limit_and_continues() {
     );
     assert_eq!((done.continuation, next), (wire::SCAN_EXHAUSTED, None));
 }
+
+/// Mutations apply in order: a range deletes a key an earlier mutation of the same commit put, whether or not the
+/// key existed before, and a later put under the range survives it (as the memory store applies them).
+#[test]
+fn a_range_deletes_a_key_put_earlier_in_the_same_commit() {
+    let live = live();
+    assert_eq!(
+        live.commit(&Cand::new(0, 1).put(NS, b"ab0", b"old")).code,
+        wire::COMMIT_APPLIED
+    );
+    let mut cand = Cand::new(0, 2)
+        .put(NS, b"ab0", b"new")
+        .put(NS, b"ab1", b"fresh")
+        .put(NS, b"abcd", b"other length");
+    cand.mutations.push((NS, M::Range(b"ab", 3)));
+    cand.mutations.push((NS, M::Put(b"ab2", b"after")));
+    assert_eq!(live.commit(&cand).code, wire::COMMIT_APPLIED);
+    let mut live = live;
+    assert_eq!(live.raw(NS, b"ab0"), None, "existed before");
+    assert_eq!(live.raw(NS, b"ab1"), None, "put by this commit");
+    assert_eq!(live.raw(NS, b"abcd"), Some(b"other length".to_vec()));
+    assert_eq!(live.raw(NS, b"ab2"), Some(b"after".to_vec()));
+    let (_, rows, _) = page(&live.scan(&scan_request(NS, b"ab", None, 10, None, false)));
+    assert_eq!(
+        rows.iter().map(|r| r.0.as_slice()).collect::<Vec<_>>(),
+        [&b"ab2"[..], &b"abcd"[..]],
+        "the index holds exactly the surviving keys"
+    );
+}

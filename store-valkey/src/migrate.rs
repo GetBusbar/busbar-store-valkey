@@ -67,13 +67,20 @@ const DETECTS: u32 = 3;
 const PAGE: usize = 512;
 /// Server work hint for SCAN and SSCAN, encoded as a command argument.
 const SCAN_COUNT: &[u8] = b"1000";
-/// Maximum cursor pages and distinct retained keys in one operation.
+/// Maximum cursor pages and distinct retained keys in one operation (and ZRANGE pages of one set).
 const SCAN_LIMIT: usize = 1_000_000;
+/// Maximum bytes of distinct keys one walk retains: the key cap alone bounds nothing when each key can be large.
+const SCAN_BYTES: usize = 1 << 30;
+/// A read-only walk renews the lease once per this many cursor pages.
+const RENEW_PAGES: usize = 32;
+/// An IMPORT write batch is flushed once it holds this many bytes, whatever its row count.
+const BATCH_BYTES: usize = 8 << 20;
 
 struct CursorBudget {
     pages: usize,
     max_pages: usize,
     max_keys: usize,
+    bytes: usize,
 }
 
 impl CursorBudget {
@@ -86,6 +93,7 @@ impl CursorBudget {
             pages: 0,
             max_pages,
             max_keys,
+            bytes: 0,
         }
     }
 
@@ -100,6 +108,15 @@ impl CursorBudget {
     fn retain(&self, count: usize) -> Result<(), Refusal> {
         if count > self.max_keys {
             return Err(refuse(Word::Store, "SCAN exceeds the collected key limit"));
+        }
+        Ok(())
+    }
+
+    /// One more distinct key of `len` bytes kept.
+    fn hold(&mut self, len: usize) -> Result<(), Refusal> {
+        self.bytes = self.bytes.saturating_add(len);
+        if self.bytes > SCAN_BYTES {
+            return Err(refuse(Word::Store, "SCAN exceeds the collected byte limit"));
         }
         Ok(())
     }
@@ -598,22 +615,25 @@ where
         report.tally.recoverable = seen.recoverable;
     } else {
         // Redo: an earlier attempt passed the preflight; the saved copies are counted first.
-        report.tally.recoverable = preflight(s).await?.recoverable;
+        report.tally.recoverable = preflight(s, lease).await?.recoverable;
     }
     if report.tally.recoverable > 0 {
         gate(report.tally.recoverable).map_err(|text| Refusal { word: None, text })?;
     }
     // With no marker nothing under busbar:v4: was committed: an earlier attempt's IMPORT rows.
-    let native = scan_all(s, b"busbar:v4:*").await?;
-    delete(s, lease, &native).await?;
+    purge(s, lease, b"busbar:v4:*").await?;
     fenced(s, lease, b"P", &[]).await?;
     sweep(s, lease, true).await?;
-    let done = data_step(s, plan, lease, report).await;
-    if let Err(refusal) = &done {
+    let mut done = data_step(s, plan, lease, report).await;
+    if let Err(refusal) = &mut done {
         if refusal.text != LEASE_LOST {
-            // Poison and move stay (run() releases the lease); the next boot redoes. A failed delete is redone there.
-            if let Ok(rows) = scan_all(s, format!("{}*", plan.import).as_bytes()).await {
-                let _ = delete(s, lease, &rows).await;
+            // Poison and move stay (run() releases the lease); the next boot redoes. A failed delete is redone
+            // there, and the refusal says so rather than that the rows are gone.
+            if let Err(failed) = purge(s, lease, format!("{}*", plan.import).as_bytes()).await {
+                refusal.text.push_str(&format!(
+                    "; deleting the IMPORT rows failed ({}), so the next boot deletes them",
+                    failed.render()
+                ));
             }
         }
     }
@@ -635,9 +655,11 @@ async fn data_step<S: Server>(
     let mut check = Sink::new(Mode::Check, lease, &plan.import);
     let mut again = Tally::default();
     convert(s, SAVED, &mut check, &mut again).await?;
-    let written = scan_all(s, format!("{}*", plan.import).as_bytes())
-        .await?
-        .len() as u64;
+    // The IMPORT rows as the namespace index counts them: every row is written (mode I) and deleted (mode D) with
+    // its index member, and the index is counted without holding a key, whatever the number of rows.
+    let index = plan.import.replacen("}:r:", "}:i:", 1);
+    let index = index.strip_suffix(':').unwrap_or(&index);
+    let written = count(s, &[b"ZCARD".as_slice(), index.as_bytes()]).await?;
     let wrote = tally.emitted.iter().sum::<u64>() + tally.heads;
     if written != wrote || again.fold != tally.fold || again.heads != tally.heads {
         return Err(refuse(
@@ -747,6 +769,10 @@ struct Sink<'a> {
     digest: [u8; 32],
     /// Rows seen: a read-only pass renews the lease every page.
     rows: usize,
+    /// Bytes the write batch holds: it is flushed at [`BATCH_BYTES`] as well as at a page of rows.
+    held: usize,
+    /// The preflight (Discard) pass: the digest of every IMPORT key it would write.
+    keys: BTreeSet<[u8; 32]>,
 }
 
 impl<'a> Sink<'a> {
@@ -758,6 +784,8 @@ impl<'a> Sink<'a> {
             batch: Vec::new(),
             digest: [0; 32],
             rows: 0,
+            held: 0,
+            keys: BTreeSet::new(),
         }
     }
 
@@ -783,11 +811,25 @@ impl<'a> Sink<'a> {
         stored.extend(&value).map_err(allocation)?;
         drop(value);
         match self.mode {
-            Mode::Discard => {}
+            Mode::Discard => {
+                // Two rows that convert to one IMPORT key would be refused by the write (mode I), after the poison:
+                // the preflight refuses them here, with the source untouched.
+                let id: [u8; 32] = Sha256::digest(&key).into();
+                if !self.keys.insert(id) {
+                    return Err(refuse(
+                        Word::Unknown,
+                        format!(
+                            "two 1.5.5 rows convert to one IMPORT row ({}); nothing was written",
+                            lossy(&physical)
+                        ),
+                    ));
+                }
+            }
             Mode::Write => {
+                self.held = self.held.saturating_add(physical.len() + stored.len());
                 self.batch.push(SecureVec::from(physical));
                 self.batch.push(stored);
-                if self.batch.len() >= 2 * PAGE {
+                if self.batch.len() >= 2 * PAGE || self.held >= BATCH_BYTES {
                     self.flush(s).await?;
                 }
             }
@@ -829,6 +871,7 @@ impl<'a> Sink<'a> {
         };
         drop(page);
         self.batch.clear();
+        self.held = 0;
         done
     }
 }
@@ -925,20 +968,37 @@ async fn sweep<S: Server>(
     }
 }
 
-/// Deletes `keys` through the fence, a page per call.
-async fn delete<S: Server>(
-    s: &mut S,
-    lease: &str,
-    keys: &BTreeSet<Vec<u8>>,
-) -> Result<(), Refusal> {
-    let mut keys = keys.iter();
-    let mut batch = Vec::with_capacity(keys.len().min(PAGE));
-    while keys.len() > 0 {
-        batch.extend(keys.by_ref().take(PAGE).map(Vec::as_slice));
-        fenced(s, lease, b"D", &batch).await?;
-        batch.clear();
+/// Deletes every key matching `pattern` through the fence, a SCAN page at a time: nothing is kept, so any number
+/// of keys is removed (a key present for the whole walk is always returned by SCAN).
+async fn purge<S: Server>(s: &mut S, lease: &str, pattern: &[u8]) -> Result<(), Refusal> {
+    let mut cursor = b"0".to_vec();
+    let mut budget = CursorBudget::new();
+    loop {
+        budget.page()?;
+        let (next, keys) = page(
+            s,
+            &[b"SCAN".as_slice()],
+            &cursor,
+            &[
+                b"MATCH".as_slice(),
+                pattern,
+                b"COUNT".as_slice(),
+                SCAN_COUNT,
+            ],
+        )
+        .await?;
+        if keys.is_empty() {
+            renew(s, lease).await?;
+        }
+        for batch in keys.chunks(PAGE) {
+            let names: Vec<&[u8]> = batch.iter().map(Vec::as_slice).collect();
+            fenced(s, lease, b"D", &names).await?;
+        }
+        if next == b"0" {
+            return Ok(());
+        }
+        cursor = next;
     }
-    Ok(())
 }
 
 /// One page of a cursor command (`SCAN`, `SSCAN key`): `head`, the cursor, then `tail`.
@@ -999,9 +1059,11 @@ async fn page<S: Server>(
     Ok((next, keys))
 }
 
-/// Every item of a cursor command, each once.
+/// Every item of a cursor command, each once. It runs under the lease and renews it every [`RENEW_PAGES`] pages:
+/// a walk of a large keyspace outlasts the lease's 30 s.
 async fn cursor_all<S: Server>(
     s: &mut S,
+    lease: &str,
     head: &[&[u8]],
     tail: &[&[u8]],
 ) -> Result<BTreeSet<Vec<u8>>, Refusal> {
@@ -1010,11 +1072,18 @@ async fn cursor_all<S: Server>(
     let mut budget = CursorBudget::new();
     loop {
         budget.page()?;
+        if budget.pages.is_multiple_of(RENEW_PAGES) {
+            renew(s, lease).await?;
+        }
         let (next, keys) = page(s, head, &cursor, tail).await?;
         for key in keys {
-            if out.len() == budget.max_keys && !out.contains(&key) {
+            if out.contains(&key) {
+                continue;
+            }
+            if out.len() == budget.max_keys {
                 budget.retain(out.len() + 1)?;
             }
+            budget.hold(key.len())?;
             out.insert(key);
         }
         if next == b"0" {
@@ -1024,10 +1093,15 @@ async fn cursor_all<S: Server>(
     }
 }
 
-/// Every key matching `pattern`, each once.
-async fn scan_all<S: Server>(s: &mut S, pattern: &[u8]) -> Result<BTreeSet<Vec<u8>>, Refusal> {
+/// Every key matching `pattern`, each once (under the lease, as [`cursor_all`]).
+async fn scan_all<S: Server>(
+    s: &mut S,
+    lease: &str,
+    pattern: &[u8],
+) -> Result<BTreeSet<Vec<u8>>, Refusal> {
     cursor_all(
         s,
+        lease,
         &[b"SCAN".as_slice()],
         &[
             b"MATCH".as_slice(),
@@ -1039,8 +1113,20 @@ async fn scan_all<S: Server>(s: &mut S, pattern: &[u8]) -> Result<BTreeSet<Vec<u
     .await
 }
 
-/// `ZRANGE set start start+PAGE-1`.
-async fn zpage<S: Server>(s: &mut S, set: &[u8], start: usize) -> Result<Vec<Vec<u8>>, Refusal> {
+/// `ZRANGE set start start+PAGE-1`, under the lease: every page after the first renews it, and a set that answers
+/// more than [`SCAN_LIMIT`] full pages is refused (a server that never answers a short page cannot hold the open).
+async fn zpage<S: Server>(
+    s: &mut S,
+    lease: &str,
+    set: &[u8],
+    start: usize,
+) -> Result<Vec<Vec<u8>>, Refusal> {
+    if start > 0 {
+        if start / PAGE >= SCAN_LIMIT {
+            return Err(refuse(Word::Store, "ZRANGE exceeds the page limit"));
+        }
+        renew(s, lease).await?;
+    }
     let (from, to) = (start.to_string(), (start + PAGE - 1).to_string());
     let range: [&[u8]; 4] = [b"ZRANGE", set, from.as_bytes(), to.as_bytes()];
     let members = match s.call(&range).await {
@@ -1138,6 +1224,7 @@ async fn convert<S: Server>(
     let set = [root, b"denylist".as_slice()].concat();
     for sub in &cursor_all(
         s,
+        sink.lease,
         &[b"SSCAN".as_slice(), set.as_slice()],
         &[b"COUNT".as_slice(), SCAN_COUNT],
     )
@@ -1154,7 +1241,7 @@ async fn convert<S: Server>(
     let set = [root, b"audit".as_slice()].concat();
     let mut start = 0;
     loop {
-        let members = zpage(s, &set, start).await?;
+        let members = zpage(s, sink.lease, &set, start).await?;
         for member in &members {
             let a: OldAudit = parse(member, &set)?;
             let [seq, ts] = legacy_numbers(&set, [("seq", Some(a.seq)), ("ts", Some(a.ts))])?;
@@ -1302,7 +1389,7 @@ async fn keys<S: Server>(
     let set = [root, b"keys:byrev".as_slice()].concat();
     let mut start = 0;
     loop {
-        let members = zpage(s, &set, start).await?;
+        let members = zpage(s, sink.lease, &set, start).await?;
         for id in &members {
             let at = [root, b"key:".as_slice(), id.as_slice()].concat();
             let Some(json) = get(s, &at).await? else {
@@ -1359,7 +1446,7 @@ async fn credentials<S: Server>(
     let set = [root, b"creds:byrev".as_slice()].concat();
     let mut start = 0;
     loop {
-        let members = zpage(s, &set, start).await?;
+        let members = zpage(s, sink.lease, &set, start).await?;
         for member in &members {
             let at = [root, b"cred:".as_slice(), member.as_slice()].concat();
             let read = match pointer(member) {
@@ -1445,7 +1532,7 @@ async fn usage<S: Server>(
 ) -> Result<(), Refusal> {
     head(s, sink, t, &USAGE).await?;
     let base = [root, b"usage:".as_slice()].concat();
-    for name in &scan_all(s, &[base.as_slice(), b"*".as_slice()].concat()).await? {
+    for name in &scan_all(s, sink.lease, &[base.as_slice(), b"*".as_slice()].concat()).await? {
         let (bucket, window) = text(&name[base.len()..], name)?
             .rsplit_once(':')
             .and_then(|(b, w)| Some((b, i64::try_from(w.parse::<u64>().ok()?).ok()?)))
@@ -1504,7 +1591,7 @@ async fn metering<S: Server>(
 ) -> Result<(), Refusal> {
     head(s, sink, t, &METERING).await?;
     let base = [root, b"metering:".as_slice()].concat();
-    let names = scan_all(s, &[base.as_slice(), b"*".as_slice()].concat()).await?;
+    let names = scan_all(s, sink.lease, &[base.as_slice(), b"*".as_slice()].concat()).await?;
     let (sets, rows): (Vec<&Vec<u8>>, Vec<&Vec<u8>>) =
         names.iter().partition(|n| !n[base.len()..].contains(&b':'));
     let mut unread_rows: BTreeSet<&[u8]> = rows.into_iter().map(Vec::as_slice).collect();
@@ -1512,6 +1599,7 @@ async fn metering<S: Server>(
         let bucket = text(&set[base.len()..], set)?;
         for member in &cursor_all(
             s,
+            sink.lease,
             &[b"SSCAN".as_slice(), set.as_slice()],
             &[b"COUNT".as_slice(), SCAN_COUNT],
         )
@@ -1563,7 +1651,7 @@ async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], R
     let mut n = [0_u64; TAGS];
     let mut start = 0;
     loop {
-        let members = zpage(s, b"busbar155:keys:byrev", start).await?;
+        let members = zpage(s, lease, b"busbar155:keys:byrev", start).await?;
         let rows: Vec<Vec<u8>> = members
             .iter()
             .map(|id| [SAVED, b"key:".as_slice(), id.as_slice()].concat())
@@ -1577,11 +1665,10 @@ async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], R
             break;
         }
         start += PAGE;
-        renew(s, lease).await?;
     }
     let mut start = 0;
     loop {
-        let members = zpage(s, b"busbar155:creds:byrev", start).await?;
+        let members = zpage(s, lease, b"busbar155:creds:byrev", start).await?;
         let rows: Vec<Vec<u8>> = members
             .iter()
             .filter(|m| pointer(m).is_some())
@@ -1596,13 +1683,16 @@ async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], R
             break;
         }
         start += PAGE;
-        renew(s, lease).await?;
     }
     n[usize::from(table::REVISION)] =
         count(s, &[b"EXISTS".as_slice(), b"busbar155:revision".as_slice()]).await?;
     n[usize::from(table::DENY)] =
         count(s, &[b"SCARD".as_slice(), b"busbar155:denylist".as_slice()]).await?;
-    for (at, name) in scan_all(s, b"busbar155:usage:*").await?.iter().enumerate() {
+    for (at, name) in scan_all(s, lease, b"busbar155:usage:*")
+        .await?
+        .iter()
+        .enumerate()
+    {
         if at > 0 && at.is_multiple_of(PAGE) {
             renew(s, lease).await?;
         }
@@ -1624,7 +1714,7 @@ async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], R
         }
         n[row] += head + models.len() as u64;
     }
-    for (at, set) in scan_all(s, b"busbar155:metering:*")
+    for (at, set) in scan_all(s, lease, b"busbar155:metering:*")
         .await?
         .iter()
         .enumerate()
@@ -1637,6 +1727,7 @@ async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], R
         }
         let members = cursor_all(
             s,
+            lease,
             &[b"SSCAN".as_slice(), set.as_slice()],
             &[b"COUNT".as_slice(), SCAN_COUNT],
         )
@@ -1913,7 +2004,7 @@ async fn release<S: Server>(s: &mut S, token: &str) {
 
 /// The redo arm's count of 1.5.5 credential rows (read-only, under the lease): the saved copies
 /// first, then any not moved yet.
-pub(crate) async fn preflight<S: Server>(s: &mut S) -> Result<Tally, Refusal> {
+pub(crate) async fn preflight<S: Server>(s: &mut S, lease: &str) -> Result<Tally, Refusal> {
     let roots: [&[u8]; 2] = [SAVED, LIVE];
     let mut set = Vec::new();
     for root in roots {
@@ -1925,7 +2016,7 @@ pub(crate) async fn preflight<S: Server>(s: &mut S) -> Result<Tally, Refusal> {
     let mut t = Tally::default();
     let mut start = 0;
     loop {
-        let members = zpage(s, &set, start).await?;
+        let members = zpage(s, lease, &set, start).await?;
         for member in &members {
             let mut seen = None;
             for root in roots {

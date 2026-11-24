@@ -99,7 +99,7 @@ impl Raw<'_> {
     /// A byte count the schema's `integer` admits: a whole number, also when written with a fraction or an
     /// exponent (`4096.0`, `1e3`). One past the address space saturates at `isize::MAX` (the most any buffer
     /// can hold, so it bounds nothing smaller); a negative number or a fraction is `None`.
-    fn whole_bytes(&self) -> Option<usize> {
+    fn whole_bytes(&self) -> Option<u64> {
         let n = match self.as_u64() {
             Some(n) => n,
             None if self.kind == Kind::Number => {
@@ -112,7 +112,7 @@ impl Raw<'_> {
             }
             None => return None,
         };
-        Some(usize::try_from(n).map_or(isize::MAX as usize, |n| n.min(isize::MAX as usize)))
+        Some(n.min(isize::MAX as u64))
     }
 
     /// A string's decoded text (for a value that is not secret).
