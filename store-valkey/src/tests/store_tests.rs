@@ -68,7 +68,6 @@ fn initialized(server: Server) -> Live {
     let live = Live { server, store };
     let mut args = Args::new();
     args.bulk(&live.store.marker);
-    args.bulk(Prefix(DATASET).to_string().as_bytes());
     let answer = live.run(&EVAL_CONNECT, &mut args);
     assert_eq!(answer[0], b"metadata");
     live
@@ -441,7 +440,6 @@ fn a_fresh_keyspace_is_initialized_and_a_foreign_key_is_refused() {
     // A second bind to the same marker is the current path: nothing changes.
     let mut args = Args::new();
     args.bulk(&live.store.marker);
-    args.bulk(Prefix(DATASET).to_string().as_bytes());
     assert_eq!(
         live.run(&EVAL_CONNECT, &mut args),
         vec![b"bound".to_vec(), live.store.marker.to_vec()],
@@ -1080,7 +1078,6 @@ fn a_dataset_without_the_index_is_indexed_once_at_open() {
 
     let mut args = Args::new();
     args.bulk(&live.store.marker);
-    args.bulk(Prefix(DATASET).to_string().as_bytes());
     let answer = live.run(&EVAL_CONNECT, &mut args);
     assert_eq!(answer, vec![b"metadata".to_vec(), indexed.to_vec()]);
     let marker: Vec<u8> = redis::cmd("GET")

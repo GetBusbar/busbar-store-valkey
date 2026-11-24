@@ -62,6 +62,8 @@ const LEASE_POLLS: u32 = 900;
 const DETECTS: u32 = 3;
 /// Members read, and IMPORT rows written, per page.
 const PAGE: usize = 512;
+/// Server work hint for SCAN and SSCAN, encoded as a command argument.
+const SCAN_COUNT: &[u8] = b"1000";
 /// The fenced release: deletes the lease only while it is still this attempt's.
 pub(crate) const RELEASE: &[u8] =
     b"if redis.call('GET',KEYS[1])==ARGV[1] then redis.call('DEL',KEYS[1]) return 1 end return 0";
@@ -791,12 +793,7 @@ async fn sweep<S: Server>(
             s,
             &[b"SCAN".as_slice()],
             &cursor,
-            &[
-                b"MATCH".as_slice(),
-                OLD,
-                b"COUNT".as_slice(),
-                b"1000".as_slice(),
-            ],
+            &[b"MATCH".as_slice(), OLD, b"COUNT".as_slice(), SCAN_COUNT],
         )
         .await?;
         let keys: Vec<Vec<u8>> = keys
@@ -824,9 +821,12 @@ async fn delete<S: Server>(
     lease: &str,
     keys: &BTreeSet<Vec<u8>>,
 ) -> Result<(), Refusal> {
-    let keys: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
-    for batch in keys.chunks(PAGE) {
-        fenced(s, lease, b"D", batch).await?;
+    let mut keys = keys.iter();
+    let mut batch = Vec::with_capacity(keys.len().min(PAGE));
+    while keys.len() > 0 {
+        batch.extend(keys.by_ref().take(PAGE).map(Vec::as_slice));
+        fenced(s, lease, b"D", &batch).await?;
+        batch.clear();
     }
     Ok(())
 }
@@ -900,7 +900,7 @@ async fn scan_all<S: Server>(s: &mut S, pattern: &[u8]) -> Result<BTreeSet<Vec<u
             b"MATCH".as_slice(),
             pattern,
             b"COUNT".as_slice(),
-            b"1000".as_slice(),
+            SCAN_COUNT,
         ],
     )
     .await
@@ -933,12 +933,13 @@ async fn hgetall<S: Server>(s: &mut S, key: &[u8]) -> Result<Vec<(String, String
         Ok(_) | Err(_) => return Err(unread(key, "it is not a hash")),
     };
     let mut out = Vec::with_capacity(items.len() / 2);
-    for pair in items.chunks(2) {
-        let [Value::Data(field), Value::Data(value)] = pair else {
+    let mut items = items.into_iter();
+    while let Some(field) = items.next() {
+        let (Value::Data(field), Some(Value::Data(value))) = (field, items.next()) else {
             return Err(unread(key, "a field is not a string"));
         };
-        match (std::str::from_utf8(field), std::str::from_utf8(value)) {
-            (Ok(f), Ok(v)) => out.push((f.to_owned(), v.to_owned())),
+        match (String::from_utf8(field), String::from_utf8(value)) {
+            (Ok(f), Ok(v)) => out.push((f, v)),
             _ => return Err(unread(key, "a field is not text")),
         }
     }
@@ -987,7 +988,7 @@ async fn convert<S: Server>(
     for sub in &cursor_all(
         s,
         &[b"SSCAN".as_slice(), set.as_slice()],
-        &[b"COUNT".as_slice(), b"1000".as_slice()],
+        &[b"COUNT".as_slice(), SCAN_COUNT],
     )
     .await?
     {
@@ -1338,7 +1339,7 @@ async fn metering<S: Server>(
         for member in &cursor_all(
             s,
             &[b"SSCAN".as_slice(), set.as_slice()],
-            &[b"COUNT".as_slice(), b"1000".as_slice()],
+            &[b"COUNT".as_slice(), SCAN_COUNT],
         )
         .await?
         {
@@ -1401,15 +1402,17 @@ async fn source_rows<S: Server>(s: &mut S) -> Result<[u64; TAGS], Refusal> {
         if !rows.is_empty() {
             let mut exists: Vec<&[u8]> = vec![b"EXISTS".as_slice()];
             exists.extend(rows.iter().map(Vec::as_slice));
-            n[2] += count(s, &exists).await?;
+            n[usize::from(table::CREDENTIAL)] += count(s, &exists).await?;
         }
         if members.len() < PAGE {
             break;
         }
         start += PAGE;
     }
-    n[3] = count(s, &[b"EXISTS".as_slice(), b"busbar155:revision".as_slice()]).await?;
-    n[4] = count(s, &[b"SCARD".as_slice(), b"busbar155:denylist".as_slice()]).await?;
+    n[usize::from(table::REVISION)] =
+        count(s, &[b"EXISTS".as_slice(), b"busbar155:revision".as_slice()]).await?;
+    n[usize::from(table::DENY)] =
+        count(s, &[b"SCARD".as_slice(), b"busbar155:denylist".as_slice()]).await?;
     for name in &scan_all(s, b"busbar155:usage:*").await? {
         let args: [&[u8]; 2] = [b"HKEYS", name];
         let Value::Array(fields) = s.call(&args).await.map_err(store("HKEYS"))? else {
@@ -1436,7 +1439,7 @@ async fn source_rows<S: Server>(s: &mut S) -> Result<[u64; TAGS], Refusal> {
         let members = cursor_all(
             s,
             &[b"SSCAN".as_slice(), set.as_slice()],
-            &[b"COUNT".as_slice(), b"1000".as_slice()],
+            &[b"COUNT".as_slice(), SCAN_COUNT],
         )
         .await?;
         let rows: Vec<Vec<u8>> = members
@@ -1449,7 +1452,8 @@ async fn source_rows<S: Server>(s: &mut S) -> Result<[u64; TAGS], Refusal> {
             n[row] += count(s, &exists).await?;
         }
     }
-    n[7] = count(s, &[b"ZCARD".as_slice(), b"busbar155:audit".as_slice()]).await?;
+    n[usize::from(table::AUDIT)] =
+        count(s, &[b"ZCARD".as_slice(), b"busbar155:audit".as_slice()]).await?;
     Ok(n)
 }
 
@@ -1762,7 +1766,7 @@ pub(crate) async fn foreign<S: Server>(s: &mut S, prefix: &[u8]) -> Result<bool,
                 b"MATCH".as_slice(),
                 b"busbar:*".as_slice(),
                 b"COUNT".as_slice(),
-                b"1000".as_slice(),
+                SCAN_COUNT,
             ],
         )
         .await?;
@@ -1814,7 +1818,7 @@ async fn first_key<S: Server>(s: &mut S) -> Result<Option<Vec<u8>>, Refusal> {
                 b"MATCH".as_slice(),
                 b"busbar:*".as_slice(),
                 b"COUNT".as_slice(),
-                b"1000".as_slice(),
+                SCAN_COUNT,
             ],
         )
         .await?;

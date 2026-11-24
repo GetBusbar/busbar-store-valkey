@@ -163,7 +163,6 @@ impl ValkeyStore {
         })?;
         let mut args = Args::new();
         args.bulk(&marker);
-        args.bulk(Prefix(proposed.dataset).to_string().as_bytes());
         let foreign = || invalid("the keyspace holds data the valkey store did not write");
         let (decoded, checked) = run_script(c, &EVAL_CONNECT, &mut args, |answer| match answer {
             [tag, bytes] if *tag == b"metadata" || *tag == b"bound" => {

@@ -13,20 +13,23 @@ use std::fmt::{self, Write as _};
 use crate::wire::{Wire, WireError};
 use busbar_plugin_abi::secure::SecureVec;
 
-/// `n` in decimal, on the stack: 40 bytes hold any `i128`, the widest integer this module writes.
+/// Decimal digits and sign for the widest integer this module writes.
+const DECIMAL_CAPACITY: usize = 40;
+
+/// An integer formatted in decimal on the stack.
 struct Decimal {
-    bytes: [u8; 40],
+    bytes: [u8; DECIMAL_CAPACITY],
     len: usize,
 }
 
 impl Decimal {
     fn new(n: impl fmt::Display) -> Self {
         use std::io::Write as _;
-        let mut bytes = [0; 40];
+        let mut bytes = [0; DECIMAL_CAPACITY];
         let mut rest: &mut [u8] = &mut bytes;
         // Every integer this module frames fits the 40 bytes, so the write never runs short.
         let _ = write!(rest, "{n}");
-        let len = 40 - rest.len();
+        let len = DECIMAL_CAPACITY - rest.len();
         Self { bytes, len }
     }
 
@@ -775,6 +778,18 @@ impl Conn {
         self.reply_budget = Some(budget);
     }
 
+    async fn fill_reply(&mut self) -> RedisResult<()> {
+        let err = match self.wire.fill().await {
+            Ok(0) => RedisError {
+                repr: Repr::Io("the server closed the connection".into()),
+            },
+            Ok(_) => return Ok(()),
+            Err(e) => RedisError::io(e),
+        };
+        self.wire.discard();
+        Err(err)
+    }
+
     async fn read(&mut self) -> RedisResult<Value> {
         let mut frame = Frame::within(self.reply_budget);
         loop {
@@ -795,16 +810,7 @@ impl Conn {
                 self.wire.finish_reply();
                 return Ok(v);
             }
-            let n = self.wire.fill().await.map_err(|e| {
-                self.wire.discard();
-                RedisError::io(e)
-            })?;
-            if n == 0 {
-                self.wire.discard();
-                return Err(RedisError {
-                    repr: Repr::Io("the server closed the connection".into()),
-                });
-            }
+            self.fill_reply().await?;
         }
     }
 
@@ -845,16 +851,7 @@ impl Conn {
                 self.wire.finish_reply();
                 return answered;
             }
-            let n = self.wire.fill().await.map_err(|e| {
-                self.wire.discard();
-                RedisError::io(e)
-            })?;
-            if n == 0 {
-                self.wire.discard();
-                return Err(RedisError {
-                    repr: Repr::Io("the server closed the connection".into()),
-                });
-            }
+            self.fill_reply().await?;
         }
     }
 

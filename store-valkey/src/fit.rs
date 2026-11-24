@@ -266,9 +266,10 @@ async fn config_get_raw<S: Server>(
         return Err(shape());
     };
     let mut out = Vec::with_capacity(items.len() / 2);
-    for pair in items.chunks(2) {
-        match pair {
-            [Value::Data(k), Value::Data(v)] => out.push((k.clone(), v.clone())),
+    let mut items = items.into_iter();
+    while let Some(key) = items.next() {
+        match (key, items.next()) {
+            (Value::Data(k), Some(Value::Data(v))) => out.push((k, v)),
             _ => return Err(shape()),
         }
     }

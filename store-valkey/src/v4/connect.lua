@@ -1,4 +1,4 @@
--- KEYS[1] metadata; ARGV[1] proposed exact metadata, ARGV[2] dataset prefix.
+-- KEYS[1] metadata; ARGV[1] proposed exact metadata.
 -- Answers {'metadata', marker} when this script itself checked the whole keyspace (a fresh one it initialized, a
 -- format-1 dataset it indexed), {'bound', marker} when it only read the marker, {'refused'} otherwise.
 -- The store's own upgrade (src/migrate.rs) has already run: a 1.5.5 keyspace is converted and the marker written,
@@ -8,6 +8,17 @@
 -- every tombstone removed, every present record indexed, then the marker rewritten. A crash before the step
 -- leaves format 1 and the next open redoes it; after it, the marker names format 2 and nothing is redone. A node
 -- still running format 1 is fenced: every script it sends binds to the old marker bytes and is refused.
+local function hex(s)
+    return (string.gsub(s,'.',function(c) return string.format('%02x',string.byte(c)) end))
+end
+local function keys(pattern)
+    local out,seen,cursor={},{},'0'
+    repeat
+        local page=redis.call('SCAN',cursor,'MATCH',pattern,'COUNT',1000); cursor=page[1]
+        for _,k in ipairs(page[2]) do if not seen[k] then seen[k]=true; out[#out+1]=k end end
+    until cursor=='0'
+    return out
+end
 local indexed='BSP4'..string.char(2,0,0,0)
 local unindexed='BSP4'..string.char(1,0,0,0)
 local existing=get(KEYS[1])

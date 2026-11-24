@@ -7,7 +7,7 @@
 /// A server error line as refusal text, invalid UTF-8 replaced, owned by the error that carries it.
 #[cold]
 pub(crate) fn lossy_line(text: &[u8]) -> String {
-    format!("{}", String::from_utf8_lossy(text))
+    String::from_utf8_lossy(text).into_owned()
 }
 
 /// A FAILED F_UNAVAILABLE answer naming the op and why: the connection or the script did not answer, so the

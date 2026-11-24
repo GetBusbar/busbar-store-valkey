@@ -33,17 +33,6 @@ local function generation(k)
     if #v~=9 or string.sub(v,2)==zero then error('V4_CORRUPT') end
     return string.sub(v,2)
 end
-local function hex(s)
-    return (string.gsub(s,'.',function(c) return string.format('%02x',string.byte(c)) end))
-end
-local function keys(pattern)
-    local out,seen,cursor={},{},'0'
-    repeat
-        local page=redis.call('SCAN',cursor,'MATCH',pattern,'COUNT',1000); cursor=page[1]
-        for _,k in ipairs(page[2]) do if not seen[k] then seen[k]=true; out[#out+1]=k end end
-    until cursor=='0'
-    return out
-end
 -- The namespace index: one sorted set per namespace, `<prefix>i:<namespace hex>`, holding the key hex of every
 -- record present under `<prefix>r:<namespace hex>:` (all at score 0, so lexicographic order is key order). Every
 -- script that writes or removes a record keeps it exact in the same atomic step, so range work walks only the
