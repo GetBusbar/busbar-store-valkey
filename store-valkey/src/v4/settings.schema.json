@@ -22,8 +22,8 @@
     },
     "input_budget": {
       "type": "integer",
-      "minimum": 1,
-      "description": "Per-instance request and reply budget in bytes (default 67108864)."
+      "minimum": 16777216,
+      "description": "Per-instance request and reply budget in bytes (default 67108864); at least 16777216, this store's max_out (core sizes one commit up to it). Only a current bag carries it: a 1.5.5 bag has none and gains the default."
     },
     "connect_timeout_ms": {
       "description": "A 1.5.x setting: `open` moves it to core's limits and drops it from the bag."

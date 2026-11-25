@@ -109,6 +109,8 @@ impl Open for ValkeyStore {
 
     fn check(_h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         let settled = settings::settle(config)?;
+        // k1: the same floor `open` runs, so `--validate` refuses the budget `open` refuses.
+        settings::budget_floor(settled.budget)?;
         let tls = tls_of(&settled.target);
         ends.open(&settled.target.addr, tls, egress::OPERATOR_INFRASTRUCTURE);
         Ok(())
