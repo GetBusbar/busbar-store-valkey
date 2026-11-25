@@ -796,7 +796,7 @@ impl Store for ValkeyStore {
     async fn commit(&self, h: &'static Host, cand: ChainBytes) -> Result<Reply, Fail> {
         let mut args = cand.with(|bytes| self.commit_request(h, bytes))?;
         // The native conformance subject's crash injection (tests only): before and after the one script.
-        let mut cut = crate::cold::Cut::take(self.info.dataset);
+        let mut cut = Cut::take(self.info.dataset);
         cut.at()?;
         let mut reply = Reply::new();
         self.eval(&EVAL_COMMIT, &mut args, "commit", |rows| {
@@ -820,6 +820,44 @@ impl Store for ValkeyStore {
     fn info(&self, _h: &Host, out: &mut Out<'_>) -> Result<(), Fail> {
         out.put_pod(wire::tag::INFO, &self.info)?;
         Ok(())
+    }
+}
+
+/// Crash injection for the native conformance subject (M17, `Subject::interrupt_next_commit`): a test arms the NEXT
+/// commit on one dataset to be cut after a number of its native writes, as a killed process or a lost connection
+/// cuts it. A commit's one native write is its `EVALSHA` of `commit.lua` (the script runs whole on the server's one
+/// thread): a cut before it sends nothing, a cut after it loses only the answer. Outside `cfg(test)` nothing can arm
+/// one and every commit runs whole: `take` answers no cut and `at` is a match on `None`, left for the compiler to
+/// inline (V1: no forced call on the commit path for a no-op, so it lives here, not in `cold`).
+pub(crate) struct Cut(Option<usize>);
+
+impl Cut {
+    /// The cut armed for this dataset's next commit; taking it disarms it.
+    pub(crate) fn take(dataset: [u8; 16]) -> Self {
+        #[cfg(test)]
+        let armed = crate::cut::take(dataset);
+        #[cfg(not(test))]
+        let armed = {
+            let _ = dataset;
+            None
+        };
+        Self(armed)
+    }
+
+    /// The commit is about to make its next native write (after the last: to answer). FAILED when it is cut here,
+    /// every write the cut was armed with having been made.
+    pub(crate) fn at(&mut self) -> Result<(), Fail> {
+        match &mut self.0 {
+            Some(0) => Err(Fail::failed_because(
+                failed::F_UNAVAILABLE,
+                "the commit was cut by the test's crash injection",
+            )),
+            Some(left) => {
+                *left -= 1;
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 }
 

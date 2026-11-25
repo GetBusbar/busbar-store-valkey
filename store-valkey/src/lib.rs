@@ -68,7 +68,7 @@ mod door;
 pub use door::PLUGIN;
 pub use store::ValkeyStore;
 
-/// The crash cuts the native conformance subject arms, per dataset (tests only; see `cold::Cut`).
+/// The crash cuts the native conformance subject arms, per dataset (tests only; see `store::Cut`).
 #[cfg(test)]
 pub(crate) mod cut {
     use std::sync::{Mutex, PoisonError};
