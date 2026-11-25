@@ -42,7 +42,7 @@ jsonschema = { workspace = true }
 # The URL parser the store replaced (the upstream driver's), kept to prove the hand split reads as it did.
 url = { workspace = true }
 # The safe test host (rule 1b: the only busbar dev-dependency).
-busbar-plugin-test = { workspace = true, features = ["target-sockets"] }
+busbar-plugin-test = { workspace = true, features = ["target-sockets", "test-seal"] }
 # Drives the shared native socket session on a current-thread runtime.
 tokio = { workspace = true, features = ["rt"] }
 # The live-script tests spawn a disposable valkey-server (`test-support/server.rs`) and read what landed in
