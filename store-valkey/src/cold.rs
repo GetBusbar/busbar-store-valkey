@@ -47,3 +47,42 @@ pub(crate) fn limit_in(op: &str, why: &dyn std::fmt::Display) -> busbar_plugin_a
         format!("valkey {op}: {why}"),
     )
 }
+
+/// Crash injection for the native conformance subject (M17, `Subject::interrupt_next_commit`): a test arms the NEXT
+/// commit on one dataset to be cut after a number of its native writes, as a killed process or a lost connection
+/// cuts it. A commit's one native write is its `EVALSHA` of `commit.lua` (the script runs whole on the server's one
+/// thread): a cut before it sends nothing, a cut after it loses only the answer. Outside `cfg(test)` nothing can arm
+/// one and every commit runs whole.
+pub(crate) struct Cut(Option<usize>);
+
+impl Cut {
+    /// The cut armed for this dataset's next commit; taking it disarms it.
+    #[inline(never)]
+    pub(crate) fn take(dataset: [u8; 16]) -> Self {
+        #[cfg(test)]
+        let armed = crate::cut::take(dataset);
+        #[cfg(not(test))]
+        let armed = {
+            let _ = dataset;
+            None
+        };
+        Self(armed)
+    }
+
+    /// The commit is about to make its next native write (after the last: to answer). FAILED when it is cut here,
+    /// every write the cut was armed with having been made.
+    #[inline(never)]
+    pub(crate) fn at(&mut self) -> Result<(), busbar_plugin_abi::fail::Fail> {
+        match &mut self.0 {
+            Some(0) => Err(busbar_plugin_abi::fail::Fail::failed_because(
+                busbar_plugin_abi::fail::failed::F_UNAVAILABLE,
+                "the commit was cut by the test's crash injection",
+            )),
+            Some(left) => {
+                *left -= 1;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+}

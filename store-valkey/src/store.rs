@@ -795,11 +795,15 @@ impl Store for ValkeyStore {
 
     async fn commit(&self, h: &'static Host, cand: ChainBytes) -> Result<Reply, Fail> {
         let mut args = cand.with(|bytes| self.commit_request(h, bytes))?;
+        // The native conformance subject's crash injection (tests only): before and after the one script.
+        let mut cut = crate::cold::Cut::take(self.info.dataset);
+        cut.at()?;
         let mut reply = Reply::new();
         self.eval(&EVAL_COMMIT, &mut args, "commit", |rows| {
             self.commit_answer(rows, &mut reply)
         })
         .await?;
+        cut.at()?;
         Ok(reply)
     }
 

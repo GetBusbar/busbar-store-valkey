@@ -68,6 +68,27 @@ mod door;
 pub use door::PLUGIN;
 pub use store::ValkeyStore;
 
+/// The crash cuts the native conformance subject arms, per dataset (tests only; see `cold::Cut`).
+#[cfg(test)]
+pub(crate) mod cut {
+    use std::sync::{Mutex, PoisonError};
+
+    static ARMED: Mutex<Vec<([u8; 16], usize)>> = Mutex::new(Vec::new());
+
+    /// Arms `dataset`'s next commit to be cut after `writes` of its native writes.
+    pub(crate) fn arm(dataset: [u8; 16], writes: usize) {
+        let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+        armed.retain(|(at, _)| *at != dataset);
+        armed.push((dataset, writes));
+    }
+
+    pub(crate) fn take(dataset: [u8; 16]) -> Option<usize> {
+        let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = armed.iter().position(|(at, _)| *at == dataset)?;
+        Some(armed.swap_remove(at).1)
+    }
+}
+
 /// The store's package name: the name its stamp and its signed tarball carry.
 pub const NAME: &str = "busbar-store-valkey";
 

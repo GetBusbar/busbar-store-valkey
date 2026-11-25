@@ -2359,6 +2359,12 @@ mod crash {
         fn jump_clock(&self, _seconds: u64) -> bool {
             false
         }
+        /// Arms the commit path's own cut for this dataset's next commit; the same instance then serves the server
+        /// the cut left.
+        fn interrupt_next_commit(&self, writes: usize) -> bool {
+            crate::cut::arm(self.0.backend.info().dataset.0, writes);
+            true
+        }
     }
 
     /// Every cut point of one commit is tried: before its one script and after it, then the commit that runs whole.
