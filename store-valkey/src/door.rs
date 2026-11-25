@@ -62,6 +62,7 @@ impl Open for ValkeyStore {
             core_cfg,
             removed,
         } = config.with(settings::settle)?;
+        settings::budget_floor(budget)?;
         for line in &removed {
             h.log(busbar_plugin_abi::host::level::WARN, line);
         }

@@ -209,3 +209,38 @@ fn an_ephemeral_bag_is_refused_by_the_store_with_its_own_reason() {
         );
     }
 }
+
+/// B1 (STORE-ATOMIC, lane 1A): `open` refuses an instance input budget below the store's declared `max_out`
+/// (16 MiB, the one commit bound core sizes a commit by), REFUSED R_CONFIG naming both numbers. The server is a
+/// durable one the bag could open, so nothing but the budget refuses it.
+#[test]
+fn open_refuses_an_input_budget_below_max_out() {
+    let server = Server::durable();
+    let mut sockets = targets();
+    sockets
+        .allow("floor", address(&server), Security::Plaintext)
+        .expect("the disposable server is a loopback target");
+    let needs = FakeNeeds::new()
+        .with_sockets(sockets)
+        .expect("the sockets overlap no scripted connection");
+    let host = StoreHarness::admit(&PLUGIN, needs).expect("the Store image admits");
+    let bag = format!(
+        r#"{{"url":"redis://127.0.0.1:{}","durability":"local","input_budget":16777215}}"#,
+        server.port
+    );
+    let mut case = StoreCase::new("floor", bag.into_bytes());
+    case.limits.accept = Accept(Accept::PLAINTEXT);
+    let text = match host.open(&case) {
+        Err(OpenError::Config { code, text, .. }) if code == refused::R_CONFIG => Some(text),
+        _ => None,
+    };
+    assert!(
+        text.is_some(),
+        "open refuses a budget one byte under max_out as config"
+    );
+    let text = text.unwrap_or_default();
+    assert!(
+        text.contains("16777215") && text.contains("max_out 16777216"),
+        "{text}"
+    );
+}

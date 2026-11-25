@@ -393,3 +393,33 @@ fn the_budget_reads_every_whole_number_the_schema_admits() {
         );
     }
 }
+
+/// B1 (STORE-ATOMIC, lane 1A): `open` refuses an input budget below the store's declared `max_out` (the one commit
+/// bound core sizes a commit by, 16 MiB), R_CONFIG naming both numbers. `max_out` itself opens, and so does the
+/// default: a bag without `input_budget` (a 1.5.x bag) settles to 64 MiB.
+#[test]
+fn a_budget_below_max_out_is_refused_naming_both_numbers_and_the_defaults_open() {
+    let max_out = usize::try_from(crate::store::OUT_MAX).expect("16 MiB fits usize");
+    assert_eq!(max_out, 16 << 20, "the declared max_out");
+    let below = budget_floor(max_out - 1);
+    assert!(below.is_err(), "a budget one byte under max_out is refused");
+    let fail = below.expect_err("asserted above");
+    assert_eq!(fail.code(), refused::R_CONFIG);
+    assert_eq!(
+        fail.text(),
+        "input_budget 16777215 is below this store's max_out 16777216: core sizes one commit up to max_out, so \
+         a smaller input budget would refuse it; set input_budget to at least 16777216 or omit it"
+    );
+    assert!(budget_floor(max_out).is_ok(), "a budget of max_out opens");
+    for json in [
+        r#"{"url":"redis://h"}"#,
+        r#"{"url":"redis://h","connect_timeout_ms":250,"junk":1}"#,
+    ] {
+        let settled = ok(json);
+        assert_eq!(settled.budget, 67_108_864, "{json}");
+        assert!(
+            budget_floor(settled.budget).is_ok(),
+            "the default budget opens: {json}"
+        );
+    }
+}
