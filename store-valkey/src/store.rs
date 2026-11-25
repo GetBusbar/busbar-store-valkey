@@ -21,7 +21,7 @@ use crate::target::Target;
 use crate::wire::Wire;
 use crate::Hex;
 use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{Hash, Host, HostExt};
+use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt};
 use busbar_plugin_abi::kinds::store::plumbing::{self as slot, CommitErr, CommitSlot, Cond, Mut};
 use busbar_plugin_abi::need::need::{self, Opened, Tls};
 use busbar_plugin_abi::need::ChainBytes;
@@ -763,7 +763,8 @@ impl ValkeyStore {
     fn commit_request(&self, h: &Host, bytes: &[u8]) -> Result<Args, Fail> {
         // The budget refusal comes before the digest: an over-budget candidate is never hashed.
         self.admit(bytes)?;
-        let digest = h.digest(Hash::Sha256, bytes)?;
+        let mut digest = Digest::empty();
+        h.digest_into(Hash::Sha256, bytes, &mut digest)?;
         let fp = <[u8; 32]>::try_from(digest.as_slice()).map_err(|_| {
             Fail::failed_because(failed::F_INTERNAL, "the host's SHA-256 is not 32 bytes")
         })?;

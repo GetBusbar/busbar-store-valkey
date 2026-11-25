@@ -24,7 +24,7 @@ use busbar_plugin_abi::kinds::store::plumbing::{RECEIPT_ERA_REFUSAL, RECEIPT_ERA
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::need::{egress, need_flag};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{settled, Full, Out};
+use busbar_plugin_abi::records::{endpoint_purpose, settled, Full, Out};
 use busbar_plugin_abi::store as wire;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
@@ -114,7 +114,19 @@ impl Open for ValkeyStore {
     }
 
     fn describe(d: &mut Describe<'_>) {
-        d.schema(settings::SCHEMA).ref_path("/url").max_out(OUT_MAX);
+        // `FB_ATOMIC_COMMIT` (M17): one commit is one EVALSHA of `v4/commit.lua` on the one non-cluster master
+        // (`server_fit` refuses a cluster and a replica at open): a script runs without interleaving, judges the slot
+        // row, every fence, the guard and every predicate before its first write, checks every publication command
+        // (ACL and index types) before the first write, then publishes the slot row and the effects; the AOF the fit
+        // requires (`appendfsync always`) logs the script's writes as one transaction. `max_out` is also the
+        // per-instance commit bound core sizes a commit by (12b; 16 MiB, above the 256 KiB floor).
+        // Row 17: `/url` is the one position whose operator-written value names the host this instance dials
+        // (`redis://`, `rediss://`, `valkey://`, `valkeys://`: its port or the scheme default 6379).
+        d.facts(wire::FB_ATOMIC_COMMIT)
+            .schema(settings::SCHEMA)
+            .ref_path("/url")
+            .endpoint_path(endpoint_purpose::FETCH, "/url")
+            .max_out(OUT_MAX);
     }
 }
 

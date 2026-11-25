@@ -33,9 +33,10 @@ impl Server {
     }
 }
 
-/// The store suite's cases, each on its own empty dataset (`busbar_plugin_test::store::run_suite`).
-const CASES: [&str; 10] = [
-    "check", "info", "8.1", "8.2", "8.2b", "8.2c", "8.3", "8.4", "c13", "c20",
+/// The store suite's cases, each on its own empty dataset (`busbar_plugin_test::store::run_suite`);
+/// `atomic` is M17's FB_ATOMIC_COMMIT proof.
+const CASES: [&str; 11] = [
+    "check", "info", "8.1", "8.2", "8.2b", "8.2c", "8.3", "8.4", "c13", "c20", "atomic",
 ];
 
 fn targets() -> SocketTargets {
