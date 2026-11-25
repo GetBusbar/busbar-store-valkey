@@ -244,3 +244,29 @@ fn open_refuses_an_input_budget_below_max_out() {
         "{text}"
     );
 }
+
+/// k1 (designer 1, STORE-ATOMIC-POINTS 21:44): `check` calls the same `budget_floor` `open` does, so `--validate`
+/// refuses the budget `open` refuses, REFUSED R_CONFIG naming both numbers. `check` dials nothing, so no server.
+#[test]
+fn check_refuses_an_input_budget_below_max_out() {
+    let host = StoreHarness::admit(&PLUGIN, FakeNeeds::new()).expect("the Store image admits");
+    let mut case = StoreCase::new(
+        "floor",
+        br#"{"url":"redis://127.0.0.1:6379","durability":"local","input_budget":16777215}"#
+            .to_vec(),
+    );
+    case.limits.accept = Accept(Accept::PLAINTEXT);
+    let text = match host.check(&case) {
+        Err(OpenError::Config { code, text, .. }) if code == refused::R_CONFIG => Some(text),
+        _ => None,
+    };
+    assert!(
+        text.is_some(),
+        "check refuses a budget one byte under max_out as config"
+    );
+    let text = text.unwrap_or_default();
+    assert!(
+        text.contains("16777215") && text.contains("max_out 16777216"),
+        "{text}"
+    );
+}

@@ -198,7 +198,7 @@ fn the_schema_covers_every_shape_open_accepts() {
     for bag in [
         r#"{"url":"redis://h"}"#,
         r#"{"url":"redis://h","connect_timeout_ms":"never a number"}"#,
-        r#"{"url":"redis://h","durability":"local","input_budget":4096}"#,
+        r#"{"url":"redis://h","durability":"local","input_budget":16777216}"#,
         r#"{"url":"redis://h","durability":"ephemeral"}"#,
         r#"{"url":"redis://h","license_key":"x","urll":1}"#,
     ] {
@@ -421,5 +421,48 @@ fn a_budget_below_max_out_is_refused_naming_both_numbers_and_the_defaults_open()
             budget_floor(settled.budget).is_ok(),
             "the default budget opens: {json}"
         );
+    }
+}
+
+/// s1 (designer 1, STORE-ATOMIC-POINTS 21:44): the schema's minimum for `input_budget` equals `max_out`, pinned to the
+/// const `open`'s floor reads. Only a current bag carries `input_budget` (a bag holding it is read as 1.6; a 1.5.x bag
+/// has none and gains 64 MiB, u1), so the minimum is the property's own and the schema refuses what the floor refuses.
+#[test]
+fn the_schema_minimum_is_max_out() {
+    let schema: serde_json::Value = serde_json::from_str(SCHEMA).unwrap();
+    assert_eq!(
+        schema["properties"]["input_budget"]["minimum"],
+        serde_json::json!(crate::store::OUT_MAX),
+        "input_budget's minimum is max_out"
+    );
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    for (n, accepted) in [(16_777_215u64, false), (16_777_216, true)] {
+        let bag = serde_json::json!({"url": "redis://h", "durability": "local", "input_budget": n});
+        assert_eq!(validator.is_valid(&bag), accepted, "schema: {bag}");
+        let settled = ok(&bag.to_string());
+        assert_eq!(
+            budget_floor(settled.budget).is_ok(),
+            accepted,
+            "open: {bag}"
+        );
+    }
+}
+
+/// u1 (designer 1, STORE-ATOMIC-POINTS 21:44): an upgraded config always opens. In this store a bag without
+/// `input_budget` is the 1.5.x bag (a bag holding one is read as 1.6, and `open` refuses its budget under `max_out`),
+/// so a 1.5.x bag never carries a budget to drop: every legacy shape settles to the 64 MiB default, which the floor
+/// opens, and states that budget back.
+#[test]
+fn every_1_5_x_bag_settles_to_a_budget_the_floor_opens() {
+    for json in [
+        r#"{"url":"redis://h"}"#,
+        r#"{"url":"redis://h","connect_timeout_ms":250}"#,
+        r#"{"url":"redis://h","connect_timeout_ms":"never a number","durability":"quorum"}"#,
+        r#"{"url":"redis://h","license_key":"x","budget":4096,"input_budget_bytes":4096}"#,
+    ] {
+        let settled = ok(json);
+        assert_eq!(settled.budget, 67_108_864, "{json}");
+        assert!(budget_floor(settled.budget).is_ok(), "{json}");
+        assert_eq!(canonical(&settled)["input_budget"], 67_108_864, "{json}");
     }
 }
