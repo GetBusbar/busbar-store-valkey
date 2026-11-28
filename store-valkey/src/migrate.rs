@@ -30,7 +30,6 @@ use crate::resp::Value;
 use crate::Hex;
 use busbar_plugin_sdk::kinds::store::plumbing::{RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION};
 use busbar_plugin_sdk::secure::SecureVec;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroize;
 
@@ -492,8 +491,18 @@ pub(crate) fn form(row: &[u8]) -> Form {
 }
 
 /// What the data step needs of the open.
+/// The host's one-shot SHA-256 over a byte string: core performs it, the plugin holds no hash code of its own.
+#[derive(Clone, Copy)]
+pub(crate) struct HostSha<'a>(pub(crate) &'a (dyn Fn(&[u8]) -> Result<[u8; 32], String> + Sync));
+
+impl std::fmt::Debug for HostSha<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostSha")
+    }
+}
+
 #[derive(Debug, Clone)]
-pub(crate) struct Plan {
+pub(crate) struct Plan<'a> {
     /// `durability: local`.
     pub(crate) local: bool,
     /// The URL's database: the live-writer check counts clients on it.
@@ -504,6 +513,8 @@ pub(crate) struct Plan {
     pub(crate) import: String,
     /// 16 fresh random bytes: this attempt's lease token (drawn from the host, never the OS).
     pub(crate) token: [u8; 16],
+    /// The host's SHA-256: the chained digest of the converted rows and the preflight's row ids.
+    pub(crate) sha256: HostSha<'a>,
 }
 
 /// The store's own upgrade, run by `open` before it binds (`connect.lua`). `Ok` is the arm the open then
@@ -614,7 +625,7 @@ where
     if report.arm == Arm::Migrate {
         // Every UNKNOWN the data can cause fires here, with the source untouched.
         let mut seen = Tally::default();
-        let mut discard = Sink::new(Mode::Discard, lease, &plan.import);
+        let mut discard = Sink::new(Mode::Discard, lease, &plan.import, plan.sha256);
         convert(s, LIVE, &mut discard, &mut seen).await?;
         report.tally.recoverable = seen.recoverable;
     } else {
@@ -657,12 +668,12 @@ async fn data_step<S: Server>(
     lease: &str,
     report: &mut Report,
 ) -> Result<(), Refusal> {
-    let mut sink = Sink::new(Mode::Write, lease, &plan.import);
+    let mut sink = Sink::new(Mode::Write, lease, &plan.import, plan.sha256);
     let mut tally = Tally::default();
     convert(s, SAVED, &mut sink, &mut tally).await?;
     let digest = sink.digest;
     // (i) Nothing invented: every IMPORT row re-derived byte for byte, and no other row.
-    let mut check = Sink::new(Mode::Check, lease, &plan.import);
+    let mut check = Sink::new(Mode::Check, lease, &plan.import, plan.sha256);
     let mut again = Tally::default();
     convert(s, SAVED, &mut check, &mut again).await?;
     // The IMPORT rows as the namespace index counts them: every row is written (mode I) and deleted (mode D) with
@@ -772,6 +783,7 @@ enum Mode {
 
 struct Sink<'a> {
     mode: Mode,
+    sha: HostSha<'a>,
     lease: &'a str,
     import: &'a str,
     batch: Vec<SecureVec>,
@@ -786,9 +798,10 @@ struct Sink<'a> {
 }
 
 impl<'a> Sink<'a> {
-    fn new(mode: Mode, lease: &'a str, import: &'a str) -> Self {
+    fn new(mode: Mode, lease: &'a str, import: &'a str, sha: HostSha<'a>) -> Self {
         Self {
             mode,
+            sha,
             lease,
             import,
             batch: Vec::new(),
@@ -799,6 +812,18 @@ impl<'a> Sink<'a> {
         }
     }
 
+    /// The host's SHA-256 of `parts` joined. The joined bytes may hold a credential row's secret, so they sit in a
+    /// wiping buffer.
+    fn sha256(&self, parts: &[&[u8]]) -> Result<[u8; 32], Refusal> {
+        let allocation = |_| refuse(Word::Store, "migration digest allocation failed");
+        let total = parts.iter().map(|p| p.len()).sum::<usize>();
+        let mut joined = SecureVec::with_capacity(total).map_err(allocation)?;
+        for part in parts {
+            joined.extend(part).map_err(allocation)?;
+        }
+        (self.sha.0)(joined.as_slice()).map_err(|text| refuse(Word::Store, text))
+    }
+
     /// One R0 row. The value is wiped once used: a credential row holds its secret.
     async fn row<S: Server>(
         &mut self,
@@ -807,12 +832,7 @@ impl<'a> Sink<'a> {
         value: Vec<u8>,
     ) -> Result<(), Refusal> {
         let value = SecureVec::from(value);
-        self.digest = Sha256::new()
-            .chain_update(self.digest)
-            .chain_update(&key)
-            .chain_update(value.as_slice())
-            .finalize()
-            .into();
+        self.digest = self.sha256(&[self.digest.as_slice(), key.as_slice(), value.as_slice()])?;
         let physical = format!("{}{}", self.import, Hex(&key)).into_bytes();
         let allocation = |_| refuse(Word::Store, "migration row allocation failed");
         let mut stored =
@@ -825,7 +845,7 @@ impl<'a> Sink<'a> {
                 // Two rows that convert to one IMPORT key would be refused by the write (mode I), after the poison:
                 // the preflight refuses them here, with the source untouched.
                 // 128 bits of SHA-256 per row: a collision is negligible at any row count, at half the memory.
-                let digest = Sha256::digest(&key);
+                let digest = self.sha256(&[key.as_slice()])?;
                 let mut id = [0_u8; 16];
                 id.copy_from_slice(&digest[..16]);
                 if !self.keys.insert(id) {

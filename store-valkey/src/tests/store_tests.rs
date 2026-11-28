@@ -48,6 +48,7 @@ fn legacy_revision_migrates_and_redoes_through_the_real_lua() {
             meta: store.marker.to_vec(),
             import: format!("{}r:{}:", Prefix(DATASET), Hex(&wire::IMPORT_NS)),
             token: [71; 16],
+            sha256: crate::migrate::HostSha(&|b| Ok(Sha256::digest(b).into())),
         };
         if poison_first {
             // Simulate death after the real poison instruction and expiration of that process's lease.

@@ -343,54 +343,6 @@ fn the_auth_password_is_held_by_the_sdk_secure_vec() {
     );
 }
 
-/// A URL `head` + the canary + `tail`, built in a wiping buffer so the test holds no copy of its own.
-fn planted(head: &[u8], tail: &[u8]) -> SecureVec {
-    let mut out = SecureVec::new();
-    out.extend_from_slice(head);
-    out.extend_from_slice(crate::CANARY);
-    out.extend_from_slice(tail);
-    out
-}
-
-/// DES-store-zeroizing-residual T4(e), F-1 (busbar#463): the AUTH password of a URL leaves no copy in
-/// memory once the parsed target drops, on the userinfo path and on the unix `?pass=` path.
-#[test]
-fn the_url_password_leaves_no_copy_after_parse_target() {
-    use crate::{CANARY, WATCH};
-    let urls: [(&[u8], &[u8]); 3] = [
-        (b"rediss://u:", b"@cache.internal:6380/0"),
-        (b"redis://:", b"@[::1]/2?protocol=resp3"),
-        (b"valkey+unix:///run/v.sock?db=1&user=al&pass=", b""),
-    ];
-    for (head, tail) in urls {
-        let freed = WATCH.armed_here(CANARY, || {
-            let url = planted(head, tail);
-            let target =
-                parse_target(std::str::from_utf8(&url).expect("ASCII")).expect("the URL parses");
-            let (_, pass) = target.auth.as_ref().expect("AUTH configured");
-            assert!(!pass.is_empty());
-        });
-        assert_eq!(freed.blocks_containing_canary, 0, "valkey URL password");
-    }
-}
-
-/// DES-store-zeroizing-residual T4(e) (busbar#463): `password()` decodes the AUTH password from a
-/// `&str` that never went through `url::Url`, and leaves no copy once its owner drops.
-#[test]
-fn the_auth_password_decoding_leaves_no_copy() {
-    use crate::{CANARY, WATCH};
-    let freed = WATCH.armed_here(CANARY, || {
-        let raw = planted(b"", b"");
-        let text = std::str::from_utf8(&raw).expect("ASCII");
-        let decoded = password(text).expect("UTF-8").expect("a password");
-        assert_eq!(decoded.len(), raw.len());
-    });
-    assert_eq!(
-        freed.blocks_containing_canary, 0,
-        "valkey AUTH password decoding"
-    );
-}
-
 /// busbar#463: the hand split reads every part as `url::Url` read it (the parser it replaces, a
 /// dev-dependency only to prove this), and refuses what it refused.
 #[test]

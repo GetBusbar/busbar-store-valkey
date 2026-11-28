@@ -5,6 +5,10 @@
 format = "busbar.conformance.cases/1"
 kind = "store"
 
+# R131: the engine scan of every test-reachable file in this repository (replaces tests/abi_scan.rs).
+[source]
+dir = "../.."
+
 [image]
 former_names = ["valkey", "busbar-store-valkey-plugin"]
 

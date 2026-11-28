@@ -34,12 +34,10 @@ percent-encoding = { workspace = true }
 zeroize = { workspace = true }
 # Lower-case hex of binary key components.
 hex = { workspace = true }
-# The chained digest of the rows a conversion writes (the conversion's own verification).
-sha2 = { workspace = true }
 
 [dev-dependencies]
-# The canary allocation watch (`ffi::test_watch`) the wipe tests install as the test allocator.
-busbar-plugin-sdk = { workspace = true, features = ["test-support"] }
+# The tests stand in for the host's SHA-256 (production code calls the host, never a hash crate of its own).
+sha2 = { workspace = true }
 jsonschema = { workspace = true }
 # The URL parser the store replaced (the upstream driver's), kept to prove the hand split reads as it did.
 url = { workspace = true }

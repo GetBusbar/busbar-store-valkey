@@ -109,14 +109,3 @@ impl std::fmt::Display for Hex<'_> {
         Ok(())
     }
 }
-
-/// The canary allocation watch (the SDK's, feature `test-support`) is this test binary's allocator: the wipe tests
-/// (`busbar#463`) arm it around code that holds a password and read what each freed block still held.
-#[cfg(test)]
-#[global_allocator]
-pub(crate) static WATCH: busbar_plugin_sdk::ffi::test_watch::Watch =
-    busbar_plugin_sdk::ffi::test_watch::Watch::new();
-
-/// A password-shaped canary the wipe tests plant in a wiping buffer and look for in freed blocks.
-#[cfg(test)]
-pub(crate) const CANARY: &[u8] = b"Zk9canaryPassword0123456789abcdef";

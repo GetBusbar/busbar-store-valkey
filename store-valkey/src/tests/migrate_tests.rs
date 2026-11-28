@@ -10,6 +10,7 @@ use super::*;
 use crate::fit::{Fail, Reply, Server};
 use crate::resp::Value;
 use busbar_plugin_sdk::store::{InfoRec, DUR_EPHEMERAL, IMPORT_NS};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One key's value.
@@ -79,13 +80,14 @@ fn wrongtype() -> Fail {
 }
 
 /// The plan of an open whose proposed dataset is `[1; 16]`.
-fn plan(local: bool) -> Plan {
+fn plan(local: bool) -> Plan<'static> {
     Plan {
         local,
         db: 0,
         meta: native(PHYSICAL_VERSION),
         import: format!("busbar:v4:{{{}}}:r:{}:", Hex(&[1; 16]), Hex(&IMPORT_NS)),
         token: [7; 16],
+        sha256: HostSha(&|b| Ok(Sha256::digest(b).into())),
     }
 }
 

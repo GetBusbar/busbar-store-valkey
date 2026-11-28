@@ -19,7 +19,7 @@ use crate::store::{
 use crate::target::Target;
 use crate::Hex;
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
-use busbar_plugin_sdk::host::{Host, HostExt};
+use busbar_plugin_sdk::host::{Digest, Hash, Host, HostExt};
 use busbar_plugin_sdk::kinds::store::plumbing::{RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION};
 use busbar_plugin_sdk::need::ChainBytes;
 use busbar_plugin_sdk::need::{egress, need_flag};
@@ -160,6 +160,7 @@ impl ValkeyStore {
             meta: marker.to_vec(),
             import: format!("{}r:{}:", Prefix(proposed.dataset), Hex(&wire::IMPORT_NS)),
             token: identity(h)?,
+            sha256: migrate::HostSha(&|bytes| host_sha256(h, bytes)),
         };
         let mut gate = |n: u64| h.migrate_admit(n).map_err(|fail| fail.text().to_owned());
         let (_, report) = migrate::run(c, &plan, &mut gate)
@@ -231,3 +232,12 @@ impl ValkeyStore {
 }
 
 busbar_plugin_sdk::plugin!(Store, ValkeyStore, former_names: "valkey,busbar-store-valkey-plugin");
+
+/// The host's SHA-256 of `bytes` (core performs it; this plugin has no hash code of its own).
+fn host_sha256(h: &Host, bytes: &[u8]) -> Result<[u8; 32], String> {
+    let mut digest = Digest::empty();
+    h.digest_into(Hash::Sha256, bytes, &mut digest)
+        .map_err(|fail| fail.text().to_owned())?;
+    <[u8; 32]>::try_from(digest.as_slice())
+        .map_err(|_| "the host's SHA-256 is not 32 bytes".to_owned())
+}
