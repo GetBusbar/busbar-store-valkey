@@ -87,11 +87,11 @@ fn a_1_5_5_durability_is_replaced_by_local() {
 
 #[test]
 fn every_other_key_is_dropped_one_line_each_without_its_value() {
-    let s = ok(r#"{"url":"redis://h","urll":"sk-secret-value","license_key":"x"}"#);
+    let s = ok(r#"{"url":"redis://h","urll":"sk-secret-value","dropped_key":"x"}"#);
     assert_eq!(s.removed.len(), 2);
     assert!(s.removed.iter().all(|l| !l.contains("sk-secret-value")));
     let kept = canonical(&s);
-    assert!(kept.get("urll").is_none() && kept.get("license_key").is_none());
+    assert!(kept.get("urll").is_none() && kept.get("dropped_key").is_none());
 }
 
 #[test]
@@ -200,7 +200,7 @@ fn the_schema_covers_every_shape_open_accepts() {
         r#"{"url":"redis://h","connect_timeout_ms":"never a number"}"#,
         r#"{"url":"redis://h","durability":"local","input_budget":16777216}"#,
         r#"{"url":"redis://h","durability":"ephemeral"}"#,
-        r#"{"url":"redis://h","license_key":"x","urll":1}"#,
+        r#"{"url":"redis://h","dropped_key":"x","urll":1}"#,
     ] {
         let value: serde_json::Value = serde_json::from_str(bag).unwrap();
         assert!(validator.is_valid(&value), "{bag}");
@@ -426,7 +426,7 @@ fn every_1_5_x_bag_settles_to_a_budget_the_floor_opens() {
         r#"{"url":"redis://h"}"#,
         r#"{"url":"redis://h","connect_timeout_ms":250}"#,
         r#"{"url":"redis://h","connect_timeout_ms":"never a number","durability":"quorum"}"#,
-        r#"{"url":"redis://h","license_key":"x","budget":4096,"input_budget_bytes":4096}"#,
+        r#"{"url":"redis://h","dropped_key":"x","budget":4096,"input_budget_bytes":4096}"#,
     ] {
         let settled = ok(json);
         assert_eq!(settled.budget, 67_108_864, "{json}");
