@@ -2346,8 +2346,8 @@ fn a_commit_whose_encoding_failed_is_refused_without_a_dial() {
         .enable_all()
         .build()
         .unwrap();
-    let err = runtime
-        .block_on(store.commit_with(args))
-        .expect_err("a failed encoding is refused");
+    let Err(err) = runtime.block_on(store.commit_with(args)) else {
+        panic!("a failed encoding is refused");
+    };
     assert_eq!(err.code(), failed::F_LIMIT, "refused, not dialled");
 }

@@ -524,7 +524,7 @@ pub(crate) struct Plan<'a> {
 /// The arm's refusal. Before the poison nothing is written but the lease, which is released.
 pub(crate) async fn run<S, G>(
     s: &mut S,
-    plan: &Plan,
+    plan: &Plan<'_>,
     gate: &mut G,
 ) -> Result<(Arm, Option<Report>), Refusal>
 where
@@ -613,7 +613,7 @@ where
 /// The migrate and redo arms under the lease.
 async fn upgrade<S, G>(
     s: &mut S,
-    plan: &Plan,
+    plan: &Plan<'_>,
     lease: &str,
     report: &mut Report,
     gate: &mut G,
@@ -664,7 +664,7 @@ where
 /// Convert from the saved copies, verify both ways, check for writers, write SUMMARY, record.
 async fn data_step<S: Server>(
     s: &mut S,
-    plan: &Plan,
+    plan: &Plan<'_>,
     lease: &str,
     report: &mut Report,
 ) -> Result<(), Refusal> {

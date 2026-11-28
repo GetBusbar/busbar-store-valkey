@@ -26,6 +26,7 @@ use busbar_plugin_sdk::need::{egress, need_flag};
 use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_sdk::records::{endpoint_purpose, settled, Full, Out};
 use busbar_plugin_sdk::store as wire;
+use busbar_plugin_sdk::store::HostExt as _;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
@@ -237,7 +238,7 @@ busbar_plugin_sdk::plugin!(Store, ValkeyStore, former_names: "valkey,busbar-stor
 fn host_sha256(h: &Host, bytes: &[u8]) -> Result<[u8; 32], String> {
     let mut digest = Digest::empty();
     h.digest_into(Hash::Sha256, bytes, &mut digest)
-        .map_err(|fail| fail.text().to_owned())?;
+        .map_err(|fail| Fail::from(fail).text().to_owned())?;
     <[u8; 32]>::try_from(digest.as_slice())
         .map_err(|_| "the host's SHA-256 is not 32 bytes".to_owned())
 }
