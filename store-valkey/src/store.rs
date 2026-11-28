@@ -318,8 +318,10 @@ fn remember(known: &mut BTreeSet<u64>, id: u64, clean: bool) {
 }
 
 impl ValkeyStore {
-    /// One commit of the encoded `args`: dial, run, give the connection back.
+    /// One commit of the encoded `args`: an encoding that failed is refused first, before the connection is asked
+    /// for; then dial, run, give the connection back.
     async fn commit_with(&self, mut args: Args) -> Result<Reply, Fail> {
+        args.check().map_err(|e| fault(&e, "commit"))?;
         let mut c = self.conn().await?;
         let out = self.commit_on(&mut c, &mut args).await;
         self.finish(c).await;
