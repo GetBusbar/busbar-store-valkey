@@ -454,7 +454,7 @@ fn the_url_password_leaves_no_copy_after_settle() {
         ),
         (
             br#"{"connect_timeout_ms":250,"url":"rediss:\/\/u:"#,
-            br#"@cache.internal:6380\/0","license_key":"x"}"#,
+            br#"@cache.internal:6380\/0","dropped_key":"x"}"#,
         ),
     ];
     for (head, tail) in bags {
