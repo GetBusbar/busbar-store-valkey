@@ -18,9 +18,9 @@
 use std::collections::BTreeMap;
 
 use crate::target::{parse_target, Target};
-use busbar_plugin_abi::fail::{refused, Fail};
-use busbar_plugin_abi::records::core_cfg;
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::records::core_cfg;
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// The JSON Schema of the settings bag: every shape `open` accepts (round 31).
 pub(crate) const SCHEMA: &str = include_str!("v4/settings.schema.json");

@@ -4,19 +4,15 @@
 //! The store's scripts and its request and answer codecs against a disposable `valkey-server`
 //! (`BUSBAR_VALKEY_SERVER`, else `valkey-server` on `PATH`): STORE-TRANSACTIONS §2.5 M1 end to end on the real
 //! engine. The scripts run through the store's own argument builders and answer decoders over a socket (the
-//! shared `SocketSession` test wire); what landed in the server is read back independently with the upstream client.
-//! The host's connection steps (`need::open`, pooling) are the SDK suites' (`busbar-plugin-test`).
+//! plain TCP socket); what landed in the server is read back independently with the upstream client.
+//! The host's connection steps (`need::open`, pooling) are the conformance runner's.
 
 use super::*;
 use crate::meta::PHYSICAL_VERSION;
-use busbar_plugin_abi::fail::refused as codes;
-use busbar_plugin_test::sockets::{
-    InstanceLimits, KindCode, Limits, OpenNeed, Security, SocketCaller, SocketSession,
-    SocketTargets, TlsMode,
-};
+use busbar_plugin_sdk::fail::refused as codes;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[path = "../../../test-support/native_server.rs"]
 mod server;
@@ -181,52 +177,25 @@ fn run_at(port: u16, script: &Script, args: &mut Args) -> Result<Vec<Vec<u8>>, R
     })
 }
 
-/// `f` on one store connection over the shared socket test wire to the plaintext server on `port`; the
-/// session must close without leaks.
+/// `f` on one store connection over a plain TCP socket to the plaintext server on `port`.
 fn on_native<R>(port: u16, f: impl AsyncFnOnce(&mut Conn) -> R) -> R {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     runtime.block_on(async {
-        let mut targets = SocketTargets::new(Limits {
-            connect: Duration::from_secs(5),
-            io: Duration::from_secs(10),
-            live: 1,
-            idle: 1,
-            idle_lifetime: Duration::from_secs(1),
-            read: 64 * 1024,
-        })
-        .unwrap();
         let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        // The disposable server is explicitly plaintext; this is no TLS fallback.
-        targets
-            .allow("native", address, Security::Plaintext)
+        let stream =
+            std::net::TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        let session = SocketSession::open(
-            targets,
-            SocketCaller {
-                plugin: crate::NAME.into(),
-                kind: KindCode::Store,
-                name: "native".into(),
-                limits: InstanceLimits::default(),
-            },
-            Instant::now() + Duration::from_secs(30),
-            OpenNeed {
-                dest: &address.to_string(),
-                tls: TlsMode::None,
-                egress: 2,
-            },
-        )
-        .await
-        .unwrap();
-        let report = session.report();
-        let mut c = Conn::new(Wire::socket(session));
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut c = Conn::new(Wire::socket(stream));
         let answer = f(&mut c).await;
         drop(c);
-        report
-            .finish()
-            .expect("the native session closes without leaks");
         answer
     })
 }
@@ -2325,88 +2294,4 @@ fn a_range_deletes_a_key_deleted_then_put_earlier_in_the_same_commit() {
     assert_eq!(live.raw(NS, b"ab3"), None);
     let (_, rows, _) = page(&live.scan(&scan_request(NS, b"ab", None, 10, None, false)));
     assert!(rows.is_empty());
-}
-
-/// M17's crash case (`conformance::interrupted_commit_is_all_or_nothing`, designer M17-ATOMIC-FACT binding 1) through
-/// this store's native subject: the admitted store over a durable disposable server of its own, opened through core's
-/// real store adapter, with the commit path's own cut armed for the next commit. `FB_ATOMIC_COMMIT` is stated only
-/// because this case is green.
-///
-/// What a cut of the Valkey store is: one commit is one `EVALSHA` of `commit.lua`, which judges, stages and
-/// type-checks before its first write and runs to its end on the server's one thread; the script is the store's one
-/// native write. The cut points are before it (nothing sent) and after it (all applied, the answer lost).
-mod crash {
-    use super::*;
-    use busbar_plugin_test::store::conformance::{self as sdk, Subject};
-    use busbar_plugin_test::store::{
-        Accept, PersistenceBackend, StoreCase, StoreHandle, StoreHarness,
-    };
-    use busbar_plugin_test::FakeNeeds;
-
-    /// The opened store as the crash case's subject.
-    struct Native(StoreHandle);
-
-    impl Subject for Native {
-        fn backend(&self) -> &dyn PersistenceBackend {
-            &*self.0.backend
-        }
-        fn slot_rows(&self, _writer: [u8; 16]) -> usize {
-            unreachable!("the crash case counts no slot rows")
-        }
-        fn counts_slot_rows(&self) -> bool {
-            false
-        }
-        fn jump_clock(&self, _seconds: u64) -> bool {
-            false
-        }
-        /// Arms the commit path's own cut for this dataset's next commit; the same instance then serves the server
-        /// the cut left.
-        fn interrupt_next_commit(&self, writes: usize) -> bool {
-            crate::cut::arm(self.0.backend.info().dataset.0, writes);
-            true
-        }
-    }
-
-    /// Every cut point of one commit is tried: before its one script and after it, then the commit that runs whole.
-    /// A subject that cannot cut answers 0 cut points, which a store released with the bit must not.
-    #[test]
-    fn a_commit_cut_at_its_native_write_leaves_all_of_it_or_none() {
-        let server = Server::durable();
-        let mut sockets = SocketTargets::new(Limits {
-            connect: Duration::from_secs(5),
-            io: Duration::from_secs(10),
-            live: 8,
-            idle: 8,
-            idle_lifetime: Duration::from_secs(5),
-            read: 64 * 1024,
-        })
-        .expect("loopback socket limits");
-        // The disposable server is explicitly plaintext; this is no TLS fallback.
-        sockets
-            .allow(
-                "native-crash",
-                std::net::SocketAddr::from(([127, 0, 0, 1], server.port)),
-                Security::Plaintext,
-            )
-            .expect("the disposable server is a loopback target");
-        let needs = FakeNeeds::new()
-            .with_sockets(sockets)
-            .expect("the sockets overlap no scripted connection");
-        let host = StoreHarness::admit(&crate::PLUGIN, needs).expect("the store image admits");
-        let mut case = StoreCase::new(
-            "native-crash",
-            format!(
-                r#"{{"url":"redis://127.0.0.1:{}","durability":"local","input_budget":67108864}}"#,
-                server.port
-            )
-            .into_bytes(),
-        );
-        case.limits.accept = Accept(Accept::PLAINTEXT);
-        let subject = Native(host.open(&case).expect("the store opens"));
-        let cuts = host.block_on(sdk::interrupted_commit_is_all_or_nothing(&subject));
-        assert_eq!(
-            cuts, 3,
-            "the crash case cut the commit before and after its one script, then let it finish (cut points + 1)"
-        );
-    }
 }

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
-use busbar_plugin_abi::fail::refused;
+use busbar_plugin_sdk::fail::refused;
 
 fn err(json: &str) -> String {
     let e = settle(json.as_bytes()).expect_err(&format!("{json} must be refused"));
@@ -242,38 +242,6 @@ fn a_current_bag_asking_for_ephemeral_is_refused_with_the_stores_own_reason() {
         "{text}"
     );
     assert!(text.contains("module: memory"), "{text}");
-}
-
-/// DES-store-zeroizing-residual F-1 (busbar#463): the URL password leaves no copy in memory once
-/// the settled bag drops: not in the bag's JSON reading (an escaped URL included), not in the URL's
-/// parsing, not in the canonical bag a 1.5.5 one is converted to.
-#[test]
-fn the_url_password_leaves_no_copy_after_settle() {
-    use busbar_plugin_test::canary_scan::WipeProof;
-    let bags: [(&[u8], &[u8]); 2] = [
-        (
-            br#"{"url":"redis://u:"#,
-            br#"@cache.internal:6379/0","durability":"local","input_budget":4096}"#,
-        ),
-        (
-            br#"{"connect_timeout_ms":250,"url":"rediss:\/\/u:"#,
-            br#"@cache.internal:6380\/0","license_key":"x"}"#,
-        ),
-    ];
-    for (head, tail) in bags {
-        let proof = WipeProof::text();
-        {
-            let password = proof.text_payload();
-            let mut bag = busbar_plugin_abi::secure::SecureVec::new();
-            bag.extend_from_slice(head);
-            bag.extend_from_slice(password.as_bytes());
-            bag.extend_from_slice(tail);
-            drop(password);
-            let s = settle(&bag).expect("the bag settles");
-            assert!(s.target.auth.is_some());
-        }
-        proof.assert_absent("valkey settings URL password");
-    }
 }
 
 /// busbar#463: the canonical bag is written byte for byte as serde_json wrote it (key order, spacing,

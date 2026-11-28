@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE OPEN SIDE of the store kind (`busbar_plugin_abi::Open`): `check`, `describe` and `open`, which is the
+//! THE OPEN SIDE of the store kind (`busbar_plugin_sdk::Open`): `check`, `describe` and `open`, which is the
 //! store's own upgrade (round 31): settings conversion (`settings`), then the 1.5.5 keyspace conversion over the
 //! same connection (`migrate`, behind the recoverable gate `h.migrate_admit`), then the bind to the dataset the
 //! marker names (`connect.lua`). It runs once per load path, never per op, so this module carries no request-path
@@ -18,14 +18,14 @@ use crate::store::{
 };
 use crate::target::Target;
 use crate::Hex;
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::kinds::store::plumbing::{RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION};
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::need::{egress, need_flag};
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{endpoint_purpose, settled, Full, Out};
-use busbar_plugin_abi::store as wire;
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::host::{Host, HostExt};
+use busbar_plugin_sdk::kinds::store::plumbing::{RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION};
+use busbar_plugin_sdk::need::ChainBytes;
+use busbar_plugin_sdk::need::{egress, need_flag};
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{endpoint_purpose, settled, Full, Out};
+use busbar_plugin_sdk::store as wire;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
@@ -64,7 +64,7 @@ impl Open for ValkeyStore {
         } = config.with(settings::settle)?;
         settings::budget_floor(budget)?;
         for line in &removed {
-            h.log(busbar_plugin_abi::host::level::WARN, line);
+            h.log(busbar_plugin_sdk::host::level::WARN, line);
         }
         let proposed = wire::InfoRec {
             dataset: identity(h)?,
@@ -167,7 +167,7 @@ impl ValkeyStore {
             .map_err(|r| refusal(&r))?;
         if let Some(report) = report {
             for line in report.lines() {
-                h.log(busbar_plugin_abi::host::level::INFO, &line);
+                h.log(busbar_plugin_sdk::host::level::INFO, &line);
             }
         }
         server_fit(c, true).await.map_err(|unfit| match unfit {
@@ -230,4 +230,4 @@ impl ValkeyStore {
     }
 }
 
-busbar_plugin_abi::plugin!(Store, ValkeyStore, former_names: "valkey,busbar-store-valkey-plugin");
+busbar_plugin_sdk::plugin!(Store, ValkeyStore, former_names: "valkey,busbar-store-valkey-plugin");

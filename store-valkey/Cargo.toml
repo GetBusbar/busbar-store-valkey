@@ -17,10 +17,10 @@ workspace = true
 # which exports the same header as `busbar_plugin` (`export!`).
 crate-type = ["rlib"]
 
-# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-abi (the MIN-3 SDK) and nothing else;
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk (the MIN-3 SDK) and nothing else;
 # third-party crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 # NO RESP CLIENT AND NO TLS STACK: the store speaks RESP2 itself (`src/resp.rs`) over the HOST'S
 # CONNECTOR: every op is one connection the host dials, secures and wakes; the plugin image holds no socket.
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -41,15 +41,8 @@ sha2 = { workspace = true }
 jsonschema = { workspace = true }
 # The URL parser the store replaced (the upstream driver's), kept to prove the hand split reads as it did.
 url = { workspace = true }
-# The safe test host (rule 1b: the only busbar dev-dependency).
-busbar-plugin-test = { workspace = true, features = ["target-sockets", "test-seal"] }
-# Drives the shared native socket session on a current-thread runtime.
+# Drives the store's async wire over a plain socket on a current-thread runtime.
 tokio = { workspace = true, features = ["rt"] }
 # The live-script tests spawn a disposable valkey-server (`test-support/server.rs`) and read what landed in
 # it INDEPENDENTLY of the store, with the upstream RESP client (tests only; never in the shipped image).
 redis = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-# Q24 (DES-store-zeroizing-residual T4(e), busbar#463) proves freed-byte wiping with the shipped allocator and
-# both scanner controls.
-tikv-jemallocator = { workspace = true }

@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: Apache-2.0
+# Cases for `busbar-plugin-conformance` (format busbar.conformance.cases/1), run in CI against the built
+# `busbar-store-valkey-plugin` image (kind store) with the `valkey` service of testing/services listening on
+# 127.0.0.1:6379. They replace the former busbar-plugin-test conformance.rs.
+format = "busbar.conformance.cases/1"
+kind = "store"
+
+[image]
+former_names = ["valkey", "busbar-store-valkey-plugin"]
+
+[describe]
+name = "busbar-store-valkey"
+
+# ---- open / check: bags the store refuses ----
+
+# NO-SKIP-VALKEY-EPHEMERAL (C-STORE-INFO): the store is durable only, so a bag asking for `durability: ephemeral`
+# is refused by the store itself at `check` and at `open`, with its own reason and the store to use instead.
+[[open]]
+name = "an ephemeral bag is refused by the store (check, its reason)"
+settings = { url = "redis://127.0.0.1:6379", durability = "ephemeral", input_budget = 67108864 }
+call = "check"
+expect = "config"
+code = "R_CONFIG"
+text = "durability `ephemeral` is not supported"
+
+[[open]]
+name = "an ephemeral bag is refused by the store (check, the store to use)"
+settings = { url = "redis://127.0.0.1:6379", durability = "ephemeral", input_budget = 67108864 }
+call = "check"
+expect = "config"
+code = "R_CONFIG"
+text = "module: memory"
+
+[[open]]
+name = "an ephemeral bag is refused by the store (open, its reason)"
+settings = { url = "redis://127.0.0.1:6379", durability = "ephemeral", input_budget = 67108864 }
+call = "open"
+expect = "config"
+code = "R_CONFIG"
+text = "durability `ephemeral` is not supported"
+[open.needs.sockets]
+limits = { connect_ms = 5000, io_ms = 10000, live = 8, idle = 8, idle_lifetime_ms = 5000, read = 65536 }
+targets = [{ instance = "conformance", addr = "127.0.0.1:6379" }]
+
+[[open]]
+name = "an ephemeral bag is refused by the store (open, the store to use)"
+settings = { url = "redis://127.0.0.1:6379", durability = "ephemeral", input_budget = 67108864 }
+call = "open"
+expect = "config"
+code = "R_CONFIG"
+text = "module: memory"
+[open.needs.sockets]
+limits = { connect_ms = 5000, io_ms = 10000, live = 8, idle = 8, idle_lifetime_ms = 5000, read = 65536 }
+targets = [{ instance = "conformance", addr = "127.0.0.1:6379" }]
+
+# B1 (STORE-ATOMIC): `open` refuses an instance input budget below the store's declared `max_out` (16 MiB).
+[[open]]
+name = "open refuses an input budget below max_out (the budget)"
+settings = { url = "redis://127.0.0.1:6379", durability = "local", input_budget = 16777215 }
+call = "open"
+expect = "config"
+code = "R_CONFIG"
+text = "16777215"
+[open.needs.sockets]
+limits = { connect_ms = 5000, io_ms = 10000, live = 8, idle = 8, idle_lifetime_ms = 5000, read = 65536 }
+targets = [{ instance = "conformance", addr = "127.0.0.1:6379" }]
+
+[[open]]
+name = "open refuses an input budget below max_out (names max_out)"
+settings = { url = "redis://127.0.0.1:6379", durability = "local", input_budget = 16777215 }
+call = "open"
+expect = "config"
+code = "R_CONFIG"
+text = "max_out 16777216"
+[open.needs.sockets]
+limits = { connect_ms = 5000, io_ms = 10000, live = 8, idle = 8, idle_lifetime_ms = 5000, read = 65536 }
+targets = [{ instance = "conformance", addr = "127.0.0.1:6379" }]
+
+# k1: `check` calls the same budget floor `open` does; it dials nothing.
+[[open]]
+name = "check refuses an input budget below max_out (the budget)"
+settings = { url = "redis://127.0.0.1:6379", durability = "local", input_budget = 16777215 }
+call = "check"
+expect = "config"
+code = "R_CONFIG"
+text = "16777215"
+
+[[open]]
+name = "check refuses an input budget below max_out (names max_out)"
+settings = { url = "redis://127.0.0.1:6379", durability = "local", input_budget = 16777215 }
+call = "check"
+expect = "config"
+code = "R_CONFIG"
+text = "max_out 16777216"
+
+# ---- the store suite (a durable server: `durability: local` requires the AOF) ----
+
+[[store]]
+name = "the store suite holds for this plugin"
+settings = { url = "redis://127.0.0.1:6379", durability = "local", input_budget = 67108864 }
+[store.needs.sockets]
+limits = { connect_ms = 5000, io_ms = 10000, live = 8, idle = 8, idle_lifetime_ms = 5000, read = 65536 }
+targets = [
+  { instance = "conformance", addr = "127.0.0.1:6379" },
+]
+
+# ---- migrate: settings conversion ----
+
+[[migrate]]
+name = "a canonical bag is a fixed point"
+bag = { url = "redis://127.0.0.1:6379", durability = "local", input_budget = 67108864 }
+expect = { settled = {} }
+[migrate.needs.sockets]
+limits = { connect_ms = 5000, io_ms = 10000, live = 8, idle = 8, idle_lifetime_ms = 5000, read = 65536 }
+targets = [
+  { instance = "migrate", addr = "127.0.0.1:6379" },
+  { instance = "migrate-again", addr = "127.0.0.1:6379" },
+  { instance = "migrate-newer", addr = "127.0.0.1:6379" },
+]
+
+# `durability: local` (what a 1.5.5 bag converts to) requires the server's AOF; `connect_timeout_ms` moves to core's LIMITS.
+[[migrate]]
+name = "a 1.5.5 bag gains durability and loses the connect timeout to core"
+bag = { url = "redis://127.0.0.1:6379", connect_timeout_ms = 250, junk = 1 }
+expect = { settled = { config = { durability = "local", input_budget = 67108864, url = "redis://127.0.0.1:6379" }, core_cfg = [{ section = 4, name = "", value = '{"connect_timeout_ms":250}' }] } }
+[migrate.needs.sockets]
+limits = { connect_ms = 5000, io_ms = 10000, live = 8, idle = 8, idle_lifetime_ms = 5000, read = 65536 }
+targets = [
+  { instance = "migrate", addr = "127.0.0.1:6379" },
+  { instance = "migrate-again", addr = "127.0.0.1:6379" },
+  { instance = "migrate-newer", addr = "127.0.0.1:6379" },
+]

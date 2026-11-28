@@ -9,7 +9,7 @@
 use super::*;
 use crate::fit::{Fail, Reply, Server};
 use crate::resp::Value;
-use busbar_plugin_abi::store::{InfoRec, DUR_EPHEMERAL, IMPORT_NS};
+use busbar_plugin_sdk::store::{InfoRec, DUR_EPHEMERAL, IMPORT_NS};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One key's value.

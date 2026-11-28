@@ -9,7 +9,7 @@
 //! what a column means. The rows run through the scripted server of `migrate_tests`.
 
 use super::*;
-use busbar_plugin_abi::store::{R0_HEAD, R0_KEY, R0_METERING, R0_ROW, R0_USAGE};
+use busbar_plugin_sdk::store::{R0_HEAD, R0_KEY, R0_METERING, R0_ROW, R0_USAGE};
 
 /// The 1.5.5 reference names of the keys table, in row order (sqlite v1.0.6 `keys` without `updated_at`).
 const KEY_NAMES: [&str; 11] = [

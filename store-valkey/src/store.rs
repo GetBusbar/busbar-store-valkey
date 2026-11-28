@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE KIND IMPL: the Valkey store on the store kind (`busbar_plugin_abi::Store`, IF §8.1). A store is a driver:
+//! THE KIND IMPL: the Valkey store on the store kind (`busbar_plugin_sdk::Store`, IF §8.1). A store is a driver:
 //! it runs the backend protocol and reports facts. Core owns candidates, fences, retries and readback.
 //!
 //! Every op is one connection the host dials, secures, pools and times out (`need::open`), and one `EVALSHA` of a
@@ -20,14 +20,14 @@ use crate::resp::{cmd, Args, Conn, RedisError};
 use crate::target::Target;
 use crate::wire::Wire;
 use crate::Hex;
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{Digest, Hash, Host, HostExt};
-use busbar_plugin_abi::kinds::store::plumbing::{self as slot, CommitErr, CommitSlot, Cond, Mut};
-use busbar_plugin_abi::need::need::{self, Opened, Tls};
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::need::{egress, TrustHandle};
-use busbar_plugin_abi::records::{Out, Rec, RecErr, Records, Reply, Writer};
-use busbar_plugin_abi::{store as wire, Store};
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::host::{Digest, Hash, Host, HostExt};
+use busbar_plugin_sdk::kinds::store::plumbing::{self as slot, CommitErr, CommitSlot, Cond, Mut};
+use busbar_plugin_sdk::need::need::{self, Opened, Tls};
+use busbar_plugin_sdk::need::ChainBytes;
+use busbar_plugin_sdk::need::{egress, TrustHandle};
+use busbar_plugin_sdk::records::{Out, Rec, RecErr, Records, Reply, Writer};
+use busbar_plugin_sdk::{store as wire, Store};
 use std::collections::BTreeSet;
 use std::sync::{Mutex, OnceLock};
 
@@ -196,7 +196,7 @@ fn next<'a>(recs: &mut Records<'a>) -> Result<Option<Rec<'a>>, Fail> {
         match recs.next_rec() {
             None => return Ok(None),
             Some(Err(e)) => return Err(e.into()),
-            Some(Ok(rec)) if rec.tag == busbar_plugin_abi::records::tag::METRIC => {}
+            Some(Ok(rec)) if rec.tag == busbar_plugin_sdk::records::tag::METRIC => {}
             Some(Ok(rec)) => return Ok(Some(rec)),
         }
     }
@@ -238,7 +238,7 @@ pub struct ValkeyStore {
     /// The marker's exact bytes: every script binds to them (M1 step 1).
     pub(crate) marker: [u8; meta::ENCODED_SIZE],
     /// The canonical bag `open` converted an older one to, and the core fragments it held.
-    pub(crate) canonical: Option<busbar_plugin_abi::secure::SecureVec>,
+    pub(crate) canonical: Option<busbar_plugin_sdk::secure::SecureVec>,
     pub(crate) core_cfg: Vec<(u32, &'static str, Vec<u8>)>,
     /// Pooled-connection ids whose AUTH and SELECT already ran (IF §6.1 round 19: the plugin keeps what the
     /// server tied to a pooled socket, keyed by the id the host answers).
@@ -653,7 +653,7 @@ impl ValkeyStore {
                     },
                 )?;
                 let mut input: &[u8] = bytes;
-                let mut row = busbar_plugin_abi::secure::SecureVec::new();
+                let mut row = busbar_plugin_sdk::secure::SecureVec::new();
                 // One row: its key behind its length, then the record as it is stored (its tag, then its value)
                 // behind its length.
                 while !input.is_empty() {
@@ -795,15 +795,11 @@ impl Store for ValkeyStore {
 
     async fn commit(&self, h: &'static Host, cand: ChainBytes) -> Result<Reply, Fail> {
         let mut args = cand.with(|bytes| self.commit_request(h, bytes))?;
-        // The native conformance subject's crash injection (tests only): before and after the one script.
-        let mut cut = Cut::take(self.info.dataset);
-        cut.at()?;
         let mut reply = Reply::new();
         self.eval(&EVAL_COMMIT, &mut args, "commit", |rows| {
             self.commit_answer(rows, &mut reply)
         })
         .await?;
-        cut.at()?;
         Ok(reply)
     }
 

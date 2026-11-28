@@ -8,7 +8,7 @@
 //! Core reads them back through the ordinary `scan`; the encoding is the SDK's, spelled here because a store
 //! builds its own rows and the SDK has no store-side encoder.
 
-use busbar_plugin_abi::store::{
+use busbar_plugin_sdk::store::{
     self, CELL_BLOB, CELL_INT, CELL_NULL, CELL_TEXT, R0_AUDIT, R0_CREDENTIAL, R0_DENY, R0_HEAD,
     R0_KEY, R0_METERING, R0_REVISION, R0_ROW, R0_SUMMARY, R0_USAGE,
 };

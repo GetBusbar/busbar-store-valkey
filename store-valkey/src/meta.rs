@@ -13,7 +13,7 @@
 //! removed (`v4/common.lua`). Format 1 is the same dataset before the index: `connect.lua` upgrades it to 2 at
 //! open, once. Both decode, so the upgrade is reached; only format 2 is served.
 
-use busbar_plugin_abi::store::{InfoRec, DUR_EPHEMERAL, DUR_LOCAL, DUR_QUORUM};
+use busbar_plugin_sdk::store::{InfoRec, DUR_EPHEMERAL, DUR_LOCAL, DUR_QUORUM};
 
 /// STORE-TRANSACTIONS r39 §2.6: every store writes physical format 3 (the slot era with epoch rows). Formats 1
 /// (receipt era) and 2 (slot era without epoch rows) are refused at open.
