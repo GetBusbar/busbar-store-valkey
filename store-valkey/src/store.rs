@@ -318,6 +318,14 @@ fn remember(known: &mut BTreeSet<u64>, id: u64, clean: bool) {
 }
 
 impl ValkeyStore {
+    /// One commit of the encoded `args`: dial, run, give the connection back.
+    async fn commit_with(&self, mut args: Args) -> Result<Reply, Fail> {
+        let mut c = self.conn().await?;
+        let out = self.commit_on(&mut c, &mut args).await;
+        self.finish(c).await;
+        out
+    }
+
     /// One ready connection for one op.
     async fn conn(&self) -> Result<Conn, Fail> {
         dial(&self.target, &self.ready, self.budget).await
@@ -810,11 +818,8 @@ impl Store for ValkeyStore {
     }
 
     async fn commit(&self, h: &'static Host, cand: ChainBytes) -> Result<Reply, Fail> {
-        let mut args = cand.with(|bytes| self.commit_request(h, bytes))?;
-        let mut c = self.conn().await?;
-        let out = self.commit_on(&mut c, &mut args).await;
-        self.finish(c).await;
-        out
+        let args = cand.with(|bytes| self.commit_request(h, bytes))?;
+        self.commit_with(args).await
     }
 
     async fn clock(&self, _h: &'static Host, dataset: ChainBytes) -> Result<Reply, Fail> {

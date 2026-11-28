@@ -2330,3 +2330,24 @@ fn a_commit_cut_at_its_native_write_leaves_all_of_it_or_none() {
         );
     }
 }
+
+/// A commit whose encoding failed is refused before the connection is asked for (as `eval` does): nothing listens
+/// on the target's port, so a dial would answer unavailable, not the refusal.
+#[test]
+fn a_commit_whose_encoding_failed_is_refused_without_a_dial() {
+    let store = store(1, 64 << 20);
+    let mut args = Args::new();
+    args.bulk(b"canary");
+    // A bulk string opened inside another is refused: the encoding failed.
+    args.open(3);
+    args.open(1);
+    assert!(args.check().is_err());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let err = runtime
+        .block_on(store.commit_with(args))
+        .expect_err("a failed encoding is refused");
+    assert_eq!(err.code(), failed::F_LIMIT, "refused, not dialled");
+}
