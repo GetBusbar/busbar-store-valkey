@@ -17,7 +17,7 @@ workspace = true
 # which exports the same header as `busbar_plugin` (`export!`).
 crate-type = ["rlib"]
 
-# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk (the MIN-3 SDK) and nothing else;
+# DEPENDENCY POLICY. A plugin's busbar closure is busbar-plugin-sdk and nothing else;
 # third-party crates come from the workspace table (`{ workspace = true }`).
 [dependencies]
 busbar-plugin-sdk = { workspace = true }
@@ -38,6 +38,8 @@ hex = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+# The canary allocation watch (`ffi::test_watch`) the wipe tests install as the test allocator.
+busbar-plugin-sdk = { workspace = true, features = ["test-support"] }
 jsonschema = { workspace = true }
 # The URL parser the store replaced (the upstream driver's), kept to prove the hand split reads as it did.
 url = { workspace = true }

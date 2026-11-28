@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Cases for `busbar-plugin-conformance` (format busbar.conformance.cases/1), run in CI against the built
 # `busbar-store-valkey-plugin` image (kind store) with the `valkey` service of testing/services listening on
-# 127.0.0.1:6379. They replace the former busbar-plugin-test conformance.rs.
+# 127.0.0.1:6379.
 format = "busbar.conformance.cases/1"
 kind = "store"
 

@@ -559,6 +559,22 @@ impl ValkeyStore {
         Ok(())
     }
 
+    /// One commit on `c`: the one `EVALSHA` of `commit.lua`, between the two crash-cut points (before it, after it;
+    /// only tests arm them).
+    async fn commit_on(&self, c: &mut Conn, args: &mut Args) -> Result<Reply, Fail> {
+        args.check().map_err(|e| fault(&e, "commit"))?;
+        let mut cut = Cut::take(self.info.dataset);
+        cut.at()?;
+        let mut reply = Reply::new();
+        run_script(c, &EVAL_COMMIT, args, |rows| {
+            self.commit_answer(rows, &mut reply)
+        })
+        .await
+        .map_err(|e| fault(&e, "commit"))??;
+        cut.at()?;
+        Ok(reply)
+    }
+
     /// Run one script on a fresh connection and give the connection back. An encoding that failed is refused
     /// here, before the connection is asked for.
     async fn eval<R>(
@@ -795,12 +811,10 @@ impl Store for ValkeyStore {
 
     async fn commit(&self, h: &'static Host, cand: ChainBytes) -> Result<Reply, Fail> {
         let mut args = cand.with(|bytes| self.commit_request(h, bytes))?;
-        let mut reply = Reply::new();
-        self.eval(&EVAL_COMMIT, &mut args, "commit", |rows| {
-            self.commit_answer(rows, &mut reply)
-        })
-        .await?;
-        Ok(reply)
+        let mut c = self.conn().await?;
+        let out = self.commit_on(&mut c, &mut args).await;
+        self.finish(c).await;
+        out
     }
 
     async fn clock(&self, _h: &'static Host, dataset: ChainBytes) -> Result<Reply, Fail> {

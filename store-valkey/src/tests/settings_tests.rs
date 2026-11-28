@@ -434,3 +434,41 @@ fn every_1_5_x_bag_settles_to_a_budget_the_floor_opens() {
         assert_eq!(canonical(&settled)["input_budget"], 67_108_864, "{json}");
     }
 }
+
+/// DES-store-zeroizing-residual F-1 (busbar#463): the URL password leaves no copy in memory once
+/// the settled bag drops: not in the bag's JSON reading (an escaped URL included), not in the URL's
+/// parsing, not in the canonical bag a 1.5.5 one is converted to. The scanner's own positive control
+/// (an unwiped copy is seen) runs first, so a clean result means something.
+#[test]
+fn the_url_password_leaves_no_copy_after_settle() {
+    use crate::{CANARY, WATCH};
+    let control = WATCH.armed_here(CANARY, || drop(std::hint::black_box(CANARY.to_vec())));
+    assert_eq!(
+        control.blocks_containing_canary, 1,
+        "the watch sees an unwiped copy"
+    );
+    let bags: [(&[u8], &[u8]); 2] = [
+        (
+            br#"{"url":"redis://u:"#,
+            br#"@cache.internal:6379/0","durability":"local","input_budget":4096}"#,
+        ),
+        (
+            br#"{"connect_timeout_ms":250,"url":"rediss:\/\/u:"#,
+            br#"@cache.internal:6380\/0","license_key":"x"}"#,
+        ),
+    ];
+    for (head, tail) in bags {
+        let freed = WATCH.armed_here(CANARY, || {
+            let mut bag = busbar_plugin_sdk::secure::SecureVec::new();
+            bag.extend_from_slice(head);
+            bag.extend_from_slice(CANARY);
+            bag.extend_from_slice(tail);
+            let s = settle(&bag).expect("the bag settles");
+            assert!(s.target.auth.is_some());
+        });
+        assert_eq!(
+            freed.blocks_containing_canary, 0,
+            "valkey settings URL password"
+        );
+    }
+}

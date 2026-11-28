@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE VALKEY STORE for busbar's `kind: store` plugin family, on the MIN-3 SDK (`busbar-plugin-sdk`): neutral
+//! THE VALKEY STORE for busbar's `kind: store` plugin family: neutral
 //! read, scan and commit primitives over a Valkey server the host dials. This crate is the LOGIC and its header
 //! ([`PLUGIN`], from `plugin!`); the dropped-in `cdylib` is the sibling `busbar-store-valkey-plugin` crate, which
 //! exports the same header as `busbar_plugin` (`export!`).
@@ -68,6 +68,27 @@ mod door;
 pub use door::PLUGIN;
 pub use store::ValkeyStore;
 
+/// The crash cuts the native conformance subject arms, per dataset (tests only; see `store::Cut`).
+#[cfg(test)]
+pub(crate) mod cut {
+    use std::sync::{Mutex, PoisonError};
+
+    static ARMED: Mutex<Vec<([u8; 16], usize)>> = Mutex::new(Vec::new());
+
+    /// Arms `dataset`'s next commit to be cut after `writes` of its native writes.
+    pub(crate) fn arm(dataset: [u8; 16], writes: usize) {
+        let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+        armed.retain(|(at, _)| *at != dataset);
+        armed.push((dataset, writes));
+    }
+
+    pub(crate) fn take(dataset: [u8; 16]) -> Option<usize> {
+        let mut armed = ARMED.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = armed.iter().position(|(at, _)| *at == dataset)?;
+        Some(armed.swap_remove(at).1)
+    }
+}
+
 /// The store's package name: the name its stamp and its signed tarball carry.
 pub const NAME: &str = "busbar-store-valkey";
 
@@ -88,3 +109,14 @@ impl std::fmt::Display for Hex<'_> {
         Ok(())
     }
 }
+
+/// The canary allocation watch (the SDK's, feature `test-support`) is this test binary's allocator: the wipe tests
+/// (`busbar#463`) arm it around code that holds a password and read what each freed block still held.
+#[cfg(test)]
+#[global_allocator]
+pub(crate) static WATCH: busbar_plugin_sdk::ffi::test_watch::Watch =
+    busbar_plugin_sdk::ffi::test_watch::Watch::new();
+
+/// A password-shaped canary the wipe tests plant in a wiping buffer and look for in freed blocks.
+#[cfg(test)]
+pub(crate) const CANARY: &[u8] = b"Zk9canaryPassword0123456789abcdef";

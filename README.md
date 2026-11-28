@@ -78,7 +78,7 @@ store is refused; run a build of that version or later.
 
 The server must run `maxmemory-policy noeviction`; `open` refuses to start otherwise.
 
-It is a `cdylib` that implements busbar's MIN-3 store kind (`busbar_plugin_abi::Store`: `read`, `scan`,
+It is a `cdylib` that implements busbar's store kind (`busbar_plugin_sdk::Store`: `read`, `scan`,
 `commit`, `clock` and `info`, plus `Open`) and is loaded in-process by busbar — `dlopen`'d, not spawned as a
 separate process. The logic crate states the store's header (`plugin!`, `busbar_store_valkey::PLUGIN`); the cdylib
 exports it (`export!`), and a busbar build can LINK `&PLUGIN` as a row. Both run the same code.
@@ -219,7 +219,7 @@ through a scripted server.
 [`testing/conformance/cases.toml`](testing/conformance/cases.toml) is run in CI by `busbar-plugin-conformance`
 against the built image (store and migration suites) over the `valkey` service of `testing/services`. Host connection pooling, TLS and
 full engine boot are covered by the host SDK and QA rather than this repository's old kernel
-e2e tests. See [ASSERTION-MIGRATION.md](ASSERTION-MIGRATION.md) for the MIN-3 test ledger.
+e2e tests.
 
 ## License
 

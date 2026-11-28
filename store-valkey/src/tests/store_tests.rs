@@ -2295,3 +2295,37 @@ fn a_range_deletes_a_key_deleted_then_put_earlier_in_the_same_commit() {
     let (_, rows, _) = page(&live.scan(&scan_request(NS, b"ab", None, 10, None, false)));
     assert!(rows.is_empty());
 }
+
+/// M17's crash case on the commit path itself: one commit is one `EVALSHA` of `commit.lua`, which judges, stages
+/// and type-checks before its first write and runs to its end on the server's one thread, so the script is the
+/// store's one native write. The cut points are before it (nothing sent) and after it (all applied, the answer
+/// lost); an uncut commit applies whole. Every cut leaves all of the candidate or none of it.
+#[test]
+fn a_commit_cut_at_its_native_write_leaves_all_of_it_or_none() {
+    let mut live = initialized(Server::durable());
+    // (cut points allowed, the commit answers, the candidate landed)
+    for (cut, answers, landed) in [(0usize, false, false), (1, false, true), (2, true, true)] {
+        let keys: Vec<String> = (0..3).map(|i| format!("c/{cut}/{i}")).collect();
+        let cand = keys.iter().fold(Cand::new(0, cut as u64 + 1), |c, k| {
+            c.put(NS, k.as_bytes(), b"v")
+        });
+        let bytes = cand.encode();
+        let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+        let mut args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+        crate::cut::arm(DATASET, cut);
+        let store = &live.store;
+        let done = on_native(live.server.port, async |c| {
+            store.commit_on(c, &mut args).await
+        });
+        assert_eq!(done.is_ok(), answers, "cut {cut}: answered only when uncut");
+        let present = keys
+            .iter()
+            .filter(|k| live.raw(NS, k.as_bytes()).is_some())
+            .count();
+        assert_eq!(
+            present,
+            if landed { keys.len() } else { 0 },
+            "cut {cut}: all of the candidate or none of it, never a part"
+        );
+    }
+}
