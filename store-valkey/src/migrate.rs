@@ -490,10 +490,11 @@ pub(crate) fn form(row: &[u8]) -> Form {
     }
 }
 
-/// What the data step needs of the open.
+type Sha256Fn = dyn Fn(&[u8]) -> Result<[u8; 32], String> + Sync;
+
 /// The host's one-shot SHA-256 over a byte string: core performs it, the plugin holds no hash code of its own.
 #[derive(Clone, Copy)]
-pub(crate) struct HostSha<'a>(pub(crate) &'a (dyn Fn(&[u8]) -> Result<[u8; 32], String> + Sync));
+pub(crate) struct HostSha<'a>(pub(crate) &'a Sha256Fn);
 
 impl std::fmt::Debug for HostSha<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
