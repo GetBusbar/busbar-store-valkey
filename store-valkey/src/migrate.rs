@@ -28,8 +28,8 @@ use crate::fit::{config_get, server_fit, Fail, Server, Unfit};
 use crate::meta::{self as metadata, PHYSICAL_VERSION};
 use crate::resp::Value;
 use crate::Hex;
-use busbar_plugin_sdk::kinds::store::plumbing::{RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION};
 use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::store::plumbing::{RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroize;
 

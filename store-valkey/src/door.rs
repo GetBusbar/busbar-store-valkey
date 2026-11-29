@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE OPEN SIDE of the store kind (`busbar_plugin_sdk::Open`): `check`, `describe` and `open`, which is the
+//! THE OPEN SIDE of the store kind (`busbar_plugin_sdk::typed::Plugin`): `check`, `describe` and `open`, which is the
 //! store's own upgrade (round 31): settings conversion (`settings`), then the 1.5.5 keyspace conversion over the
 //! same connection (`migrate`, behind the recoverable gate `h.migrate_admit`), then the bind to the dataset the
 //! marker names (`connect.lua`). It runs once per load path, never per op, so this module carries no request-path
@@ -19,21 +19,20 @@ use crate::store::{
 use crate::target::Target;
 use crate::Hex;
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
-use busbar_plugin_sdk::host::{Digest, Hash, Host, HostExt};
-use busbar_plugin_sdk::kinds::store::plumbing::{RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION};
-use busbar_plugin_sdk::need::ChainBytes;
-use busbar_plugin_sdk::need::{egress, need_flag};
-use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_sdk::records::{endpoint_purpose, settled, Full, Out};
-use busbar_plugin_sdk::store as wire;
-use busbar_plugin_sdk::store::HostExt as _;
+use busbar_plugin_sdk::host::{level, Digest, Hash, HostExt};
+use busbar_plugin_sdk::need::need_flag;
+use busbar_plugin_sdk::typed::store::plumbing::{RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION};
+use busbar_plugin_sdk::typed::store::{self as wire, migrate_admit};
+use busbar_plugin_sdk::typed::{
+    egress, endpoint_purpose, Ctx, Describe, Endpoints, Full, Plugin, Settled as Answer,
+};
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 /// 16 random bytes that are not all zero (a zero identity reads as absent).
-fn identity(h: &Host) -> Result<[u8; 16], Fail> {
+fn identity(cx: Ctx<'_>) -> Result<[u8; 16], Fail> {
     loop {
-        let id = h.random::<16>()?;
+        let id = cx.services().random::<16>()?;
         if id != [0; 16] {
             return Ok(id);
         }
@@ -54,62 +53,70 @@ fn refusal(r: &Refusal) -> Fail {
     }
 }
 
-impl Open for ValkeyStore {
-    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
+impl Plugin for ValkeyStore {
+    const SCHEMA: &'static str = settings::SCHEMA;
+
+    /// The settings conversion and the identities a fresh dataset would take: no I/O. `opened` dials.
+    fn open(cx: Ctx<'static>, settings: &[u8]) -> Result<Self, Fail> {
         let Settled {
             target,
             budget,
             canonical,
             core_cfg,
             removed,
-        } = config.with(settings::settle)?;
+        } = settings::settle(settings)?;
         settings::budget_floor(budget)?;
         for line in &removed {
-            h.log(busbar_plugin_sdk::host::level::WARN, line);
+            cx.services().log(level::WARN, line);
         }
         let proposed = wire::InfoRec {
-            dataset: identity(h)?,
-            atomic_domain: identity(h)?,
-            clock_authority: identity(h)?,
+            dataset: identity(cx)?,
+            atomic_domain: identity(cx)?,
+            clock_authority: identity(cx)?,
             physical_version: PHYSICAL_VERSION,
             durability: wire::DUR_EPHEMERAL,
         };
-        let ready = Mutex::new(BTreeSet::new());
-        let mut c = dial(&target, &ready, budget).await?;
-        let opened = Self::upgrade(h, &mut c, &target, &proposed).await;
-        let store = match opened {
-            Ok((info, marker)) => Ok(ValkeyStore {
-                target,
-                budget,
-                info,
-                marker,
-                canonical,
-                core_cfg,
-                ready,
-            }),
-            Err(e) => Err(e),
-        };
-        if let Ok(store) = &store {
-            store.finish(c).await;
-        } else {
-            c.wire().discard();
-            c.into_wire().close().await;
-        }
-        store
+        Ok(ValkeyStore {
+            target,
+            budget,
+            info: proposed,
+            marker: [0; meta::ENCODED_SIZE],
+            canonical,
+            core_cfg,
+            ready: Mutex::new(BTreeSet::new()),
+        })
     }
 
-    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
+    /// The store's own upgrade over one connection, then the bind to the dataset its marker names.
+    async fn opened(mut self, cx: Ctx<'static>) -> Result<Self, Fail> {
+        let mut c = dial(cx, &self.target, &self.ready, self.budget).await?;
+        match Self::upgrade(cx, &mut c, &self.target, &self.info).await {
+            Ok((info, marker)) => {
+                self.info = info;
+                self.marker = marker;
+                self.finish(c).await;
+                Ok(self)
+            }
+            Err(e) => {
+                c.wire().discard();
+                c.into_wire().close().await;
+                Err(e)
+            }
+        }
+    }
+
+    fn settled(&self, out: &mut Answer<'_, '_>) -> Result<(), Full> {
         if let Some(bag) = &self.canonical {
-            settled::config(w, bag)?;
+            out.config(bag)?;
             for (section, name, value) in &self.core_cfg {
-                settled::core_cfg(w, *section, name, value)?;
+                out.core(*section, name, value)?;
             }
         }
         Ok(())
     }
 
-    fn check(_h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        let settled = settings::settle(config)?;
+    fn check(_cx: Ctx<'static>, settings: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+        let settled = settings::settle(settings)?;
         // k1: the same floor `open` runs, so `--validate` refuses the budget `open` refuses.
         settings::budget_floor(settled.budget)?;
         let tls = tls_of(&settled.target);
@@ -118,17 +125,15 @@ impl Open for ValkeyStore {
     }
 
     fn describe(d: &mut Describe<'_>) {
-        // `FB_ATOMIC_COMMIT` (M17): one commit is one EVALSHA of `v4/commit.lua` on the one non-cluster master
-        // (`server_fit` refuses a cluster and a replica at open): a script runs without interleaving, judges the slot
-        // row, every fence, the guard and every predicate before its first write, checks every publication command
-        // (ACL and index types) before the first write, then publishes the slot row and the effects; the AOF the fit
-        // requires (`appendfsync always`) logs the script's writes as one transaction. `max_out` is also the
-        // per-instance commit bound core sizes a commit by (12b; 16 MiB, above the 256 KiB floor).
-        // Row 17: `/url` is the one position whose operator-written value names the host this instance dials
-        // (`redis://`, `rediss://`, `valkey://`, `valkeys://`: its port or the scheme default 6379).
-        d.facts(wire::FB_ATOMIC_COMMIT)
-            .schema(settings::SCHEMA)
-            .ref_path("/url")
+        // `FB_ATOMIC_COMMIT` (M17, the store's ATOMIC_COMMIT): one commit is one EVALSHA of `v4/commit.lua` on the
+        // one non-cluster master (`server_fit` refuses a cluster and a replica at open): a script runs without
+        // interleaving, judges the slot row, every fence, the guard and every predicate before its first write,
+        // checks every publication command (ACL and index types) before the first write, then publishes the slot
+        // row and the effects; the AOF the fit requires (`appendfsync always`) logs the script's writes as one
+        // transaction. `max_out` is also the per-instance commit bound core sizes a commit by (12b; 16 MiB, above
+        // the 256 KiB floor). Row 17: `/url` is the one position whose operator-written value names the host this
+        // instance dials (`redis://`, `rediss://`, `valkey://`, `valkeys://`: its port or the scheme default 6379).
+        d.ref_path("/url")
             .endpoint_path(endpoint_purpose::FETCH, "/url")
             .max_out(OUT_MAX);
     }
@@ -147,7 +152,7 @@ pub(crate) fn tls_of(target: &crate::target::Target) -> u32 {
 impl ValkeyStore {
     /// The store's own upgrade, then the bind (module doc): the dataset's facts and the marker's exact bytes.
     async fn upgrade(
-        h: &'static Host,
+        cx: Ctx<'static>,
         c: &mut Conn,
         target: &Target,
         proposed: &wire::InfoRec,
@@ -160,16 +165,16 @@ impl ValkeyStore {
             db: target.db,
             meta: marker.to_vec(),
             import: format!("{}r:{}:", Prefix(proposed.dataset), Hex(&wire::IMPORT_NS)),
-            token: identity(h)?,
-            sha256: migrate::HostSha(&|bytes| host_sha256(h, bytes)),
+            token: identity(cx)?,
+            sha256: migrate::HostSha(&|bytes| host_sha256(cx, bytes)),
         };
-        let mut gate = |n: u64| h.migrate_admit(n).map_err(|fail| fail.text().to_owned());
+        let mut gate = |n: u64| migrate_admit(cx, n).map_err(|fail| fail.text().to_owned());
         let (_, report) = migrate::run(c, &plan, &mut gate)
             .await
             .map_err(|r| refusal(&r))?;
         if let Some(report) = report {
             for line in report.lines() {
-                h.log(busbar_plugin_sdk::host::level::INFO, &line);
+                cx.services().log(level::INFO, &line);
             }
         }
         server_fit(c, true).await.map_err(|unfit| match unfit {
@@ -232,12 +237,13 @@ impl ValkeyStore {
     }
 }
 
-busbar_plugin_sdk::plugin!(Store, ValkeyStore, former_names: "valkey,busbar-store-valkey-plugin");
+busbar_plugin_sdk::typed_plugin!(Store, ValkeyStore, former_names: "valkey,busbar-store-valkey-plugin");
 
 /// The host's SHA-256 of `bytes` (core performs it; this plugin has no hash code of its own).
-fn host_sha256(h: &Host, bytes: &[u8]) -> Result<[u8; 32], String> {
+fn host_sha256(cx: Ctx<'_>, bytes: &[u8]) -> Result<[u8; 32], String> {
     let mut digest = Digest::empty();
-    h.digest_into(Hash::Sha256, bytes, &mut digest)
+    cx.services()
+        .digest_into(Hash::Sha256, bytes, &mut digest)
         .map_err(|fail| Fail::from(fail).text().to_owned())?;
     <[u8; 32]>::try_from(digest.as_slice())
         .map_err(|_| "the host's SHA-256 is not 32 bytes".to_owned())

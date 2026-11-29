@@ -19,8 +19,8 @@ use std::collections::BTreeMap;
 
 use crate::target::{parse_target, Target};
 use busbar_plugin_sdk::fail::{refused, Fail};
-use busbar_plugin_sdk::records::core_cfg;
 use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::CoreSection;
 
 /// The JSON Schema of the settings bag: every shape `open` accepts (round 31).
 pub(crate) const SCHEMA: &str = include_str!("v4/settings.schema.json");
@@ -41,7 +41,7 @@ pub(crate) struct Settled {
     /// It carries the URL (and its password), so it is wiped when dropped.
     pub(crate) canonical: Option<SecureVec>,
     /// The core config fragments the older bag held: (section, name, value JSON).
-    pub(crate) core_cfg: Vec<(u32, &'static str, Vec<u8>)>,
+    pub(crate) core_cfg: Vec<(CoreSection, &'static str, Vec<u8>)>,
     /// One line per converted or dropped key (its name, never its value).
     pub(crate) removed: Vec<String>,
 }
@@ -552,7 +552,7 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
                 removed
                     .push("moved settings.connect_timeout_ms to this instance's limits".to_owned());
                 core.push((
-                    core_cfg::LIMITS,
+                    CoreSection::Limits,
                     "",
                     format!("{{\"connect_timeout_ms\":{ms}}}").into_bytes(),
                 ));

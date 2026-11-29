@@ -48,7 +48,7 @@ fn a_connect_timeout_leaves_the_bag_for_core_limits() {
     assert_eq!(
         s.core_cfg,
         vec![(
-            core_cfg::LIMITS,
+            CoreSection::Limits,
             "",
             br#"{"connect_timeout_ms":250}"#.to_vec()
         )]

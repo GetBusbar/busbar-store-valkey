@@ -10,6 +10,10 @@
 use super::*;
 use crate::meta::PHYSICAL_VERSION;
 use busbar_plugin_sdk::fail::refused as codes;
+#[allow(unused_imports)]
+use busbar_plugin_sdk::records::{Out, Rec, RecErr, Records, Reply, Writer};
+#[allow(unused_imports)]
+use busbar_plugin_sdk::store as wire;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -203,31 +207,33 @@ fn on_native<R>(port: u16, f: impl AsyncFnOnce(&mut Conn) -> R) -> R {
 
 impl Live {
     fn read(&self, request: &Reply) -> Reply {
-        let (mut args, count) = self.store.read_args(request.as_bytes()).unwrap();
+        let (mut args, count) = self.store.read_args_bytes(request.as_bytes()).unwrap();
         let rows = self.run(&EVAL_READ, &mut args);
         let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
         let mut out = Reply::new();
-        self.store.read_answer(&rows, count, &mut out).unwrap();
+        self.store
+            .read_answer_bytes(&rows, count, &mut out)
+            .unwrap();
         out
     }
 
     fn scan(&self, request: &Reply) -> Reply {
-        let mut args = self.store.scan_args(request.as_bytes()).unwrap();
+        let mut args = self.store.scan_args_bytes(request.as_bytes()).unwrap();
         let rows = self.run(&EVAL_SCAN, &mut args);
         let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
         let mut out = Reply::new();
-        self.store.scan_answer(&rows, &mut out).unwrap();
+        self.store.scan_answer_bytes(&rows, &mut out).unwrap();
         out
     }
 
     fn commit(&self, cand: &Cand) -> wire::Committed {
         let bytes = cand.encode();
         let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-        let mut args = self.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+        let mut args = self.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
         let rows = self.run(&EVAL_COMMIT, &mut args);
         let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
         let mut out = Reply::new();
-        self.store.commit_answer(&rows, &mut out).unwrap();
+        self.store.commit_answer_bytes(&rows, &mut out).unwrap();
         Records::new(out.as_bytes())
             .next_rec()
             .unwrap()
@@ -237,11 +243,11 @@ impl Live {
     }
 
     fn clock(&self) -> wire::ClockRec {
-        let mut args = self.store.clock_args(&DATASET).unwrap();
+        let mut args = self.store.clock_args_bytes(&DATASET).unwrap();
         let rows = self.run(&EVAL_READ, &mut args);
         let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
         let mut out = Reply::new();
-        self.store.clock_answer(&rows, &mut out).unwrap();
+        self.store.clock_answer_bytes(&rows, &mut out).unwrap();
         Records::new(out.as_bytes())
             .next_rec()
             .unwrap()
@@ -911,7 +917,7 @@ fn a_request_for_another_dataset_or_over_the_budget_is_refused_before_any_script
     };
     assert_eq!(
         server_less
-            .read_args(foreign.as_bytes())
+            .read_args_bytes(foreign.as_bytes())
             .unwrap_err()
             .code(),
         codes::R_INVALID
@@ -919,13 +925,13 @@ fn a_request_for_another_dataset_or_over_the_budget_is_refused_before_any_script
     let big = Cand::new(0, 1).put(NS, b"k", &[0; 128]).encode();
     assert_eq!(
         server_less
-            .commit_args(big.as_bytes(), &[0; 32])
+            .commit_args_bytes(big.as_bytes(), &[0; 32])
             .unwrap_err()
             .code(),
         codes::R_INVALID
     );
     assert_eq!(
-        server_less.clock_args(&[9; 16]).unwrap_err().code(),
+        server_less.clock_args_bytes(&[9; 16]).unwrap_err().code(),
         codes::R_INVALID
     );
 }
@@ -935,7 +941,7 @@ fn a_bad_slot_or_sequence_is_refused_untouched() {
     let s = store(1, 1 << 20);
     for (slot, seq) in [(0, 0), (70_000, 1), (wire::SLOT_SELF_FENCED, 1)] {
         let bytes = Cand::new(slot, seq).put(NS, b"k", b"v").encode();
-        let e = s.commit_args(bytes.as_bytes(), &[0; 32]).unwrap_err();
+        let e = s.commit_args_bytes(bytes.as_bytes(), &[0; 32]).unwrap_err();
         assert_eq!(e.code(), codes::R_INVALID, "slot {slot} seq {seq}");
     }
 }
@@ -946,7 +952,7 @@ fn a_commit_names_the_writers_slot_hash_and_a_closure_is_a_close_mutation() {
     let mut cand = Cand::new(2, 9);
     cand.closes = Some(WRITER);
     let bytes = cand.encode();
-    let args = s.commit_args(bytes.as_bytes(), &[5; 32]).unwrap();
+    let args = s.commit_args_bytes(bytes.as_bytes(), &[5; 32]).unwrap();
     let bulks = args.bulks();
     let base = Prefix(DATASET).to_string();
     assert_eq!(bulks[0], s.marker);
@@ -1378,7 +1384,7 @@ fn commit_with_acl(
 ) {
     let bytes = cand.encode();
     let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-    let mut args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+    let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
     redis::cmd("ACL")
         .arg("SETUSER")
         .arg("default")
@@ -1596,7 +1602,7 @@ fn native_memory_pressure_refuses_before_any_authoritative_write() {
     let candidate = Cand::new(1, 1).put(NS, b"k", b"after");
     let bytes = candidate.encode();
     let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-    let mut args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+    let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
     redis::cmd("CONFIG")
         .arg(&["SET", "maxmemory-policy", "noeviction", "maxmemory", "1"])
         .query::<()>(&mut live.server.conn)
@@ -1777,12 +1783,12 @@ fn concurrent_native_writers_serialize_absent_predicates() {
         candidate.predicates.push((NS, b"winner", None));
         let bytes = candidate.encode();
         let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-        let mut args = local.commit_args(bytes.as_bytes(), &fp).unwrap();
+        let mut args = local.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
         barrier.wait();
         let rows = run_at(port, &EVAL_COMMIT, &mut args).unwrap();
         let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
         let mut out = Reply::new();
-        local.commit_answer(&rows, &mut out).unwrap();
+        local.commit_answer_bytes(&rows, &mut out).unwrap();
         Records::new(out.as_bytes())
             .next_rec()
             .unwrap()
@@ -1829,7 +1835,7 @@ fn lost_native_commit_response_recovers_original_receipt_after_aof_restart() {
     let candidate = Cand::new(3, 1).put(NS, b"unknown", b"original");
     let bytes = candidate.encode();
     let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-    let mut args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+    let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let fault_port = listener.local_addr().unwrap().port();
     let server_port = live.server.port;
@@ -1938,7 +1944,7 @@ fn inconsistent_index_leaves_the_candidate_untouched() {
         }
         let bytes = cand.encode();
         let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-        let mut args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+        let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
         let answer = live.try_run(&EVAL_COMMIT, &mut args);
         assert_eq!(
             snapshot(&mut live),
@@ -2059,7 +2065,7 @@ fn lex_scan_byte_limit_is_exact_and_continuation_does_not_skip_the_next_row() {
     assert_eq!(next.as_deref(), Some(&b"pa"[..]));
     let mut args = live
         .store
-        .scan_args(bounded_scan_request(b"p", None, 10, 3).as_bytes())
+        .scan_args_bytes(bounded_scan_request(b"p", None, 10, 3).as_bytes())
         .unwrap();
     assert_eq!(live.run(&EVAL_SCAN, &mut args), vec![b"refused".to_vec()]);
 }
@@ -2157,7 +2163,7 @@ fn read_and_scan_reply_budgets_accept_exact_frames_and_reject_one_byte_short() {
     let (_, got) = values(&live.read(&read));
     assert_eq!(got, vec![Some(value.to_vec()); 3]);
     live.store.budget -= 1;
-    let (mut args, _) = live.store.read_args(read.as_bytes()).unwrap();
+    let (mut args, _) = live.store.read_args_bytes(read.as_bytes()).unwrap();
     let err = live.try_run(&EVAL_READ, &mut args).unwrap_err();
     assert!(err.mentions("V4_REPLY_BUDGET"));
     assert_eq!(fault(&err, "read").code(), failed::F_LIMIT);
@@ -2202,7 +2208,7 @@ fn read_and_scan_reply_budgets_accept_exact_frames_and_reject_one_byte_short() {
 
     // The early payload bound also refuses before retaining a third ordinary row; a scan pages there.
     live.store.budget = 300;
-    let (mut args, _) = live.store.read_args(read.as_bytes()).unwrap();
+    let (mut args, _) = live.store.read_args_bytes(read.as_bytes()).unwrap();
     assert!(live
         .try_run(&EVAL_READ, &mut args)
         .unwrap_err()
@@ -2215,7 +2221,7 @@ fn read_and_scan_reply_budgets_accept_exact_frames_and_reject_one_byte_short() {
     live.store.budget = 157;
     let mut args = live
         .store
-        .scan_args(bounded_scan_request(b"p", None, 1, 1024).as_bytes())
+        .scan_args_bytes(bounded_scan_request(b"p", None, 1, 1024).as_bytes())
         .unwrap();
     let err = live.try_run(&EVAL_SCAN, &mut args).unwrap_err();
     assert!(err.mentions("V4_REPLY_BUDGET"));
@@ -2312,7 +2318,7 @@ fn a_commit_cut_at_its_native_write_leaves_all_of_it_or_none() {
         });
         let bytes = cand.encode();
         let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-        let mut args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+        let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
         crate::cut::arm(DATASET, cut);
         let store = &live.store;
         let done = on_native(live.server.port, async |c| {
@@ -2346,7 +2352,23 @@ fn a_commit_whose_encoding_failed_is_refused_without_a_dial() {
         .enable_all()
         .build()
         .unwrap();
-    let Err(err) = runtime.block_on(store.commit_with(args)) else {
+    // A host with no services: the refusal comes before any host call.
+    static HOST: busbar_plugin_sdk::host::Host = busbar_plugin_sdk::host::Host::new(
+        0,
+        busbar_plugin_sdk::ffi::HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    let cx = busbar_plugin_sdk::typed::Ctx::new(&HOST);
+    let Err(err) = runtime.block_on(store.commit_with(cx, args)) else {
         panic!("a failed encoding is refused");
     };
     assert_eq!(err.code(), failed::F_LIMIT, "refused, not dialled");
