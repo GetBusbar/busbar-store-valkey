@@ -28,5 +28,9 @@ dropped-in = []
 busbar-store-valkey = { path = "../store-valkey" }
 busbar-plugin-sdk = { workspace = true }
 
+[dev-dependencies]
+# The wire golden recorder (tests/golden) drives the linked image through its real entries over the host side.
+busbar-store-valkey = { path = "../store-valkey", features = ["golden"] }
+
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_PLUGIN_CDYLIB"]

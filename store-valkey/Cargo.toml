@@ -35,6 +35,11 @@ zeroize = { workspace = true }
 # Lower-case hex of binary key components.
 hex = { workspace = true }
 
+[features]
+# Test-only (workspace.metadata.busbar test-only-features): the plugin crate's wire golden recorder drives
+# this image over the SDK's host side.
+golden = ["busbar-plugin-sdk/host"]
+
 [dev-dependencies]
 # The tests stand in for the host's SHA-256 (production code calls the host, never a hash crate of its own).
 sha2 = { workspace = true }
