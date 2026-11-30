@@ -5,10 +5,10 @@
 //! needs only when something already went wrong, written out of line.
 
 /// A server error line as refusal text, owned by the error that carries it: each invalid UTF-8 sequence becomes
-/// one U+FFFD, exactly as `String::from_utf8_lossy` replaces it. No loop here: the replacement is the std one.
+/// one U+FFFD, exactly as `String::from_utf8_lossy` replaces it. Refusal text by format!, with the std replacement and no loop.
 #[cold]
 pub(crate) fn lossy_line(text: &[u8]) -> String {
-    String::from_utf8_lossy(text).into_owned()
+    format!("{}", String::from_utf8_lossy(text))
 }
 
 /// A FAILED F_UNAVAILABLE answer naming the op and why: the connection or the script did not answer, so the
