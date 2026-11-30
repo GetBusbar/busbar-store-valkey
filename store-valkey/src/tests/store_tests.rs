@@ -10,9 +10,7 @@
 use super::*;
 use crate::meta::PHYSICAL_VERSION;
 use busbar_plugin_sdk::fail::refused as codes;
-#[allow(unused_imports)]
-use busbar_plugin_sdk::records::{Out, Rec, RecErr, Records, Reply, Writer};
-#[allow(unused_imports)]
+use busbar_plugin_sdk::records::{Records, Reply, Writer};
 use busbar_plugin_sdk::store as wire;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
