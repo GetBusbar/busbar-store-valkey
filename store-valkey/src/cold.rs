@@ -4,15 +4,11 @@
 //! THE COLD SIBLING of the request-path modules (`resp`, `store`): failure text the request path
 //! needs only when something already went wrong, written out of line.
 
-/// One chunk of a server error line as refusal text: the valid run is kept, and an invalid run becomes one
-/// U+FFFD, exactly as `String::from_utf8_lossy` replaces it. The request path owns the walk over the line's
-/// chunks; this cold part only appends one.
+/// A server error line as refusal text, owned by the error that carries it: each invalid UTF-8 sequence becomes
+/// one U+FFFD, exactly as `String::from_utf8_lossy` replaces it. No loop here: the replacement is the std one.
 #[cold]
-pub(crate) fn lossy_chunk(out: &mut String, valid: &str, invalid: bool) {
-    out.push_str(valid);
-    if invalid {
-        out.push(char::REPLACEMENT_CHARACTER);
-    }
+pub(crate) fn lossy_line(text: &[u8]) -> String {
+    String::from_utf8_lossy(text).into_owned()
 }
 
 /// A FAILED F_UNAVAILABLE answer naming the op and why: the connection or the script did not answer, so the
