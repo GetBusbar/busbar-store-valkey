@@ -158,6 +158,7 @@ impl ValkeyStore {
         proposed: &wire::InfoRec,
     ) -> Result<(wire::InfoRec, [u8; meta::ENCODED_SIZE]), Fail> {
         let marker = meta::persisted(proposed).ok_or_else(corrupt)?;
+        let sha256 = move |bytes: &[u8]| host_sha256(cx, bytes);
         // Always `local`: the store is durable only (settings refuses `ephemeral`; describe never states
         // FB_EPHEMERAL), so the 1.5.5 data step and the server fit always hold the AOF requirement.
         let plan = migrate::Plan {
@@ -166,7 +167,7 @@ impl ValkeyStore {
             meta: marker.to_vec(),
             import: format!("{}r:{}:", Prefix(proposed.dataset), Hex(&wire::IMPORT_NS)),
             token: identity(cx)?,
-            sha256: migrate::HostSha(&|bytes| host_sha256(cx, bytes)),
+            sha256: migrate::HostSha(&sha256),
         };
         let mut gate = |n: u64| migrate_admit(cx, n).map_err(|fail| fail.text().to_owned());
         let (_, report) = migrate::run(c, &plan, &mut gate)

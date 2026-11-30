@@ -14,7 +14,7 @@ fn every_cell_is_one_eight_byte_aligned_record() {
     assert_eq!(value.len() % 8, 0);
     // NULL: head 8 + CellRec 8; INT: 8 + 8 + 8; TEXT "abc": 8 + 8 + 3 padded to 8; BLOB of 9 pads to 16.
     assert_eq!(value.len(), 16 + 24 + 24 + 32);
-    assert_eq!(&value[..2], &store::tag::CELL.to_le_bytes());
+    assert_eq!(&value[..2], &store::CELL_RECORD.to_le_bytes());
     assert_eq!(&value[4..8], &8u32.to_le_bytes());
     assert_eq!(&value[8..12], &CELL_NULL.to_le_bytes());
 }
@@ -23,7 +23,7 @@ fn every_cell_is_one_eight_byte_aligned_record() {
 fn a_key_is_its_table_tag_then_its_primary_cells() {
     let key = key(table::KEY, &[Cell::Text("id")]);
     assert_eq!(key[0], table::KEY);
-    assert_eq!(&key[1..3], &store::tag::CELL.to_le_bytes());
+    assert_eq!(&key[1..3], &store::CELL_RECORD.to_le_bytes());
     assert_eq!((key.len() - 1) % 8, 0);
 }
 
