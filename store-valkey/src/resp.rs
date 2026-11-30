@@ -701,7 +701,7 @@ fn answer_in_place(buf: &[u8]) -> RedisResult<Answer<'_>> {
     match buf.first() {
         Some(b'-') => {
             let (text, _) = line(buf, 1).ok_or_else(|| bad("a reply ended early"))?;
-            Err(RedisError::server(crate::cold::lossy_line(text)))
+            Err(RedisError::server(lossy_line(text)))
         }
         Some(b'*') => {
             let (text, mut at) = line(buf, 1).ok_or_else(|| bad("a reply ended early"))?;
@@ -894,6 +894,16 @@ fn auth(password: &[u8], user: Option<&str>) -> Args {
     }
     auth.bulk(password);
     auth
+}
+
+/// A server error line as refusal text, owned by the error that carries it: each invalid UTF-8 sequence becomes
+/// one U+FFFD, exactly as `String::from_utf8_lossy` replaces it, written straight into the owned text.
+fn lossy_line(text: &[u8]) -> String {
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.utf8_chunks() {
+        crate::cold::lossy_chunk(&mut out, chunk.valid(), !chunk.invalid().is_empty());
+    }
+    out
 }
 
 #[cfg(test)]
