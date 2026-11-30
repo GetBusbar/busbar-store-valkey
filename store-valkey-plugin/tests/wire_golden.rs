@@ -24,7 +24,7 @@ const BAGS: [&[u8]; 9] = [
 fn the_wire_is_the_recorded_golden() {
     let mut wire = String::new();
     for bag in BAGS {
-        wire += &golden::store(&busbar_store_valkey::PLUGIN, bag, &[], |_| Vec::new());
+        wire += &golden::store(&busbar_store_valkey::PLUGIN, bag, |_| Vec::new());
     }
     assert!(
         wire == std::hint::black_box(include_str!("wire_golden.txt")),
