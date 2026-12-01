@@ -8,6 +8,8 @@
 
 mod golden;
 
+use busbar_plugin_sdk::need::{need_status, op};
+
 const BAGS: [&[u8]; 9] = [
     b"{}",
     br#"{"url":5}"#,
@@ -24,10 +26,34 @@ const BAGS: [&[u8]; 9] = [
 fn the_wire_is_the_recorded_golden() {
     let mut wire = String::new();
     for bag in BAGS {
-        wire += &golden::store(&busbar_store_valkey::PLUGIN, bag, |_| Vec::new());
+        let scripted = bag == BAGS[4] || bag == BAGS[8];
+        wire += &golden::store(&busbar_store_valkey::PLUGIN, bag, |need| {
+            answer(need, scripted)
+        });
     }
     assert!(
         wire == std::hint::black_box(include_str!("wire_golden.txt")),
         "the wire moved; this image answers:\n<<<GOLDEN\n{wire}GOLDEN>>>"
     );
+}
+
+/// The host's answer to one step's NEED records, in order, every one a well-formed NEED_RES. `scripted` false: the
+/// dial is refused (UNAVAILABLE), the store's own "destination unavailable" refusal. True: the dial succeeds (pooled
+/// connection id 1), every write is taken whole, every read answers one fixed RESP error line, every close is OK;
+/// the store's next steps (its upgrade and bind over that connection) then run against a server that only errors.
+fn answer(need: &[u8], scripted: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (need_op, args) in golden::needs(need) {
+        out.extend_from_slice(&match need_op {
+            op::OPEN if scripted => golden::need_res_raw(op::OPEN, 0, 1, b"", &1u64.to_le_bytes()),
+            op::OPEN => golden::need_res_raw(op::OPEN, need_status::UNAVAILABLE, 0, b"", &[]),
+            op::WRITE => golden::need_res_raw(op::WRITE, 0, args[0].len() as u64, b"", &[]),
+            op::READ => {
+                let line = b"-ERR scripted\r\n";
+                golden::need_res_raw(op::READ, 0, line.len() as u64, line, &[])
+            }
+            other => golden::need_res_raw(other, 0, 0, b"", &[]),
+        });
+    }
+    out
 }

@@ -234,3 +234,58 @@ pub fn store(
     });
     log
 }
+
+/// The NEED records of a step's answer, in order: (op, flags, b, args). Each record is its head (tag u16, reserved
+/// u16, body length u32), then `NeedRec` (op, flags u32; a, b u64; secret, trust u32; four arg lengths u32), then the
+/// args back to back; native-endian, padded to 8.
+pub fn needs(answer: &[u8]) -> Vec<(u32, [Vec<u8>; 4])> {
+    let u32_at = |b: &[u8], at: usize| u32::from_ne_bytes(b[at..at + 4].try_into().expect("u32"));
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + 8 <= answer.len() {
+        let rec_tag = u16::from_ne_bytes([answer[at], answer[at + 1]]);
+        let len = usize::try_from(u32_at(answer, at + 4)).expect("a length");
+        let body = &answer[at + 8..at + 8 + len];
+        if rec_tag == busbar_plugin_sdk::records::tag::NEED {
+            let mut args: [Vec<u8>; 4] = Default::default();
+            let mut from = 48;
+            for (i, arg) in args.iter_mut().enumerate() {
+                let n = usize::try_from(u32_at(body, 32 + 4 * i)).expect("a length");
+                *arg = body[from..from + n].to_vec();
+                from += n;
+            }
+            out.push((u32_at(body, 0), args));
+        }
+        at += 8 + len.next_multiple_of(8);
+    }
+    out
+}
+
+/// One NEED_RES record as core's need router writes it: `op`, `status`, `a`, data0, data1 (a non-OK answer carries
+/// only its status). Every field native-endian, the record padded to 8.
+pub fn need_res_raw(op: u32, status: u32, a: u64, data0: &[u8], data1: &[u8]) -> Vec<u8> {
+    let (a, data0, data1) = if status == 0 {
+        (a, data0, data1)
+    } else {
+        (0, &[][..], &[][..])
+    };
+    let mut out = Vec::new();
+    out.extend_from_slice(&busbar_plugin_sdk::records::tag::NEED_RES.to_ne_bytes());
+    out.extend_from_slice(&[0, 0]);
+    let body = u32::try_from(40 + data0.len() + data1.len()).expect("a record length");
+    out.extend_from_slice(&body.to_ne_bytes());
+    for word in [op, status] {
+        out.extend_from_slice(&word.to_ne_bytes());
+    }
+    for word in [a, 0] {
+        out.extend_from_slice(&word.to_ne_bytes());
+    }
+    for len in [data0.len(), data1.len()] {
+        out.extend_from_slice(&u32::try_from(len).expect("a length").to_ne_bytes());
+    }
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(data0);
+    out.extend_from_slice(data1);
+    out.resize(out.len().next_multiple_of(8), 0);
+    out
+}
