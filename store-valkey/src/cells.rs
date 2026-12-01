@@ -8,7 +8,7 @@
 //! Core reads them back through the ordinary `scan`; the encoding is the SDK's, spelled here because a store
 //! builds its own rows and the SDK has no store-side encoder.
 
-use busbar_plugin_abi::store::{
+use busbar_plugin_sdk::typed::store::{
     self, CELL_BLOB, CELL_INT, CELL_NULL, CELL_TEXT, R0_AUDIT, R0_CREDENTIAL, R0_DENY, R0_HEAD,
     R0_KEY, R0_METERING, R0_REVISION, R0_ROW, R0_SUMMARY, R0_USAGE,
 };
@@ -68,7 +68,7 @@ pub(crate) fn encode(cells: &[Cell<'_>], out: &mut Vec<u8>) {
             Cell::Blob(bytes) => (CELL_BLOB, bytes),
         };
         let len = 8 + tail.len();
-        out.extend_from_slice(&store::tag::CELL.to_le_bytes());
+        out.extend_from_slice(&store::CELL_RECORD.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_le_bytes());
         out.extend_from_slice(&kind.to_le_bytes());
@@ -127,7 +127,7 @@ pub(crate) fn decode(mut bytes: &[u8]) -> Result<Vec<Cell<'_>>, Malformed> {
         let reserved = u16::from_le_bytes(word(2, 2)?.try_into().map_err(|_| Malformed)?);
         let len = u32::from_le_bytes(word(4, 4)?.try_into().map_err(|_| Malformed)?);
         let len = usize::try_from(len).map_err(|_| Malformed)?;
-        if tag != store::tag::CELL || reserved != 0 || len < 8 {
+        if tag != store::CELL_RECORD || reserved != 0 || len < 8 {
             return Err(Malformed);
         }
         let padded = len.checked_add(8 + (8 - len % 8) % 8).ok_or(Malformed)?;

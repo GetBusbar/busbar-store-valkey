@@ -9,8 +9,9 @@
 //! Off the request path in the sense of the lints: the per-op modules (`resp`, `store`) carry the marker, this
 //! one is the plain byte plumbing under them.
 
-use busbar_plugin_abi::need::need::{self, NeedErr};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
+use busbar_plugin_sdk::typed::conn::Conn;
+use busbar_plugin_sdk::typed::{Ctx, NeedErr};
 use std::fmt;
 
 /// The most one READ step is asked for (the host clamps it to its own bound).
@@ -44,33 +45,13 @@ impl WireError {
         };
         Self(format!("{step}: {why}"))
     }
-
-    /// The same sentence for a step the test host's socket session failed (its `NeedErr` mirrors the SDK one).
-    #[cfg(test)]
-    pub(crate) fn host_step(step: &str, e: busbar_plugin_test::sockets::NeedErr) -> Self {
-        use busbar_plugin_test::sockets::NeedErr as H;
-        Self::step(
-            step,
-            match e {
-                H::Denied => NeedErr::Denied,
-                H::Unavailable => NeedErr::Unavailable,
-                H::Timeout => NeedErr::Timeout,
-                H::Absent => NeedErr::Absent,
-                H::Taken => NeedErr::Taken,
-                H::Limit => NeedErr::Limit,
-                H::Tls => NeedErr::Tls,
-                H::Closed => NeedErr::Closed,
-                H::Invalid => NeedErr::Invalid,
-            },
-        )
-    }
 }
 
 /// What the bytes travel over: the host's connection, or (tests only) a socket to a disposable server.
 enum Io {
-    Host(need::Conn),
+    Host(Conn, Ctx<'static>),
     #[cfg(test)]
-    Socket(busbar_plugin_test::sockets::SocketSession),
+    Socket(std::net::TcpStream),
 }
 
 /// The connection of one op: the host's `Conn` and the bytes read so far and not yet consumed. A connection the
@@ -90,9 +71,9 @@ impl fmt::Debug for Wire {
 }
 
 impl Wire {
-    pub(crate) fn new(conn: need::Conn, pooled: u64) -> Self {
+    pub(crate) fn new(cx: Ctx<'static>, conn: Conn, pooled: u64) -> Self {
         Self {
-            conn: Some(Io::Host(conn)),
+            conn: Some(Io::Host(conn, cx)),
             input: SecureVec::new(),
             clean: true,
             pooled,
@@ -101,9 +82,9 @@ impl Wire {
 
     /// A wire over a socket to a disposable server (tests only; the shipped store only ever holds the host's).
     #[cfg(test)]
-    pub(crate) fn socket(session: busbar_plugin_test::sockets::SocketSession) -> Self {
+    pub(crate) fn socket(stream: std::net::TcpStream) -> Self {
         Self {
-            conn: Some(Io::Socket(session)),
+            conn: Some(Io::Socket(stream)),
             input: SecureVec::new(),
             clean: true,
             pooled: 0,
@@ -136,14 +117,13 @@ impl Wire {
     /// Write every byte of `bytes`.
     pub(crate) async fn write_all(&mut self, bytes: &[u8]) -> Result<(), WireError> {
         match self.conn.as_mut() {
-            Some(Io::Host(conn)) => need::write(conn, bytes)
+            Some(Io::Host(conn, cx)) => cx
+                .write(conn, bytes)
                 .await
                 .map_err(|e| WireError::step("write", e)),
             #[cfg(test)]
-            Some(Io::Socket(session)) => session
-                .write_all(bytes)
-                .await
-                .map_err(|e| WireError::host_step("write", e)),
+            Some(Io::Socket(stream)) => std::io::Write::write_all(stream, bytes)
+                .map_err(|_| WireError::step("write", NeedErr::Closed)),
             None => Err(WireError("write: the connection is closed".into())),
         }
     }
@@ -152,23 +132,17 @@ impl Wire {
     pub(crate) async fn fill(&mut self) -> Result<usize, WireError> {
         let before = self.input.len();
         match self.conn.as_mut() {
-            Some(Io::Host(conn)) => {
+            Some(Io::Host(conn, cx)) => {
                 // `read_into` appends in place and wipes any block it outgrows (IF §6.3, I11).
-                need::read_into(conn, READ_MAX, &mut self.input)
+                cx.read_into(conn, READ_MAX, &mut self.input)
                     .await
                     .map_err(|e| WireError::step("read", e))?;
             }
             #[cfg(test)]
-            Some(Io::Socket(session)) => {
-                let mut chunk = SecureVec::with_capacity(4096)
-                    .map_err(|_| WireError("read: over a limit".into()))?;
-                chunk
-                    .extend(&[0; 4096])
-                    .map_err(|_| WireError("read: over a limit".into()))?;
-                let n = session
-                    .read_into(&mut chunk)
-                    .await
-                    .map_err(|e| WireError::host_step("read", e))?;
+            Some(Io::Socket(stream)) => {
+                let mut chunk = [0u8; 4096];
+                let n = std::io::Read::read(stream, &mut chunk)
+                    .map_err(|_| WireError::step("read", NeedErr::Closed))?;
                 self.input
                     .extend(&chunk[..n])
                     .map_err(|_| WireError("read: over a limit".into()))?;
@@ -192,9 +166,9 @@ impl Wire {
 
     /// Give the connection back: pooled when the op left it clean, closed otherwise.
     pub(crate) async fn close(mut self) {
-        if let Some(Io::Host(conn)) = self.conn.take() {
+        if let Some(Io::Host(conn, cx)) = self.conn.take() {
             // CLOSE never fails (IF §6.1); a failure here changes nothing for the caller.
-            let _ = need::close(conn, self.clean).await;
+            let _ = cx.close(conn, self.clean).await;
         }
     }
 }

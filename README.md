@@ -78,7 +78,7 @@ store is refused; run a build of that version or later.
 
 The server must run `maxmemory-policy noeviction`; `open` refuses to start otherwise.
 
-It is a `cdylib` that implements busbar's MIN-3 store kind (`busbar_plugin_abi::Store`: `read`, `scan`,
+It is a `cdylib` that implements busbar's store kind (`busbar_plugin_sdk::Store`: `read`, `scan`,
 `commit`, `clock` and `info`, plus `Open`) and is loaded in-process by busbar — `dlopen`'d, not spawned as a
 separate process. The logic crate states the store's header (`plugin!`, `busbar_store_valkey::PLUGIN`); the cdylib
 exports it (`export!`), and a busbar build can LINK `&PLUGIN` as a row. Both run the same code.
@@ -172,8 +172,7 @@ on `PATH`); fixtures start isolated disposable processes. Builds, linting and te
 
 `busbar-store-valkey`, the store logic (and the store's one door registration and its `linked` row,
 so a busbar build can link it), lives in this repository; `busbar-store-valkey-plugin` re-exports it
-as the droppable cdylib. The one busbar crate the logic names is `busbar-plugin-abi` (the MIN-3 SDK); the tests use
-`busbar-plugin-test` (the safe test host). Both are git dependencies on
+as the droppable cdylib. The one busbar crate the logic names is `busbar-plugin-sdk`; there is no busbar dev-dependency. It is a git dependency on
 [GetBusbar/busbar](https://github.com/GetBusbar/busbar) pinned to the rev in field 1 of
 [`.busbar-ref`](.busbar-ref); CI's `pin` job refuses a manifest that names any other rev, a retired
 busbar crate, or a sibling path.
@@ -217,12 +216,10 @@ decoders and Lua scripts. Native script tests use disposable Valkey processes an
 read stored bytes with the upstream RESP client. Migration tests exercise the 1.5.5 conversion
 through a scripted server.
 
-[`store-valkey-plugin/tests/conformance.rs`](store-valkey-plugin/tests/conformance.rs) drives
-the linked plugin header through `busbar-plugin-test` store and migration suites. Each case
-uses its own durable disposable Valkey server, with loopback connections provided by the safe
-test host. The ABI scan enforces the safe test boundary. Host connection pooling, TLS and
+[`testing/conformance/cases.toml`](testing/conformance/cases.toml) is run in CI by `busbar-plugin-conformance`
+against the built image (store and migration suites) over the `valkey` service of `testing/services`. Host connection pooling, TLS and
 full engine boot are covered by the host SDK and QA rather than this repository's old kernel
-e2e tests. See [ASSERTION-MIGRATION.md](ASSERTION-MIGRATION.md) for the MIN-3 test ledger.
+e2e tests.
 
 ## License
 

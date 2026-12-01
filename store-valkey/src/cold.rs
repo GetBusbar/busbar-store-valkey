@@ -4,10 +4,11 @@
 //! THE COLD SIBLING of the request-path modules (`resp`, `store`): failure text the request path
 //! needs only when something already went wrong, written out of line.
 
-/// A server error line as refusal text, invalid UTF-8 replaced, owned by the error that carries it.
+/// A server error line as refusal text, owned by the error that carries it: each invalid UTF-8 sequence becomes
+/// one U+FFFD, exactly as `String::from_utf8_lossy` replaces it. Refusal text by format!, with the std replacement and no loop.
 #[cold]
 pub(crate) fn lossy_line(text: &[u8]) -> String {
-    String::from_utf8_lossy(text).into_owned()
+    format!("{}", String::from_utf8_lossy(text))
 }
 
 /// A FAILED F_UNAVAILABLE answer naming the op and why: the connection or the script did not answer, so the
@@ -16,9 +17,9 @@ pub(crate) fn lossy_line(text: &[u8]) -> String {
 pub(crate) fn unavailable_in(
     op: &str,
     why: &dyn std::fmt::Display,
-) -> busbar_plugin_abi::fail::Fail {
-    busbar_plugin_abi::fail::Fail::failed_because(
-        busbar_plugin_abi::fail::failed::F_UNAVAILABLE,
+) -> busbar_plugin_sdk::fail::Fail {
+    busbar_plugin_sdk::fail::Fail::failed_because(
+        busbar_plugin_sdk::fail::failed::F_UNAVAILABLE,
         format!("valkey {op}: {why}"),
     )
 }
@@ -41,9 +42,9 @@ pub(crate) fn printable(bytes: &[u8]) -> String {
 
 /// A FAILED F_LIMIT answer naming the op and why: a reply no budget holds, the same on every retry.
 #[cold]
-pub(crate) fn limit_in(op: &str, why: &dyn std::fmt::Display) -> busbar_plugin_abi::fail::Fail {
-    busbar_plugin_abi::fail::Fail::failed_because(
-        busbar_plugin_abi::fail::failed::F_LIMIT,
+pub(crate) fn limit_in(op: &str, why: &dyn std::fmt::Display) -> busbar_plugin_sdk::fail::Fail {
+    busbar_plugin_sdk::fail::Fail::failed_because(
+        busbar_plugin_sdk::fail::failed::F_LIMIT,
         format!("valkey {op}: {why}"),
     )
 }

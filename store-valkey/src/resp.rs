@@ -11,7 +11,7 @@
 use std::fmt::{self, Write as _};
 
 use crate::wire::{Wire, WireError};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// Decimal digits and sign for the widest integer this module writes.
 const DECIMAL_CAPACITY: usize = 40;

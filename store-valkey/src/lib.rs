@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE VALKEY STORE for busbar's `kind: store` plugin family, on the MIN-3 SDK (`busbar-plugin-abi`): neutral
+//! THE VALKEY STORE for busbar's `kind: store` plugin family: neutral
 //! read, scan and commit primitives over a Valkey server the host dials. This crate is the LOGIC and its header
 //! ([`PLUGIN`], from `plugin!`); the dropped-in `cdylib` is the sibling `busbar-store-valkey-plugin` crate, which
 //! exports the same header as `busbar_plugin` (`export!`).

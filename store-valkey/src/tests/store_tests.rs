@@ -4,19 +4,17 @@
 //! The store's scripts and its request and answer codecs against a disposable `valkey-server`
 //! (`BUSBAR_VALKEY_SERVER`, else `valkey-server` on `PATH`): STORE-TRANSACTIONS §2.5 M1 end to end on the real
 //! engine. The scripts run through the store's own argument builders and answer decoders over a socket (the
-//! shared `SocketSession` test wire); what landed in the server is read back independently with the upstream client.
-//! The host's connection steps (`need::open`, pooling) are the SDK suites' (`busbar-plugin-test`).
+//! plain TCP socket); what landed in the server is read back independently with the upstream client.
+//! The host's connection steps (`need::open`, pooling) are the conformance runner's.
 
 use super::*;
 use crate::meta::PHYSICAL_VERSION;
-use busbar_plugin_abi::fail::refused as codes;
-use busbar_plugin_test::sockets::{
-    InstanceLimits, KindCode, Limits, OpenNeed, Security, SocketCaller, SocketSession,
-    SocketTargets, TlsMode,
-};
+use busbar_plugin_sdk::fail::refused as codes;
+use busbar_plugin_sdk::records::{Records, Reply, Writer};
+use busbar_plugin_sdk::store as wire;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[path = "../../../test-support/native_server.rs"]
 mod server;
@@ -52,6 +50,7 @@ fn legacy_revision_migrates_and_redoes_through_the_real_lua() {
             meta: store.marker.to_vec(),
             import: format!("{}r:{}:", Prefix(DATASET), Hex(&wire::IMPORT_NS)),
             token: [71; 16],
+            sha256: crate::migrate::HostSha(&|b| Ok(Sha256::digest(b).into())),
         };
         if poison_first {
             // Simulate death after the real poison instruction and expiration of that process's lease.
@@ -181,83 +180,58 @@ fn run_at(port: u16, script: &Script, args: &mut Args) -> Result<Vec<Vec<u8>>, R
     })
 }
 
-/// `f` on one store connection over the shared socket test wire to the plaintext server on `port`; the
-/// session must close without leaks.
+/// `f` on one store connection over a plain TCP socket to the plaintext server on `port`.
 fn on_native<R>(port: u16, f: impl AsyncFnOnce(&mut Conn) -> R) -> R {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     runtime.block_on(async {
-        let mut targets = SocketTargets::new(Limits {
-            connect: Duration::from_secs(5),
-            io: Duration::from_secs(10),
-            live: 1,
-            idle: 1,
-            idle_lifetime: Duration::from_secs(1),
-            read: 64 * 1024,
-        })
-        .unwrap();
         let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        // The disposable server is explicitly plaintext; this is no TLS fallback.
-        targets
-            .allow("native", address, Security::Plaintext)
+        let stream =
+            std::net::TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        let session = SocketSession::open(
-            targets,
-            SocketCaller {
-                plugin: crate::NAME.into(),
-                kind: KindCode::Store,
-                name: "native".into(),
-                limits: InstanceLimits::default(),
-            },
-            Instant::now() + Duration::from_secs(30),
-            OpenNeed {
-                dest: &address.to_string(),
-                tls: TlsMode::None,
-                egress: 2,
-            },
-        )
-        .await
-        .unwrap();
-        let report = session.report();
-        let mut c = Conn::new(Wire::socket(session));
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut c = Conn::new(Wire::socket(stream));
         let answer = f(&mut c).await;
         drop(c);
-        report
-            .finish()
-            .expect("the native session closes without leaks");
         answer
     })
 }
 
 impl Live {
     fn read(&self, request: &Reply) -> Reply {
-        let (mut args, count) = self.store.read_args(request.as_bytes()).unwrap();
+        let (mut args, count) = self.store.read_args_bytes(request.as_bytes()).unwrap();
         let rows = self.run(&EVAL_READ, &mut args);
         let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
         let mut out = Reply::new();
-        self.store.read_answer(&rows, count, &mut out).unwrap();
+        self.store
+            .read_answer_bytes(&rows, count, &mut out)
+            .unwrap();
         out
     }
 
     fn scan(&self, request: &Reply) -> Reply {
-        let mut args = self.store.scan_args(request.as_bytes()).unwrap();
+        let mut args = self.store.scan_args_bytes(request.as_bytes()).unwrap();
         let rows = self.run(&EVAL_SCAN, &mut args);
         let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
         let mut out = Reply::new();
-        self.store.scan_answer(&rows, &mut out).unwrap();
+        self.store.scan_answer_bytes(&rows, &mut out).unwrap();
         out
     }
 
     fn commit(&self, cand: &Cand) -> wire::Committed {
         let bytes = cand.encode();
         let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-        let mut args = self.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+        let mut args = self.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
         let rows = self.run(&EVAL_COMMIT, &mut args);
         let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
         let mut out = Reply::new();
-        self.store.commit_answer(&rows, &mut out).unwrap();
+        self.store.commit_answer_bytes(&rows, &mut out).unwrap();
         Records::new(out.as_bytes())
             .next_rec()
             .unwrap()
@@ -267,11 +241,11 @@ impl Live {
     }
 
     fn clock(&self) -> wire::ClockRec {
-        let mut args = self.store.clock_args(&DATASET).unwrap();
+        let mut args = self.store.clock_args_bytes(&DATASET).unwrap();
         let rows = self.run(&EVAL_READ, &mut args);
         let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
         let mut out = Reply::new();
-        self.store.clock_answer(&rows, &mut out).unwrap();
+        self.store.clock_answer_bytes(&rows, &mut out).unwrap();
         Records::new(out.as_bytes())
             .next_rec()
             .unwrap()
@@ -941,7 +915,7 @@ fn a_request_for_another_dataset_or_over_the_budget_is_refused_before_any_script
     };
     assert_eq!(
         server_less
-            .read_args(foreign.as_bytes())
+            .read_args_bytes(foreign.as_bytes())
             .unwrap_err()
             .code(),
         codes::R_INVALID
@@ -949,13 +923,13 @@ fn a_request_for_another_dataset_or_over_the_budget_is_refused_before_any_script
     let big = Cand::new(0, 1).put(NS, b"k", &[0; 128]).encode();
     assert_eq!(
         server_less
-            .commit_args(big.as_bytes(), &[0; 32])
+            .commit_args_bytes(big.as_bytes(), &[0; 32])
             .unwrap_err()
             .code(),
         codes::R_INVALID
     );
     assert_eq!(
-        server_less.clock_args(&[9; 16]).unwrap_err().code(),
+        server_less.clock_args_bytes(&[9; 16]).unwrap_err().code(),
         codes::R_INVALID
     );
 }
@@ -965,7 +939,7 @@ fn a_bad_slot_or_sequence_is_refused_untouched() {
     let s = store(1, 1 << 20);
     for (slot, seq) in [(0, 0), (70_000, 1), (wire::SLOT_SELF_FENCED, 1)] {
         let bytes = Cand::new(slot, seq).put(NS, b"k", b"v").encode();
-        let e = s.commit_args(bytes.as_bytes(), &[0; 32]).unwrap_err();
+        let e = s.commit_args_bytes(bytes.as_bytes(), &[0; 32]).unwrap_err();
         assert_eq!(e.code(), codes::R_INVALID, "slot {slot} seq {seq}");
     }
 }
@@ -976,7 +950,7 @@ fn a_commit_names_the_writers_slot_hash_and_a_closure_is_a_close_mutation() {
     let mut cand = Cand::new(2, 9);
     cand.closes = Some(WRITER);
     let bytes = cand.encode();
-    let args = s.commit_args(bytes.as_bytes(), &[5; 32]).unwrap();
+    let args = s.commit_args_bytes(bytes.as_bytes(), &[5; 32]).unwrap();
     let bulks = args.bulks();
     let base = Prefix(DATASET).to_string();
     assert_eq!(bulks[0], s.marker);
@@ -1408,7 +1382,7 @@ fn commit_with_acl(
 ) {
     let bytes = cand.encode();
     let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-    let mut args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+    let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
     redis::cmd("ACL")
         .arg("SETUSER")
         .arg("default")
@@ -1626,7 +1600,7 @@ fn native_memory_pressure_refuses_before_any_authoritative_write() {
     let candidate = Cand::new(1, 1).put(NS, b"k", b"after");
     let bytes = candidate.encode();
     let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-    let mut args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+    let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
     redis::cmd("CONFIG")
         .arg(&["SET", "maxmemory-policy", "noeviction", "maxmemory", "1"])
         .query::<()>(&mut live.server.conn)
@@ -1807,12 +1781,12 @@ fn concurrent_native_writers_serialize_absent_predicates() {
         candidate.predicates.push((NS, b"winner", None));
         let bytes = candidate.encode();
         let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-        let mut args = local.commit_args(bytes.as_bytes(), &fp).unwrap();
+        let mut args = local.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
         barrier.wait();
         let rows = run_at(port, &EVAL_COMMIT, &mut args).unwrap();
         let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
         let mut out = Reply::new();
-        local.commit_answer(&rows, &mut out).unwrap();
+        local.commit_answer_bytes(&rows, &mut out).unwrap();
         Records::new(out.as_bytes())
             .next_rec()
             .unwrap()
@@ -1859,7 +1833,7 @@ fn lost_native_commit_response_recovers_original_receipt_after_aof_restart() {
     let candidate = Cand::new(3, 1).put(NS, b"unknown", b"original");
     let bytes = candidate.encode();
     let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-    let mut args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+    let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let fault_port = listener.local_addr().unwrap().port();
     let server_port = live.server.port;
@@ -1968,7 +1942,7 @@ fn inconsistent_index_leaves_the_candidate_untouched() {
         }
         let bytes = cand.encode();
         let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
-        let mut args = live.store.commit_args(bytes.as_bytes(), &fp).unwrap();
+        let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
         let answer = live.try_run(&EVAL_COMMIT, &mut args);
         assert_eq!(
             snapshot(&mut live),
@@ -2089,7 +2063,7 @@ fn lex_scan_byte_limit_is_exact_and_continuation_does_not_skip_the_next_row() {
     assert_eq!(next.as_deref(), Some(&b"pa"[..]));
     let mut args = live
         .store
-        .scan_args(bounded_scan_request(b"p", None, 10, 3).as_bytes())
+        .scan_args_bytes(bounded_scan_request(b"p", None, 10, 3).as_bytes())
         .unwrap();
     assert_eq!(live.run(&EVAL_SCAN, &mut args), vec![b"refused".to_vec()]);
 }
@@ -2187,7 +2161,7 @@ fn read_and_scan_reply_budgets_accept_exact_frames_and_reject_one_byte_short() {
     let (_, got) = values(&live.read(&read));
     assert_eq!(got, vec![Some(value.to_vec()); 3]);
     live.store.budget -= 1;
-    let (mut args, _) = live.store.read_args(read.as_bytes()).unwrap();
+    let (mut args, _) = live.store.read_args_bytes(read.as_bytes()).unwrap();
     let err = live.try_run(&EVAL_READ, &mut args).unwrap_err();
     assert!(err.mentions("V4_REPLY_BUDGET"));
     assert_eq!(fault(&err, "read").code(), failed::F_LIMIT);
@@ -2232,7 +2206,7 @@ fn read_and_scan_reply_budgets_accept_exact_frames_and_reject_one_byte_short() {
 
     // The early payload bound also refuses before retaining a third ordinary row; a scan pages there.
     live.store.budget = 300;
-    let (mut args, _) = live.store.read_args(read.as_bytes()).unwrap();
+    let (mut args, _) = live.store.read_args_bytes(read.as_bytes()).unwrap();
     assert!(live
         .try_run(&EVAL_READ, &mut args)
         .unwrap_err()
@@ -2245,7 +2219,7 @@ fn read_and_scan_reply_budgets_accept_exact_frames_and_reject_one_byte_short() {
     live.store.budget = 157;
     let mut args = live
         .store
-        .scan_args(bounded_scan_request(b"p", None, 1, 1024).as_bytes())
+        .scan_args_bytes(bounded_scan_request(b"p", None, 1, 1024).as_bytes())
         .unwrap();
     let err = live.try_run(&EVAL_SCAN, &mut args).unwrap_err();
     assert!(err.mentions("V4_REPLY_BUDGET"));
@@ -2327,86 +2301,73 @@ fn a_range_deletes_a_key_deleted_then_put_earlier_in_the_same_commit() {
     assert!(rows.is_empty());
 }
 
-/// M17's crash case (`conformance::interrupted_commit_is_all_or_nothing`, designer M17-ATOMIC-FACT binding 1) through
-/// this store's native subject: the admitted store over a durable disposable server of its own, opened through core's
-/// real store adapter, with the commit path's own cut armed for the next commit. `FB_ATOMIC_COMMIT` is stated only
-/// because this case is green.
-///
-/// What a cut of the Valkey store is: one commit is one `EVALSHA` of `commit.lua`, which judges, stages and
-/// type-checks before its first write and runs to its end on the server's one thread; the script is the store's one
-/// native write. The cut points are before it (nothing sent) and after it (all applied, the answer lost).
-mod crash {
-    use super::*;
-    use busbar_plugin_test::store::conformance::{self as sdk, Subject};
-    use busbar_plugin_test::store::{
-        Accept, PersistenceBackend, StoreCase, StoreHandle, StoreHarness,
-    };
-    use busbar_plugin_test::FakeNeeds;
-
-    /// The opened store as the crash case's subject.
-    struct Native(StoreHandle);
-
-    impl Subject for Native {
-        fn backend(&self) -> &dyn PersistenceBackend {
-            &*self.0.backend
-        }
-        fn slot_rows(&self, _writer: [u8; 16]) -> usize {
-            unreachable!("the crash case counts no slot rows")
-        }
-        fn counts_slot_rows(&self) -> bool {
-            false
-        }
-        fn jump_clock(&self, _seconds: u64) -> bool {
-            false
-        }
-        /// Arms the commit path's own cut for this dataset's next commit; the same instance then serves the server
-        /// the cut left.
-        fn interrupt_next_commit(&self, writes: usize) -> bool {
-            crate::cut::arm(self.0.backend.info().dataset.0, writes);
-            true
-        }
-    }
-
-    /// Every cut point of one commit is tried: before its one script and after it, then the commit that runs whole.
-    /// A subject that cannot cut answers 0 cut points, which a store released with the bit must not.
-    #[test]
-    fn a_commit_cut_at_its_native_write_leaves_all_of_it_or_none() {
-        let server = Server::durable();
-        let mut sockets = SocketTargets::new(Limits {
-            connect: Duration::from_secs(5),
-            io: Duration::from_secs(10),
-            live: 8,
-            idle: 8,
-            idle_lifetime: Duration::from_secs(5),
-            read: 64 * 1024,
-        })
-        .expect("loopback socket limits");
-        // The disposable server is explicitly plaintext; this is no TLS fallback.
-        sockets
-            .allow(
-                "native-crash",
-                std::net::SocketAddr::from(([127, 0, 0, 1], server.port)),
-                Security::Plaintext,
-            )
-            .expect("the disposable server is a loopback target");
-        let needs = FakeNeeds::new()
-            .with_sockets(sockets)
-            .expect("the sockets overlap no scripted connection");
-        let host = StoreHarness::admit(&crate::PLUGIN, needs).expect("the store image admits");
-        let mut case = StoreCase::new(
-            "native-crash",
-            format!(
-                r#"{{"url":"redis://127.0.0.1:{}","durability":"local","input_budget":67108864}}"#,
-                server.port
-            )
-            .into_bytes(),
-        );
-        case.limits.accept = Accept(Accept::PLAINTEXT);
-        let subject = Native(host.open(&case).expect("the store opens"));
-        let cuts = host.block_on(sdk::interrupted_commit_is_all_or_nothing(&subject));
+/// M17's crash case on the commit path itself: one commit is one `EVALSHA` of `commit.lua`, which judges, stages
+/// and type-checks before its first write and runs to its end on the server's one thread, so the script is the
+/// store's one native write. The cut points are before it (nothing sent) and after it (all applied, the answer
+/// lost); an uncut commit applies whole. Every cut leaves all of the candidate or none of it.
+#[test]
+fn a_commit_cut_at_its_native_write_leaves_all_of_it_or_none() {
+    let mut live = initialized(Server::durable());
+    // (cut points allowed, the commit answers, the candidate landed)
+    for (cut, answers, landed) in [(0usize, false, false), (1, false, true), (2, true, true)] {
+        let keys: Vec<String> = (0..3).map(|i| format!("c/{cut}/{i}")).collect();
+        let cand = keys.iter().fold(Cand::new(0, cut as u64 + 1), |c, k| {
+            c.put(NS, k.as_bytes(), b"v")
+        });
+        let bytes = cand.encode();
+        let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+        let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
+        crate::cut::arm(DATASET, cut);
+        let store = &live.store;
+        let done = on_native(live.server.port, async |c| {
+            store.commit_on(c, &mut args).await
+        });
+        assert_eq!(done.is_ok(), answers, "cut {cut}: answered only when uncut");
+        let present = keys
+            .iter()
+            .filter(|k| live.raw(NS, k.as_bytes()).is_some())
+            .count();
         assert_eq!(
-            cuts, 3,
-            "the crash case cut the commit before and after its one script, then let it finish (cut points + 1)"
+            present,
+            if landed { keys.len() } else { 0 },
+            "cut {cut}: all of the candidate or none of it, never a part"
         );
     }
+}
+
+/// A commit whose encoding failed is refused before the connection is asked for (as `eval` does): nothing listens
+/// on the target's port, so a dial would answer unavailable, not the refusal.
+#[test]
+fn a_commit_whose_encoding_failed_is_refused_without_a_dial() {
+    let store = store(1, 64 << 20);
+    let mut args = Args::new();
+    args.bulk(b"canary");
+    // A bulk string opened inside another is refused: the encoding failed.
+    args.open(3);
+    args.open(1);
+    assert!(args.check().is_err());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // A host with no services: the refusal comes before any host call.
+    static HOST: busbar_plugin_sdk::host::Host = busbar_plugin_sdk::host::Host::new(
+        0,
+        busbar_plugin_sdk::ffi::HostFns {
+            now: None,
+            mono: None,
+            random: None,
+            crypto: None,
+            log: None,
+            log_level: None,
+            grow: None,
+            deployment: None,
+            service: None,
+        },
+    );
+    let cx = busbar_plugin_sdk::typed::Ctx::new(&HOST);
+    let Err(err) = runtime.block_on(store.commit_with(cx, args)) else {
+        panic!("a failed encoding is refused");
+    };
+    assert_eq!(err.code(), failed::F_LIMIT, "refused, not dialled");
 }

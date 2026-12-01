@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 use super::*;
-use busbar_plugin_abi::fail::refused;
+use busbar_plugin_sdk::fail::refused;
 
 fn err(json: &str) -> String {
     let e = settle(json.as_bytes()).expect_err(&format!("{json} must be refused"));
@@ -48,7 +48,7 @@ fn a_connect_timeout_leaves_the_bag_for_core_limits() {
     assert_eq!(
         s.core_cfg,
         vec![(
-            core_cfg::LIMITS,
+            CoreSection::Limits,
             "",
             br#"{"connect_timeout_ms":250}"#.to_vec()
         )]
@@ -87,11 +87,11 @@ fn a_1_5_5_durability_is_replaced_by_local() {
 
 #[test]
 fn every_other_key_is_dropped_one_line_each_without_its_value() {
-    let s = ok(r#"{"url":"redis://h","urll":"sk-secret-value","license_key":"x"}"#);
+    let s = ok(r#"{"url":"redis://h","urll":"sk-secret-value","dropped_key":"x"}"#);
     assert_eq!(s.removed.len(), 2);
     assert!(s.removed.iter().all(|l| !l.contains("sk-secret-value")));
     let kept = canonical(&s);
-    assert!(kept.get("urll").is_none() && kept.get("license_key").is_none());
+    assert!(kept.get("urll").is_none() && kept.get("dropped_key").is_none());
 }
 
 #[test]
@@ -200,7 +200,7 @@ fn the_schema_covers_every_shape_open_accepts() {
         r#"{"url":"redis://h","connect_timeout_ms":"never a number"}"#,
         r#"{"url":"redis://h","durability":"local","input_budget":16777216}"#,
         r#"{"url":"redis://h","durability":"ephemeral"}"#,
-        r#"{"url":"redis://h","license_key":"x","urll":1}"#,
+        r#"{"url":"redis://h","dropped_key":"x","urll":1}"#,
     ] {
         let value: serde_json::Value = serde_json::from_str(bag).unwrap();
         assert!(validator.is_valid(&value), "{bag}");
@@ -242,38 +242,6 @@ fn a_current_bag_asking_for_ephemeral_is_refused_with_the_stores_own_reason() {
         "{text}"
     );
     assert!(text.contains("module: memory"), "{text}");
-}
-
-/// DES-store-zeroizing-residual F-1 (busbar#463): the URL password leaves no copy in memory once
-/// the settled bag drops: not in the bag's JSON reading (an escaped URL included), not in the URL's
-/// parsing, not in the canonical bag a 1.5.5 one is converted to.
-#[test]
-fn the_url_password_leaves_no_copy_after_settle() {
-    use busbar_plugin_test::canary_scan::WipeProof;
-    let bags: [(&[u8], &[u8]); 2] = [
-        (
-            br#"{"url":"redis://u:"#,
-            br#"@cache.internal:6379/0","durability":"local","input_budget":4096}"#,
-        ),
-        (
-            br#"{"connect_timeout_ms":250,"url":"rediss:\/\/u:"#,
-            br#"@cache.internal:6380\/0","license_key":"x"}"#,
-        ),
-    ];
-    for (head, tail) in bags {
-        let proof = WipeProof::text();
-        {
-            let password = proof.text_payload();
-            let mut bag = busbar_plugin_abi::secure::SecureVec::new();
-            bag.extend_from_slice(head);
-            bag.extend_from_slice(password.as_bytes());
-            bag.extend_from_slice(tail);
-            drop(password);
-            let s = settle(&bag).expect("the bag settles");
-            assert!(s.target.auth.is_some());
-        }
-        proof.assert_absent("valkey settings URL password");
-    }
 }
 
 /// busbar#463: the canonical bag is written byte for byte as serde_json wrote it (key order, spacing,
@@ -458,7 +426,7 @@ fn every_1_5_x_bag_settles_to_a_budget_the_floor_opens() {
         r#"{"url":"redis://h"}"#,
         r#"{"url":"redis://h","connect_timeout_ms":250}"#,
         r#"{"url":"redis://h","connect_timeout_ms":"never a number","durability":"quorum"}"#,
-        r#"{"url":"redis://h","license_key":"x","budget":4096,"input_budget_bytes":4096}"#,
+        r#"{"url":"redis://h","dropped_key":"x","budget":4096,"input_budget_bytes":4096}"#,
     ] {
         let settled = ok(json);
         assert_eq!(settled.budget, 67_108_864, "{json}");

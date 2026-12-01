@@ -18,7 +18,7 @@
 //! (WHATWG), which the tests check against it; query names and values decode into wiping buffers.
 
 use crate::resp::{ErrorKind, RedisError, RedisResult};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 use std::fmt::Write as _;
 
 /// What the store connects to, parsed once from its settings' URL.
