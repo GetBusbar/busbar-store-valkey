@@ -16,6 +16,8 @@ done
 docker exec service sh -c "chown -R valkey:valkey '$tls' && chmod 0700 '$tls' && chmod 0600 '$tls/server.key'"
 
 cli CONFIG SET appendonly yes >/dev/null
+# `durability: local` requires a healthy AOF with appendfsync always (the plugin refuses to open otherwise).
+cli CONFIG SET appendfsync always >/dev/null
 cli CONFIG SET tls-cert-file "$tls/server.pem" tls-key-file "$tls/server.key" tls-ca-cert-file "$tls/ca.pem" tls-auth-clients no >/dev/null
 cli CONFIG SET tls-port 6380 >/dev/null
 
