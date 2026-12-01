@@ -98,39 +98,332 @@ code = "R_CONFIG"
 text = "max_out 16777216"
 
 # ---- the store suite (a durable server: `durability: local` requires the AOF) ----
+# Verified TLS on 6380 of the throwaway service (valkey-init.sh enables the AOF and the TLS port); the CA is
+# testing/native/tls/ca.pem. One target per instance the suite opens (store-<case>: busbar-plugin-test suites/store.rs).
 
 [[store]]
 name = "the store suite holds for this plugin"
-settings = { url = "redis://127.0.0.1:6379", durability = "local", input_budget = 67108864 }
+settings = { url = "rediss://127.0.0.1:6380", durability = "local", input_budget = 67108864 }
 [store.needs.sockets]
 limits = { connect_ms = 5000, io_ms = 10000, live = 8, idle = 8, idle_lifetime_ms = 5000, read = 65536 }
-targets = [
-  { instance = "conformance", addr = "127.0.0.1:6379" },
-]
+[[store.needs.sockets.targets]]
+instance = "store-info"
+addr = "127.0.0.1:6380"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[store.needs.sockets.targets]]
+instance = "store-8.1"
+addr = "127.0.0.1:6380"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[store.needs.sockets.targets]]
+instance = "store-8.2"
+addr = "127.0.0.1:6380"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[store.needs.sockets.targets]]
+instance = "store-8.2b"
+addr = "127.0.0.1:6380"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[store.needs.sockets.targets]]
+instance = "store-8.2c"
+addr = "127.0.0.1:6380"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[store.needs.sockets.targets]]
+instance = "store-8.3"
+addr = "127.0.0.1:6380"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[store.needs.sockets.targets]]
+instance = "store-8.4"
+addr = "127.0.0.1:6380"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[store.needs.sockets.targets]]
+instance = "store-c13"
+addr = "127.0.0.1:6380"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[store.needs.sockets.targets]]
+instance = "store-c20"
+addr = "127.0.0.1:6380"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[store.needs.sockets.targets]]
+instance = "store-atomic"
+addr = "127.0.0.1:6380"
+[store.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
 
 # ---- migrate: settings conversion ----
 
 [[migrate]]
 name = "a canonical bag is a fixed point"
-bag = { url = "redis://127.0.0.1:6379", durability = "local", input_budget = 67108864 }
+bag = { url = "rediss://127.0.0.1:6380", durability = "local", input_budget = 67108864 }
 expect = { settled = {} }
 [migrate.needs.sockets]
 limits = { connect_ms = 5000, io_ms = 10000, live = 8, idle = 8, idle_lifetime_ms = 5000, read = 65536 }
-targets = [
-  { instance = "migrate", addr = "127.0.0.1:6379" },
-  { instance = "migrate-again", addr = "127.0.0.1:6379" },
-  { instance = "migrate-newer", addr = "127.0.0.1:6379" },
-]
+[[migrate.needs.sockets.targets]]
+instance = "migrate"
+addr = "127.0.0.1:6380"
+[migrate.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[migrate.needs.sockets.targets]]
+instance = "migrate-again"
+addr = "127.0.0.1:6380"
+[migrate.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[migrate.needs.sockets.targets]]
+instance = "migrate-newer"
+addr = "127.0.0.1:6380"
+[migrate.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
 
 # `durability: local` (what a 1.5.5 bag converts to) requires the server's AOF; `connect_timeout_ms` moves to core's LIMITS.
 [[migrate]]
 name = "a 1.5.5 bag gains durability and loses the connect timeout to core"
-bag = { url = "redis://127.0.0.1:6379", connect_timeout_ms = 250, junk = 1 }
-expect = { settled = { config = { durability = "local", input_budget = 67108864, url = "redis://127.0.0.1:6379" }, core_cfg = [{ section = 4, name = "", value = '{"connect_timeout_ms":250}' }] } }
+bag = { url = "rediss://127.0.0.1:6380", connect_timeout_ms = 250, junk = 1 }
+expect = { settled = { config = { durability = "local", input_budget = 67108864, url = "rediss://127.0.0.1:6380" }, core_cfg = [{ section = 4, name = "", value = '{"connect_timeout_ms":250}' }] } }
 [migrate.needs.sockets]
 limits = { connect_ms = 5000, io_ms = 10000, live = 8, idle = 8, idle_lifetime_ms = 5000, read = 65536 }
-targets = [
-  { instance = "migrate", addr = "127.0.0.1:6379" },
-  { instance = "migrate-again", addr = "127.0.0.1:6379" },
-  { instance = "migrate-newer", addr = "127.0.0.1:6379" },
-]
+[[migrate.needs.sockets.targets]]
+instance = "migrate"
+addr = "127.0.0.1:6380"
+[migrate.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[migrate.needs.sockets.targets]]
+instance = "migrate-again"
+addr = "127.0.0.1:6380"
+[migrate.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
+[[migrate.needs.sockets.targets]]
+instance = "migrate-newer"
+addr = "127.0.0.1:6380"
+[migrate.needs.sockets.targets.tls]
+server_name = "127.0.0.1"
+roots_pem = '''
+-----BEGIN CERTIFICATE-----
+MIIBrjCCAVSgAwIBAgIUJyUpcBRWYn88/tSH6ms96RLTapkwCgYIKoZIzj0EAwIw
+NDEyMDAGA1UEAwwpYnVzYmFyLXN0b3JlLXBvc3RncmVzIGNvbmZvcm1hbmNlIHRl
+c3QgQ0EwIBcNMjYxMTAxMDAwMDAwWhgPMjA1NjExMDEwMDAwMDBaMDQxMjAwBgNV
+BAMMKWJ1c2Jhci1zdG9yZS1wb3N0Z3JlcyBjb25mb3JtYW5jZSB0ZXN0IENBMFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEOJ+t0fGd/WPJ2zemw3sLJ8E/8k1Hono2
+KvTpkhHcTzJ8GdjKQep6gvCSx76RPKNkWY2NmxgP7BWdouFGnuaNTaNCMEAwDwYD
+VR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFFBv+Fyb+y7N
+pmYBdGZ/+IBIFfG6MAoGCCqGSM49BAMCA0gAMEUCIQDYrvA483O+TaRp1Y5+54yO
+b65f4swlJYVQ3uunYEdrngIgIi27jVukRZPcnM6j+IZWUxFgWosEN7djVnGchy27
+IFE=
+-----END CERTIFICATE-----
+'''
