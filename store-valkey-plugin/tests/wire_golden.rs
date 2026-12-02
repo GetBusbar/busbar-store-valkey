@@ -3,8 +3,9 @@
 
 //! The store's wire, byte for byte: the golden transcript (`wire_golden.txt`) of every crossing core makes into this
 //! image with no server behind it (describe, check and open of every refused bag, and of good bags, whose open asks
-//! the host for its connection and is answered nothing) was recorded from the image before its port to the typed
-//! interface, and the image must answer exactly it. The ops need a live server; the conformance store suite runs them.
+//! the host for its connection and is answered nothing) was recorded from baseline pipeline 67362, job 282516,
+//! against engine-green 64b59aaf after the typed port. It is a regression record, not a byte match to 1.5.5.
+//! The ops need a live server; the conformance store suite runs them.
 
 mod golden;
 
