@@ -100,10 +100,12 @@ text = "max_out 16777216"
 # ---- the store suite (a durable server: `durability: local` requires the AOF) ----
 # Verified TLS on 6380 of the throwaway service (valkey-init.sh enables the AOF and the TLS port); the CA is
 # testing/native/tls/ca.pem. One target per instance the suite opens (store-<case>: busbar-plugin-test suites/store.rs).
+# Every instance opens an empty dataset (the suite's contract): its own Valkey database, the url path {instance_index}
+# (the suite replaces it with the instance's ordinal, under the server's 16 databases), so no two instances share one.
 
 [[store]]
 name = "the store suite holds for this plugin"
-settings = { url = "rediss://127.0.0.1:6380", durability = "local", input_budget = 67108864 }
+settings = { url = "rediss://127.0.0.1:6380/{instance_index}", durability = "local", input_budget = 67108864 }
 [store.needs.sockets]
 limits = { connect_ms = 5000, io_ms = 10000, live = 8, idle = 8, idle_lifetime_ms = 5000, read = 65536 }
 [[store.needs.sockets.targets]]
