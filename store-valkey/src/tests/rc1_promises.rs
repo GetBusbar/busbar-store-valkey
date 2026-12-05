@@ -53,7 +53,7 @@ fn first_node_commit<'a>() -> Cand<'a> {
 }
 
 #[test]
-fn promise_valkey_shared_governance_state__what_one_node_commits_the_other_node_reads_from_the_same_valkey(
+fn promise_valkey_shared_governance_state_what_one_node_commits_the_other_node_reads_from_the_same_valkey(
 ) {
     let mut live = live();
     let port = live.server.port;
@@ -95,7 +95,7 @@ fn promise_valkey_shared_governance_state__what_one_node_commits_the_other_node_
 }
 
 #[test]
-fn promise_valkey_shared_governance_state__two_nodes_share_one_usage_counter_and_a_stale_node_cannot_overwrite_it(
+fn promise_valkey_shared_governance_state_two_nodes_share_one_usage_counter_and_a_stale_node_cannot_overwrite_it(
 ) {
     let live = live();
     let port = live.server.port;
