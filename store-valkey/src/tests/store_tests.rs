@@ -2371,3 +2371,6 @@ fn a_commit_whose_encoding_failed_is_refused_without_a_dial() {
     };
     assert_eq!(err.code(), failed::F_LIMIT, "refused, not dialled");
 }
+
+#[path = "rc1_promises.rs"]
+mod rc1_promises;
