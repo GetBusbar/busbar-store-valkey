@@ -203,8 +203,11 @@ set:
 ```yaml
 store:
   module: valkey
+  private_reach: ["tcp://valkey.internal:6380"]   # a private Valkey: its exact host:port
   settings: { url: "rediss://:password@valkey.internal:6380/0" }
 ```
+
+A Valkey on a private, loopback or cluster address (the usual case) is reached only through the store's `private_reach`, which lists its exact `tcp://host:port` (core's key beside `module`, never in `settings`); without it the open is refused with BUSBAR-5051.
 
 — see [`docs/configuration.md`](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md)
 for the full store config reference.
