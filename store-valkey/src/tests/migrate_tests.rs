@@ -2117,3 +2117,62 @@ fn fenced_exists_and_sweep_and_source_rows_batch_by_page() {
     assert_eq!(counts[usize::from(table::ROW)], (PAGE + 5) as u64);
     assert_eq!(batch_srv.exists_batches, [PAGE, 5]);
 }
+
+#[test]
+fn oversized_denylist_row_is_refused_in_preflight_and_redo_for_sdk_and_resp_scan_limits() {
+    use busbar_plugin_sdk::typed::store::{self as wire, room};
+
+    let out_max = usize::try_from(crate::store::OUT_MAX).expect("16 MiB fits usize");
+    let sub = "oversized-valkey-sub";
+    let key_len = cells::key(table::DENY, &[Cell::Text(sub)]).len();
+    let base_val_len = cells::value(&[Cell::Text(sub), Cell::Text(""), Cell::Int(0)]).len();
+    let done = room(std::mem::size_of::<wire::ScanDone>());
+    let next = room(key_len);
+    // Exact SDK boundary with continuation: fits SDK (done + row + next == OUT_MAX), but exceeds
+    // scan.lua's RESP2 frame when reply_budget == OUT_MAX.
+    let target_val_resp = out_max - done - next - 8 - std::mem::size_of::<wire::RowRec>() - key_len;
+    let reason_resp_len = ((target_val_resp - base_val_len) / 8) * 8;
+    // One 8-byte step larger: also exceeds SDK reply framing with continuation.
+    let reason_sdk_len = reason_resp_len + 8;
+
+    let mut set = BTreeSet::new();
+    set.insert(s(sub));
+
+    for reason_len in [reason_resp_len, reason_sdk_len] {
+        let mut fake = Fake::fit().legacy();
+        fake.put("busbar:denylist", Item::Set(set.clone()));
+        fake.put(
+            &format!("busbar:denylist:{sub}"),
+            Item::Str(vec![b'x'; reason_len]),
+        );
+        let before = fake.keys.clone();
+        let refusal = block(run(&mut fake, &plan(true), &mut never))
+            .expect_err("oversized row must be refused in preflight");
+        assert_eq!(refusal.word, Some(Word::Unknown), "{refusal:?}");
+        assert_eq!(fake.keys, before, "preflight leaves source untouched");
+    }
+
+    // Redo arm skips Mode::Discard preflight and writes directly in Mode::Write: Sink::row must
+    // still refuse the oversized row before publishing the native marker and purge IMPORT rows.
+    let mut redo = Fake::fixture();
+    redo.kill = Some((3, true));
+    let _ = block(run(&mut redo, &plan(true), &mut admits));
+    redo.reboot();
+    assert_eq!(block(detect(&mut redo)), Ok(Arm::Redo));
+    if let Some(Item::Set(members)) = redo.keys.get_mut(b"busbar155:denylist".as_slice()) {
+        members.insert(s(sub));
+    } else {
+        redo.put("busbar155:denylist", Item::Set(set));
+    }
+    redo.put(
+        &format!("busbar155:denylist:{sub}"),
+        Item::Str(vec![b'x'; reason_sdk_len]),
+    );
+    let refusal = block(run(&mut redo, &plan(true), &mut admits))
+        .expect_err("oversized row must be refused in redo write pass");
+    assert_eq!(refusal.word, Some(Word::Unknown), "{refusal:?}");
+    assert!(
+        redo.keys.keys().all(|k| !k.starts_with(b"busbar:v4:")),
+        "no native marker or IMPORT rows remain after refusal"
+    );
+}
