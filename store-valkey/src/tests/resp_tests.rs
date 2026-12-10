@@ -277,3 +277,34 @@ fn failed_command_encoding_wipes_and_never_exposes_a_partial_command() {
     assert!(args.script(&[b'a'; 40], "k").is_err());
     assert!(args.buf.is_empty());
 }
+
+#[test]
+fn parser_reply_limit_errors_map_to_f_limit() {
+    use busbar_plugin_sdk::fail::failed;
+
+    let budget_err = Frame::within(Some(16)).measure(b"$32\r\n").unwrap_err();
+    assert_eq!(
+        crate::store::fault(&budget_err, "read").code(),
+        failed::F_LIMIT
+    );
+
+    let line = vec![b'+'; MAX_REPLY_LINE + 2];
+    let line_err = Frame::within(None).measure(&line).unwrap_err();
+    assert_eq!(
+        crate::store::fault(&line_err, "read").code(),
+        failed::F_LIMIT
+    );
+
+    let elems = format!("*{}\r\n", MAX_REPLY_ELEMENTS + 1);
+    let elems_err = Frame::within(None).measure(elems.as_bytes()).unwrap_err();
+    assert_eq!(
+        crate::store::fault(&elems_err, "scan").code(),
+        failed::F_LIMIT
+    );
+}
+
+#[test]
+fn tag_shape_distinguishes_nil_from_unknown_tag_bytes() {
+    assert_eq!(tag_shape(None), "nil");
+    assert_eq!(tag_shape(Some(&b'?')), "unknown");
+}

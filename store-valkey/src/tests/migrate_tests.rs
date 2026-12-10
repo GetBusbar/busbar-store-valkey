@@ -1843,3 +1843,80 @@ fn a_live_writer_refusal_names_a_bounded_list() {
     assert!(refusal.text.ends_with(" and 5 more"), "{refusal:?}");
     assert_eq!(refusal.text.matches("id=").count(), LISTED_WRITERS);
 }
+
+#[test]
+fn fenced_maps_acl_denial_to_config_and_unrecognized_reply_to_store() {
+    struct ReplyServer(Result<Value, Fail>);
+    impl Server for ReplyServer {
+        fn call<'a>(&'a mut self, _args: &'a [&'a [u8]]) -> Reply<'a, Value> {
+            let res = self.0.clone();
+            Box::pin(async move { res })
+        }
+        fn peek<'a, R: Send + 'a>(
+            &'a mut self,
+            _key: &'a [u8],
+            _read: fn(&[u8]) -> R,
+        ) -> Reply<'a, Option<R>> {
+            unreachable!()
+        }
+    }
+
+    let mut denied = ReplyServer(Err(Fail {
+        denied: true,
+        text: "NOPERM User default has no permissions to run 'eval'".into(),
+        ..Fail::default()
+    }));
+    let err = block(fenced(&mut denied, "token", b"P", &[])).unwrap_err();
+    assert_eq!(err.word, Some(Word::Config));
+
+    let mut weird = ReplyServer(Ok(data("WAT unexpected")));
+    let err = block(fenced(&mut weird, "token", b"P", &[])).unwrap_err();
+    assert_eq!(err.word, Some(Word::Store));
+}
+
+#[test]
+fn take_lease_maps_acl_denials_on_set_and_pause_to_config() {
+    struct LeaseServer {
+        pause_denied: bool,
+    }
+    impl Server for LeaseServer {
+        fn call<'a>(&'a mut self, _args: &'a [&'a [u8]]) -> Reply<'a, Value> {
+            let res = if self.pause_denied {
+                Ok(Value::Nil)
+            } else {
+                Err(Fail {
+                    denied: true,
+                    text: "NOPERM no permissions to run 'set'".into(),
+                    ..Fail::default()
+                })
+            };
+            Box::pin(async move { res })
+        }
+        fn peek<'a, R: Send + 'a>(
+            &'a mut self,
+            _key: &'a [u8],
+            _read: fn(&[u8]) -> R,
+        ) -> Reply<'a, Option<R>> {
+            unreachable!()
+        }
+        fn pause(&mut self) -> Reply<'_, ()> {
+            Box::pin(async {
+                Err(Fail {
+                    denied: true,
+                    text: "NOPERM no permissions to run 'blpop'".into(),
+                    ..Fail::default()
+                })
+            })
+        }
+    }
+
+    let mut set_denied = LeaseServer {
+        pause_denied: false,
+    };
+    let err = block(take_lease(&mut set_denied, &[7; 16])).unwrap_err();
+    assert_eq!(err.word, Some(Word::Config));
+
+    let mut pause_denied = LeaseServer { pause_denied: true };
+    let err = block(take_lease(&mut pause_denied, &[7; 16])).unwrap_err();
+    assert_eq!(err.word, Some(Word::Config));
+}

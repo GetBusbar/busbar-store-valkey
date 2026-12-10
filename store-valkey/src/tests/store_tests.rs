@@ -2372,5 +2372,30 @@ fn a_commit_whose_encoding_failed_is_refused_without_a_dial() {
     assert_eq!(err.code(), failed::F_LIMIT, "refused, not dialled");
 }
 
+#[test]
+fn discarded_wire_refuses_further_write_and_fill() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let stream_write = std::net::TcpStream::connect(addr).unwrap();
+    let _peer_write = listener.accept().unwrap();
+    let mut wire_write = Wire::socket(stream_write);
+    wire_write.discard();
+    assert!(!wire_write.is_clean());
+    assert!(runtime.block_on(wire_write.write_all(b"PING")).is_err());
+
+    let stream_read = std::net::TcpStream::connect(addr).unwrap();
+    let peer_read = listener.accept().unwrap();
+    drop(peer_read);
+    let mut wire_read = Wire::socket(stream_read);
+    wire_read.discard();
+    assert!(!wire_read.is_clean());
+    assert!(runtime.block_on(wire_read.fill()).is_err());
+}
+
 #[path = "rc1_promises.rs"]
 mod rc1_promises;

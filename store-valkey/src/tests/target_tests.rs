@@ -422,3 +422,18 @@ fn the_split_reads_each_part_as_url_did() {
         assert!(split(refused).is_err(), "{refused}");
     }
 }
+
+#[test]
+fn unix_socket_urls_refuse_fragments() {
+    for url in [
+        "unix:///tmp/valkey.sock#frag",
+        "redis+unix:///tmp/valkey.sock#insecure",
+        "valkey+unix:///tmp/valkey.sock#x",
+    ] {
+        assert_eq!(
+            parse_target(url).expect_err(url).to_string(),
+            "a URL fragment is not supported - InvalidClientConfig",
+            "{url}"
+        );
+    }
+}
