@@ -38,6 +38,54 @@ pub(crate) const META: &str = "busbar:v4:metadata";
 /// SDK `Reply`'s ceiling, 16 MiB, stated as `describe`'s `max_out`). `scan.lua` ends a page short of it.
 pub(crate) const OUT_MAX: u64 = 16 << 20;
 
+fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn reply_bulk_bytes(n: usize) -> Option<usize> {
+    n.checked_add(decimal_digits(n))?.checked_add(5)
+}
+
+/// Whether a single `(key, value)` row fits in a one-row `scan.lua` page with continuation,
+/// accounting for both the SDK reply ceiling (`OUT_MAX`) and the RESP2 frame `reply_budget`.
+pub(crate) fn scan_row_fits(key_len: usize, value_len: usize, reply_budget: usize) -> bool {
+    let out_max = usize::try_from(OUT_MAX).unwrap_or(usize::MAX);
+    if key_len > out_max
+        || value_len > out_max
+        || u32::try_from(key_len).is_err()
+        || u32::try_from(value_len.saturating_add(1)).is_err()
+    {
+        return false;
+    }
+    let done = room(std::mem::size_of::<wire::ScanDone>());
+    let row = room(std::mem::size_of::<wire::RowRec>() + key_len + value_len);
+    let next = room(key_len);
+    if done + row + next > out_max {
+        return false;
+    }
+    let Some(packed) = 9usize
+        .checked_add(key_len)
+        .and_then(|n| n.checked_add(value_len))
+    else {
+        return false;
+    };
+    let Some(resp) = 4usize
+        .checked_add(reply_bulk_bytes(4).unwrap_or(usize::MAX))
+        .and_then(|n| n.checked_add(reply_bulk_bytes(8)?))
+        .and_then(|n| n.checked_add(reply_bulk_bytes(packed)?))
+        .and_then(|n| n.checked_add(reply_bulk_bytes(key_len)?))
+        .and_then(|n| n.checked_add(reply_bulk_bytes(1)?))
+    else {
+        return false;
+    };
+    resp <= reply_budget
+}
+
 /// Connections whose AUTH and SELECT the store remembers (the host pools the sockets; IF §6.1 round 19).
 const KNOWN_CONNECTIONS: usize = 64;
 

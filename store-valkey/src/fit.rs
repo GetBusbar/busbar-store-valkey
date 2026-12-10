@@ -58,6 +58,10 @@ pub(crate) trait Server: Send {
             self.call(&args).await.map(drop)
         })
     }
+    /// Reply budget in bytes enforced by `scan.lua` on this connection.
+    fn reply_budget(&self) -> usize {
+        usize::try_from(crate::store::OUT_MAX).unwrap_or(usize::MAX)
+    }
 }
 
 impl Server for Conn {
@@ -91,6 +95,10 @@ impl Server for Conn {
             .await
             .map_err(Fail::from)
         })
+    }
+    fn reply_budget(&self) -> usize {
+        self.configured_reply_budget()
+            .unwrap_or_else(|| usize::try_from(crate::store::OUT_MAX).unwrap_or(usize::MAX))
     }
 }
 

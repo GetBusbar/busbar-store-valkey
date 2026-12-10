@@ -847,6 +847,21 @@ impl<'a> Sink<'a> {
         value: Vec<u8>,
     ) -> Result<(), Refusal> {
         let value = SecureVec::from(value);
+        if !crate::store::scan_row_fits(key.len(), value.len(), s.reply_budget()) {
+            let physical = format!("{}{}", self.import, Hex(&key));
+            let suffix = if self.mode == Mode::Discard {
+                "nothing was written"
+            } else {
+                DELETED
+            };
+            return Err(refuse(
+                Word::Unknown,
+                format!(
+                    "IMPORT row {} exceeds the scan reply limit; {suffix}",
+                    lossy(physical.as_bytes())
+                ),
+            ));
+        }
         if self.mode == Mode::Discard {
             drop(value);
             // Two rows that convert to one IMPORT key would be refused by the write (mode I), after the poison:

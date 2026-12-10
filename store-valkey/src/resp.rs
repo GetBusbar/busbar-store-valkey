@@ -817,6 +817,10 @@ impl Conn {
         self.reply_budget = Some(budget);
     }
 
+    pub(crate) fn configured_reply_budget(&self) -> Option<usize> {
+        self.reply_budget
+    }
+
     async fn fill_reply(&mut self) -> RedisResult<()> {
         let err = match self.wire.fill().await {
             Ok(0) => RedisError {
