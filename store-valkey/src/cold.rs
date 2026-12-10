@@ -12,7 +12,8 @@ pub(crate) fn lossy_line(text: &[u8]) -> String {
 }
 
 /// A FAILED F_UNAVAILABLE answer naming the op and why: the connection or the script did not answer, so the
-/// outcome of a commit is unknown (core resolves it by readback). Never a byte that crossed the connection.
+/// outcome of a commit is unknown (core resolves it by readback). Any server error text is control-character
+/// escaped by [`RedisError`](crate::resp::RedisError)'s `Display`.
 #[cold]
 pub(crate) fn unavailable_in(
     op: &str,
@@ -45,6 +46,15 @@ pub(crate) fn printable(bytes: &[u8]) -> String {
 pub(crate) fn limit_in(op: &str, why: &dyn std::fmt::Display) -> busbar_plugin_sdk::fail::Fail {
     busbar_plugin_sdk::fail::Fail::failed_because(
         busbar_plugin_sdk::fail::failed::F_LIMIT,
+        format!("valkey {op}: {why}"),
+    )
+}
+
+/// A REFUSED R_CONFIG answer naming the op and why: a permanent auth or database configuration refusal.
+#[cold]
+pub(crate) fn config_in(op: &str, why: &dyn std::fmt::Display) -> busbar_plugin_sdk::fail::Fail {
+    busbar_plugin_sdk::fail::Fail::refused_because(
+        busbar_plugin_sdk::fail::refused::R_CONFIG,
         format!("valkey {op}: {why}"),
     )
 }

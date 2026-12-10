@@ -466,6 +466,9 @@ pub(crate) fn parse_target(input: &str) -> RedisResult<Target> {
 /// A unix-socket URL, as the upstream driver read it (`url::Url::to_file_path`): its path, with no
 /// host but `localhost`, and `db` / `user` / `pass` from the query.
 fn parse_unix(parts: &Parts<'_>, mut pairs: Vec<(SecureVec, SecureVec)>) -> RedisResult<Target> {
+    if parts.fragment.is_some() {
+        return Err(url_refused("a URL fragment is not supported"));
+    }
     let local = match &parts.host {
         None => true,
         Some(Host::Domain(d)) => d == "localhost",

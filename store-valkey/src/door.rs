@@ -99,7 +99,7 @@ impl Plugin for ValkeyStore {
             }
             Err(e) => {
                 c.wire().discard();
-                c.into_wire().close().await;
+                self.finish(c).await;
                 Err(e)
             }
         }
@@ -199,12 +199,11 @@ impl ValkeyStore {
         .await
         .map_err(|e| fault(&e, "open"))?
         .ok_or_else(foreign)?;
+        let mut info = meta::decode(&decoded).ok_or_else(corrupt)?;
         // A dataset already in service was only bound: its keyspace is walked here, a page at a time, never in
         // one script that holds every other node's commits behind it.
         if !checked {
-            let mut dataset = [0; 16];
-            dataset.copy_from_slice(&decoded[8..24]);
-            let prefix = Prefix(dataset).to_string();
+            let prefix = Prefix(info.dataset).to_string();
             if migrate::foreign(c, prefix.as_bytes())
                 .await
                 .map_err(|r| refusal(&r))?
@@ -212,7 +211,6 @@ impl ValkeyStore {
                 return Err(foreign());
             }
         }
-        let mut info = meta::decode(&decoded).ok_or_else(corrupt)?;
         if info.physical_version == RECEIPT_ERA_VERSION {
             return Err(Fail::refused_because(
                 refused::R_VERSION,

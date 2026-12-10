@@ -213,7 +213,8 @@ pub(crate) async fn server_fit<S: Server>(s: &mut S, local: bool) -> Result<(), 
 /// The eviction policy must be `noeviction` (dev's `assert_noeviction`, its texts unchanged).
 ///
 /// # Errors
-/// The refusal's text (a failed query's text unredacted: the caller redacts).
+/// [`Unfit::Eviction`] when `maxmemory-policy` is not `noeviction`, missing, or denied/refused, or
+/// [`Unfit::Inspect`] when the query fails transiently or with an unreadable reply.
 pub(crate) async fn eviction<S: Server>(s: &mut S) -> Result<(), Unfit> {
     let pairs = config_get(s, &[b"maxmemory-policy".as_slice()])
         .await

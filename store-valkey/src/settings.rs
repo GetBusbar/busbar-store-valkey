@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 
 use crate::target::{parse_target, Target};
-use busbar_plugin_sdk::fail::{refused, Fail};
+use busbar_plugin_sdk::fail::{failed, refused, Fail};
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::CoreSection;
 
@@ -98,16 +98,16 @@ impl Raw<'_> {
 
     /// A byte count the schema's `integer` admits: a whole number, also when written with a fraction or an
     /// exponent (`4096.0`, `1e3`). One past the address space saturates at `isize::MAX` (the most any buffer
-    /// can hold, so it bounds nothing smaller); a negative number or a fraction is `None`.
+    /// can hold, so it bounds nothing smaller); a negative number, non-finite value, or fraction is `None`.
     fn whole_bytes(&self) -> Option<u64> {
         let n = match self.as_u64() {
             Some(n) => n,
             None if self.kind == Kind::Number => {
                 let f: f64 = std::str::from_utf8(self.text).ok()?.parse().ok()?;
-                if f < 0.0 || (f.is_finite() && f.fract() != 0.0) {
+                if f < 0.0 || !f.is_finite() || f.fract() != 0.0 {
                     return None;
                 }
-                // `as` saturates: a whole number past u64 (or past f64, read as infinity) becomes u64::MAX.
+                // `as` saturates: a finite whole number past u64 (like 1e30) becomes u64::MAX.
                 f as u64
             }
             None => return None,
@@ -464,36 +464,40 @@ pub(crate) fn checked_secret_string(token: &str) -> Option<SecureVec> {
 /// The canonical bag `{"durability":"…","input_budget":N,"url":"…"}`: the key order, compact spacing
 /// and string escapes serde_json wrote it with, into a wiping buffer sized for the most the URL's
 /// escapes can take, so it does not regrow.
-fn canonical_bag(url: &[u8], durability: &str, budget: u64) -> SecureVec {
+fn canonical_bag(url: &[u8], durability: &str, budget: u64) -> Result<SecureVec, Fail> {
+    let alloc = || Fail::failed_because(failed::F_LIMIT, "canonical settings allocation failed");
     let room = url
         .len()
-        .saturating_mul(6)
-        .saturating_add(64 + durability.len());
-    let mut out = SecureVec::with_capacity(room).unwrap_or_default();
-    out.extend_from_slice(br#"{"durability":""#);
-    out.extend_from_slice(durability.as_bytes());
-    out.extend_from_slice(br#"","input_budget":"#);
-    out.extend_from_slice(budget.to_string().as_bytes());
-    out.extend_from_slice(br#","url":""#);
+        .checked_mul(6)
+        .and_then(|n| n.checked_add(64 + durability.len()))
+        .ok_or_else(alloc)?;
+    let mut out = SecureVec::with_capacity(room).map_err(|_| alloc())?;
+    out.extend(br#"{"durability":""#).map_err(|_| alloc())?;
+    out.extend(durability.as_bytes()).map_err(|_| alloc())?;
+    out.extend(br#"","input_budget":"#).map_err(|_| alloc())?;
+    out.extend(budget.to_string().as_bytes())
+        .map_err(|_| alloc())?;
+    out.extend(br#","url":""#).map_err(|_| alloc())?;
     for &b in url {
         match b {
-            b'"' => out.extend_from_slice(br#"\""#),
-            b'\\' => out.extend_from_slice(br"\\"),
-            0x08 => out.extend_from_slice(br"\b"),
-            0x0C => out.extend_from_slice(br"\f"),
-            b'\n' => out.extend_from_slice(br"\n"),
-            b'\r' => out.extend_from_slice(br"\r"),
-            b'\t' => out.extend_from_slice(br"\t"),
+            b'"' => out.extend(br#"\""#).map_err(|_| alloc())?,
+            b'\\' => out.extend(br"\\").map_err(|_| alloc())?,
+            0x08 => out.extend(br"\b").map_err(|_| alloc())?,
+            0x0C => out.extend(br"\f").map_err(|_| alloc())?,
+            b'\n' => out.extend(br"\n").map_err(|_| alloc())?,
+            b'\r' => out.extend(br"\r").map_err(|_| alloc())?,
+            b'\t' => out.extend(br"\t").map_err(|_| alloc())?,
             0x00..=0x1F => {
                 const HEX: &[u8; 16] = b"0123456789abcdef";
-                out.extend_from_slice(br"\u00");
-                out.extend_from_slice(&[HEX[usize::from(b >> 4)], HEX[usize::from(b & 0xF)]]);
+                out.extend(br"\u00").map_err(|_| alloc())?;
+                out.extend(&[HEX[usize::from(b >> 4)], HEX[usize::from(b & 0xF)]])
+                    .map_err(|_| alloc())?;
             }
-            _ => out.extend_from_slice(&[b]),
+            _ => out.push(b).map_err(|_| alloc())?,
         }
     }
-    out.extend_from_slice(br#""}"#);
-    out
+    out.extend(br#""}"#).map_err(|_| alloc())?;
+    Ok(out)
 }
 
 /// Reads the bag.
@@ -629,7 +633,9 @@ pub(crate) fn settle(bytes: &[u8]) -> Result<Settled, Fail> {
             ));
         }
     }
-    let canonical = changed.then(|| canonical_bag(&url, &durability, budget));
+    let canonical = changed
+        .then(|| canonical_bag(&url, &durability, budget))
+        .transpose()?;
     Ok(Settled {
         target,
         budget: usize::try_from(budget).unwrap_or(usize::MAX),

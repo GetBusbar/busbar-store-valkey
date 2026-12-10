@@ -100,11 +100,14 @@ impl Wire {
     pub(crate) fn discard(&mut self) {
         self.clean = false;
         self.input.clear();
+        self.input.shrink_when_empty(0);
     }
 
     /// A command ends with no retained response bytes; unexpected trailing input prevents pooling.
     pub(crate) fn finish_reply(&mut self) {
-        if !self.input.is_empty() {
+        if self.input.is_empty() {
+            self.input.shrink_when_empty(READ_MAX as usize);
+        } else {
             self.discard();
         }
     }
@@ -116,6 +119,9 @@ impl Wire {
 
     /// Write every byte of `bytes`.
     pub(crate) async fn write_all(&mut self, bytes: &[u8]) -> Result<(), WireError> {
+        if !self.clean {
+            return Err(WireError("write: the connection was discarded".into()));
+        }
         match self.conn.as_mut() {
             Some(Io::Host(conn, cx)) => cx
                 .write(conn, bytes)
@@ -130,6 +136,9 @@ impl Wire {
 
     /// Read what has arrived, appending it to the buffer; the bytes added (0 = the server closed).
     pub(crate) async fn fill(&mut self) -> Result<usize, WireError> {
+        if !self.clean {
+            return Err(WireError("read: the connection was discarded".into()));
+        }
         let before = self.input.len();
         match self.conn.as_mut() {
             Some(Io::Host(conn, cx)) => {

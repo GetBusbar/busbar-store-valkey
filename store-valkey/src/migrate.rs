@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroize;
 
 /// The native marker: present means current (the current path's one read).
-pub(crate) const META: &[u8] = b"busbar:v4:metadata";
+pub(crate) const META: &[u8] = crate::store::META.as_bytes();
 /// 1.5.5's schema marker (`6`), and its saved copy once the poison has run.
 const SCHEMA: &[u8] = b"busbar:schema";
 const SAVED_SCHEMA: &[u8] = b"busbar155:schema";
@@ -296,6 +296,9 @@ const USAGE: Legacy = Legacy {
     ],
 };
 
+const USAGE_REQUESTS: usize = 3;
+const USAGE_BILLABLE_REQUESTS: usize = 4;
+
 /// The tier of an `m:<model>:<tier>` field, by the position of its reference name in [`USAGE`]'s names
 /// (`input` is `tokens_input`, and so on).
 const USAGE_TIERS: [(&str, usize); 4] = [
@@ -397,6 +400,17 @@ fn refuse(word: Word, text: impl Into<String>) -> Refusal {
 
 fn store(what: &str) -> impl FnOnce(Fail) -> Refusal + '_ {
     move |fail| refuse(Word::Store, format!("valkey {what}: {}", fail.text))
+}
+
+fn command_err(what: &str) -> impl FnOnce(Fail) -> Refusal + '_ {
+    move |fail| {
+        let word = if fail.denied {
+            Word::Config
+        } else {
+            Word::Store
+        };
+        refuse(word, format!("valkey {what}: {}", fail.text))
+    }
 }
 
 fn lossy(key: &[u8]) -> String {
@@ -833,41 +847,42 @@ impl<'a> Sink<'a> {
         value: Vec<u8>,
     ) -> Result<(), Refusal> {
         let value = SecureVec::from(value);
-        self.digest = self.sha256(&[self.digest.as_slice(), key.as_slice(), value.as_slice()])?;
-        let physical = format!("{}{}", self.import, Hex(&key)).into_bytes();
-        let allocation = |_| refuse(Word::Store, "migration row allocation failed");
-        let mut stored =
-            SecureVec::with_capacity(value.len().saturating_add(1)).map_err(allocation)?;
-        stored.push(1).map_err(allocation)?;
-        stored.extend(&value).map_err(allocation)?;
-        drop(value);
-        match self.mode {
-            Mode::Discard => {
-                // Two rows that convert to one IMPORT key would be refused by the write (mode I), after the poison:
-                // the preflight refuses them here, with the source untouched.
-                // 128 bits of SHA-256 per row: a collision is negligible at any row count, at half the memory.
-                let digest = self.sha256(&[key.as_slice()])?;
-                let mut id = [0_u8; 16];
-                id.copy_from_slice(&digest[..16]);
-                if !self.keys.insert(id) {
-                    return Err(refuse(
-                        Word::Unknown,
-                        format!(
-                            "two 1.5.5 rows convert to one IMPORT row ({}); nothing was written",
-                            lossy(&physical)
-                        ),
-                    ));
-                }
+        if self.mode == Mode::Discard {
+            drop(value);
+            // Two rows that convert to one IMPORT key would be refused by the write (mode I), after the poison:
+            // the preflight refuses them here, with the source untouched.
+            // 128 bits of SHA-256 per row: a collision is negligible at any row count, at half the memory.
+            let digest = self.sha256(&[key.as_slice()])?;
+            let mut id = [0_u8; 16];
+            id.copy_from_slice(&digest[..16]);
+            if !self.keys.insert(id) {
+                let physical = format!("{}{}", self.import, Hex(&key));
+                return Err(refuse(
+                    Word::Unknown,
+                    format!(
+                        "two 1.5.5 rows convert to one IMPORT row ({}); nothing was written",
+                        lossy(physical.as_bytes())
+                    ),
+                ));
             }
-            Mode::Write => {
+        } else {
+            self.digest =
+                self.sha256(&[self.digest.as_slice(), key.as_slice(), value.as_slice()])?;
+            let physical = format!("{}{}", self.import, Hex(&key)).into_bytes();
+            let allocation = |_| refuse(Word::Store, "migration row allocation failed");
+            let mut stored =
+                SecureVec::with_capacity(value.len().saturating_add(1)).map_err(allocation)?;
+            stored.push(1).map_err(allocation)?;
+            stored.extend(&value).map_err(allocation)?;
+            drop(value);
+            if self.mode == Mode::Write {
                 self.held = self.held.saturating_add(physical.len() + stored.len());
                 self.batch.push(SecureVec::from(physical));
                 self.batch.push(stored);
                 if self.batch.len() >= 2 * PAGE || self.held >= BATCH_BYTES {
                     self.flush(s).await?;
                 }
-            }
-            Mode::Check => {
+            } else {
                 let get: [&[u8]; 2] = [b"GET", &physical];
                 let held = s.call(&get).await.map_err(store("GET"))?;
                 let same = matches!(&held, Value::Data(v) if v.as_slice() == stored.as_slice());
@@ -926,7 +941,7 @@ async fn fenced<S: Server>(
     let mut call: Vec<&[u8]> = Vec::with_capacity(head.len() + args.len());
     call.extend_from_slice(&head);
     call.extend_from_slice(args);
-    let answer = match s.call(&call).await.map_err(store("MOVE155"))? {
+    let answer = match s.call(&call).await.map_err(command_err("MOVE155"))? {
         Value::Data(bytes) => crate::cold::printable(&bytes),
         Value::Status(text) => crate::cold::printable(text.as_bytes()),
         other => {
@@ -954,9 +969,13 @@ async fn fenced<S: Server>(
                  busbar release writes; nothing more was written"
             ),
         )),
-        _ => Err(refuse(
+        "EXISTS" => Err(refuse(
             Word::Unknown,
             format!("two 1.5.5 rows convert to one IMPORT row ({key}); nothing more was written"),
+        )),
+        _ => Err(refuse(
+            Word::Store,
+            format!("MOVE155 answered unexpectedly: {answer}"),
         )),
     }
 }
@@ -989,8 +1008,10 @@ async fn sweep<S: Server>(
             first = keys.first().cloned();
         }
         if apply && !keys.is_empty() {
-            let names: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
-            fenced(s, lease, b"M", &names).await?;
+            for batch in keys.chunks(PAGE) {
+                let names: Vec<&[u8]> = batch.iter().map(Vec::as_slice).collect();
+                fenced(s, lease, b"M", &names).await?;
+            }
         } else {
             // A page that moves nothing still renews the lease: a whole-keyspace walk outlasts 30 s.
             renew(s, lease).await?;
@@ -1586,10 +1607,12 @@ async fn usage<S: Server>(
             let model = field.strip_prefix("m:").and_then(|r| r.rsplit_once(':'));
             match (field.as_str(), model) {
                 ("requests", _) => {
-                    requests.get_or_insert_with(|| usage_row(window, bucket, ""))[3] = Cell::Int(v);
+                    requests.get_or_insert_with(|| usage_row(window, bucket, ""))[USAGE_REQUESTS] =
+                        Cell::Int(v);
                 }
                 ("billable_requests", _) => {
-                    requests.get_or_insert_with(|| usage_row(window, bucket, ""))[4] = Cell::Int(v);
+                    requests.get_or_insert_with(|| usage_row(window, bucket, ""))
+                        [USAGE_BILLABLE_REQUESTS] = Cell::Int(v);
                 }
                 (_, Some((model, tier))) => {
                     let row = models
@@ -1777,12 +1800,18 @@ async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], R
             &[b"COUNT".as_slice(), SCAN_COUNT],
         )
         .await?;
-        let rows: Vec<Vec<u8>> = members
+        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(PAGE);
+        let mut iter = members
             .iter()
-            .filter_map(|m| Some([SAVED, m.strip_prefix(LIVE)?].concat()))
-            .collect();
-        for batch in rows.chunks(PAGE) {
-            let mut exists: Vec<&[u8]> = vec![b"EXISTS".as_slice()];
+            .filter_map(|m| Some([SAVED, m.strip_prefix(LIVE)?].concat()));
+        loop {
+            batch.clear();
+            batch.extend(iter.by_ref().take(PAGE));
+            if batch.is_empty() {
+                break;
+            }
+            let mut exists: Vec<&[u8]> = Vec::with_capacity(1 + batch.len());
+            exists.push(b"EXISTS");
             exists.extend(batch.iter().map(Vec::as_slice));
             n[row] += count(s, &exists).await?;
         }
@@ -1963,7 +1992,7 @@ async fn live_writers<S: Server>(s: &mut S, db: i64) -> Result<(), Refusal> {
     let mut found = Vec::new();
     for check in 0..LIVE_CHECKS {
         if check > 0 {
-            s.pause().await.map_err(store("pause"))?;
+            s.pause().await.map_err(command_err("pause"))?;
         }
         found = match s.call(&list).await.map_err(denied)? {
             Value::Data(bytes) => others(&bytes, db, own),
@@ -2029,13 +2058,13 @@ async fn take_lease<S: Server>(s: &mut S, token: &[u8; 16]) -> Result<String, Re
     let token = format!("{}", Hex(token));
     for poll in 0..=LEASE_POLLS {
         if poll > 0 {
-            s.pause().await.map_err(store("pause"))?;
+            s.pause().await.map_err(command_err("pause"))?;
         }
         let set: [&[u8]; 6] = [b"SET", LOCK, token.as_bytes(), b"NX", b"PX", LEASE_MS];
         match s
             .call(&set)
             .await
-            .map_err(store("SET busbar:migrate:lock"))?
+            .map_err(command_err("SET busbar:migrate:lock"))?
         {
             Value::Nil => {}
             _ => return Ok(token),
