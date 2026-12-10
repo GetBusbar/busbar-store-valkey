@@ -1920,3 +1920,200 @@ fn take_lease_maps_acl_denials_on_set_and_pause_to_config() {
     let err = block(take_lease(&mut pause_denied, &[7; 16])).unwrap_err();
     assert_eq!(err.word, Some(Word::Config));
 }
+
+#[test]
+fn server_fit_checks_all_aof_durability_sub_conditions_and_eviction_edges() {
+    struct FitServer {
+        appendonly: &'static str,
+        appendfsync: &'static str,
+        no_rewrite: &'static str,
+        aof_enabled: &'static str,
+        aof_status: &'static str,
+        eviction_reply: Option<Result<Value, Fail>>,
+    }
+    impl Default for FitServer {
+        fn default() -> Self {
+            Self {
+                appendonly: "yes",
+                appendfsync: "always",
+                no_rewrite: "no",
+                aof_enabled: "1",
+                aof_status: "ok",
+                eviction_reply: None,
+            }
+        }
+    }
+    impl Server for FitServer {
+        fn call<'a>(&'a mut self, args: &'a [&'a [u8]]) -> Reply<'a, Value> {
+            let answer = match args {
+                [b"CONFIG", b"GET", b"maxmemory-policy"] => match &self.eviction_reply {
+                    Some(res) => res.clone(),
+                    None => Ok(Value::Array(vec![
+                        data("maxmemory-policy"),
+                        data("noeviction"),
+                    ])),
+                },
+                [b"INFO", b"server"] => Ok(data("# Server\r\nvalkey_version:8.0.0\r\n")),
+                [b"INFO", b"cluster"] => Ok(data("# Cluster\r\ncluster_enabled:0\r\n")),
+                [b"ROLE"] => Ok(Value::Array(vec![data("master")])),
+                [b"CONFIG", b"GET", ..] => Ok(Value::Array(vec![
+                    data("appendonly"),
+                    data(self.appendonly),
+                    data("appendfsync"),
+                    data(self.appendfsync),
+                    data("no-appendfsync-on-rewrite"),
+                    data(self.no_rewrite),
+                ])),
+                [b"INFO", b"persistence"] => Ok(data(format!(
+                    "# Persistence\r\naof_enabled:{}\r\naof_last_write_status:{}\r\n",
+                    self.aof_enabled, self.aof_status
+                ))),
+                _ => panic!("unexpected fit command"),
+            };
+            Box::pin(async move { answer })
+        }
+        fn peek<'a, R: Send + 'a>(
+            &'a mut self,
+            _key: &'a [u8],
+            _read: fn(&[u8]) -> R,
+        ) -> Reply<'a, Option<R>> {
+            unreachable!()
+        }
+    }
+
+    let cases: [fn(&mut FitServer); 5] = [
+        |s| s.appendonly = "no",
+        |s| s.appendfsync = "everysec",
+        |s| s.no_rewrite = "yes",
+        |s| s.aof_enabled = "0",
+        |s| s.aof_status = "err",
+    ];
+    for mutate in cases {
+        let mut s = FitServer::default();
+        mutate(&mut s);
+        assert_eq!(
+            block(server_fit(&mut s, true)).unwrap_err(),
+            Unfit::Durability
+        );
+        assert_eq!(block(server_fit(&mut s, false)), Ok(()));
+    }
+
+    let mut empty = FitServer {
+        eviction_reply: Some(Ok(Value::Array(Vec::new()))),
+        ..FitServer::default()
+    };
+    let err = block(crate::fit::eviction(&mut empty)).unwrap_err();
+    assert!(matches!(err, Unfit::Eviction(msg) if msg.contains("returned no value")));
+
+    let mut denied = FitServer {
+        eviction_reply: Some(Err(Fail {
+            denied: true,
+            text: "NOPERM config get denied".into(),
+            ..Fail::default()
+        })),
+        ..FitServer::default()
+    };
+    let err = block(crate::fit::eviction(&mut denied)).unwrap_err();
+    assert!(matches!(err, Unfit::Eviction(msg) if msg.contains("valkey inspect eviction policy:")));
+
+    let mut refused = FitServer {
+        eviction_reply: Some(Err(Fail {
+            refused: true,
+            text: "custom refusal".into(),
+            ..Fail::default()
+        })),
+        ..FitServer::default()
+    };
+    assert_eq!(
+        block(crate::fit::eviction(&mut refused)).unwrap_err(),
+        Unfit::Eviction("custom refusal".into())
+    );
+
+    let mut transient = FitServer {
+        eviction_reply: Some(Err(Fail {
+            text: "timed out".into(),
+            ..Fail::default()
+        })),
+        ..FitServer::default()
+    };
+    assert_eq!(
+        block(crate::fit::eviction(&mut transient)).unwrap_err(),
+        Unfit::Inspect("cannot inspect eviction policy")
+    );
+}
+
+#[test]
+fn fenced_exists_and_sweep_and_source_rows_batch_by_page() {
+    struct BatchServer {
+        exists_reply: Option<Value>,
+        moved_batches: Vec<usize>,
+        exists_batches: Vec<usize>,
+    }
+    impl Server for BatchServer {
+        fn call<'a>(&'a mut self, args: &'a [&'a [u8]]) -> Reply<'a, Value> {
+            let answer = match args[0] {
+                b"EVAL" if self.exists_reply.is_some() => self.exists_reply.take().unwrap(),
+                b"EVAL" if args[5] == b"M" => {
+                    self.moved_batches.push(args.len() - 6);
+                    data("OK")
+                }
+                b"SCAN" if args[3] == OLD => {
+                    let keys: Vec<Value> = (0..PAGE + 3)
+                        .map(|i| Value::Data(format!("busbar:key:{i}").into_bytes()))
+                        .collect();
+                    Value::Array(vec![data("0"), Value::Array(keys)])
+                }
+                b"SCAN" if args[3] == b"busbar155:metering:*" => Value::Array(vec![
+                    data("0"),
+                    Value::Array(vec![data("busbar155:metering:b0")]),
+                ]),
+                b"SCAN" => Value::Array(vec![data("0"), Value::Array(Vec::new())]),
+                b"SSCAN" => {
+                    let members: Vec<Value> = (0..PAGE + 5)
+                        .map(|i| Value::Data(format!("busbar:metering:b0:r{i}").into_bytes()))
+                        .collect();
+                    Value::Array(vec![data("0"), Value::Array(members)])
+                }
+                b"ZRANGE" => Value::Array(Vec::new()),
+                b"EXISTS" => {
+                    let keys = args.len() - 1;
+                    if keys > 1 {
+                        self.exists_batches.push(keys);
+                    }
+                    Value::Int(i64::try_from(keys).unwrap())
+                }
+                b"SCARD" | b"ZCARD" => Value::Int(0),
+                other => panic!("unexpected command {other:?}"),
+            };
+            Box::pin(async move { Ok(answer) })
+        }
+        fn peek<'a, R: Send + 'a>(
+            &'a mut self,
+            _key: &'a [u8],
+            _read: fn(&[u8]) -> R,
+        ) -> Reply<'a, Option<R>> {
+            unreachable!()
+        }
+    }
+
+    let mut exists_srv = BatchServer {
+        exists_reply: Some(data("EXISTS busbar:v4:{01}:r:00:01")),
+        moved_batches: Vec::new(),
+        exists_batches: Vec::new(),
+    };
+    let err = block(fenced(&mut exists_srv, "token", b"I", &[])).unwrap_err();
+    assert_eq!(err.word, Some(Word::Unknown));
+
+    let mut batch_srv = BatchServer {
+        exists_reply: None,
+        moved_batches: Vec::new(),
+        exists_batches: Vec::new(),
+    };
+    let (found, _) = block(sweep(&mut batch_srv, "token", true)).unwrap();
+    assert_eq!(found, (PAGE + 3) as u64);
+    assert_eq!(batch_srv.moved_batches, [PAGE, 3]);
+
+    let counts = block(source_rows(&mut batch_srv, "token")).unwrap();
+    assert_eq!(counts[usize::from(table::ROW)], (PAGE + 5) as u64);
+    assert_eq!(batch_srv.exists_batches, [PAGE, 5]);
+}

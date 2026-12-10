@@ -435,3 +435,15 @@ fn every_1_5_x_bag_settles_to_a_budget_the_floor_opens() {
         assert_eq!(canonical(&settled)["input_budget"], 67_108_864, "{json}");
     }
 }
+
+#[test]
+fn unrecognized_durability_string_and_whitespace_only_input_are_refused() {
+    assert_eq!(
+        err(r#"{"url":"redis://h","input_budget":4096,"durability":"regional"}"#),
+        "invalid valkey plugin config: `durability` must be local, got a string"
+    );
+    assert_eq!(
+        err("   \t\r\n  "),
+        "invalid valkey plugin config: `url` is required (a redis:// connection string)"
+    );
+}

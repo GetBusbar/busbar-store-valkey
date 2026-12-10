@@ -2397,5 +2397,388 @@ fn discarded_wire_refuses_further_write_and_fill() {
     assert!(runtime.block_on(wire_read.fill()).is_err());
 }
 
+fn mock_reply_server(reply: &'static [u8]) -> (u16, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        let _ = peer.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = [0u8; 256];
+        let _ = peer.read(&mut buf);
+        peer.write_all(reply).unwrap();
+        peer.flush().unwrap();
+        while matches!(peer.read(&mut buf), Ok(n) if n > 0) {}
+    });
+    (port, handle)
+}
+
+#[test]
+fn wire_error_step_formats_every_need_err_variant() {
+    use busbar_plugin_sdk::typed::NeedErr;
+    for (err, want) in [
+        (NeedErr::Denied, "op: denied by policy"),
+        (NeedErr::Unavailable, "op: unavailable"),
+        (NeedErr::Timeout, "op: timed out"),
+        (NeedErr::Absent, "op: absent"),
+        (NeedErr::Taken, "op: taken"),
+        (NeedErr::Limit, "op: over a limit"),
+        (NeedErr::Tls, "op: the TLS handshake or certificate failed"),
+        (NeedErr::Closed, "op: closed by the peer"),
+        (NeedErr::Skipped, "op: skipped"),
+        (NeedErr::Invalid, "op: invalid"),
+    ] {
+        assert_eq!(crate::wire::WireError::step("op", err).to_string(), want);
+    }
+}
+
+#[test]
+fn wire_finish_reply_discards_trailing_bytes_and_keeps_clean_empty_wire() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let (port, handle) = mock_reply_server(b"+OK\r\n+EXTRA\r\n");
+    let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut wire = Wire::socket(stream);
+    runtime.block_on(wire.fill()).unwrap();
+    wire.input(|i| i.drain(..5));
+    wire.finish_reply();
+    assert!(!wire.is_clean());
+    assert!(wire.input(|i| i.is_empty()));
+    drop(wire);
+    handle.join().unwrap();
+
+    let (port, handle) = mock_reply_server(b"+OK\r\n");
+    let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut wire = Wire::socket(stream);
+    runtime.block_on(wire.fill()).unwrap();
+    wire.input(|i| i.drain(..5));
+    wire.finish_reply();
+    assert!(wire.is_clean());
+    drop(wire);
+    handle.join().unwrap();
+}
+
+#[test]
+fn conn_discards_wire_on_tainted_errors_and_preserves_script_load_errors() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    for reply in [
+        b"-NOAUTH Authentication required\r\n".as_slice(),
+        b"-READONLY You can't write against a read only replica\r\n",
+        b"-MASTERDOWN Link with MASTER is down\r\n",
+    ] {
+        let (port, handle) = mock_reply_server(reply);
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut conn = Conn::new(Wire::socket(stream));
+        let mut ping = cmd("PING");
+        let err = runtime.block_on(conn.request(&mut ping)).unwrap_err();
+        assert!(err.taints_connection());
+        assert!(!conn.wire().is_clean());
+        drop(conn);
+        handle.join().unwrap();
+
+        let (port, handle) = mock_reply_server(reply);
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut conn = Conn::new(Wire::socket(stream));
+        let mut ping = cmd("PING");
+        let err = runtime
+            .block_on(conn.query_in_place(ping.encoded().unwrap(), |_| ()))
+            .unwrap_err();
+        assert!(err.taints_connection());
+        assert!(!conn.wire().is_clean());
+        drop(conn);
+        handle.join().unwrap();
+    }
+
+    let (port, handle) = mock_reply_server(b"-ERR ordinary\r\n");
+    let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut conn = Conn::new(Wire::socket(stream));
+    let mut ping = cmd("PING");
+    assert!(runtime.block_on(conn.request(&mut ping)).is_err());
+    assert!(conn.wire().is_clean());
+    drop(conn);
+    handle.join().unwrap();
+
+    let script = Script {
+        body: "return 'OK'",
+        sha: OnceLock::new(),
+    };
+    let (port, handle) = mock_reply_server(b"-NOPERM script load denied\r\n");
+    let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut conn = Conn::new(Wire::socket(stream));
+    let err = runtime.block_on(script.sha(&mut conn, false)).unwrap_err();
+    assert!(err.is_capability_denial());
+    assert!(!err.mentions(SCRIPT_UNAVAILABLE));
+    drop(conn);
+    handle.join().unwrap();
+
+    let (port, handle) = mock_reply_server(b"$5\r\nshort\r\n");
+    let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut conn = Conn::new(Wire::socket(stream));
+    let err = runtime.block_on(script.sha(&mut conn, false)).unwrap_err();
+    assert!(err.mentions(SCRIPT_UNAVAILABLE));
+    drop(conn);
+    handle.join().unwrap();
+}
+
+#[test]
+fn fault_maps_every_error_class() {
+    use crate::resp::ErrorKind;
+    assert_eq!(
+        fault(&RedisError::allocation(), "commit").code(),
+        failed::F_LIMIT
+    );
+    assert_eq!(
+        fault(&RedisError::refused("ERR V4_CORRUPT bad marker"), "read").code(),
+        failed::F_INTERNAL
+    );
+    assert_eq!(
+        fault(&RedisError::refused("ERR V4_RESOURCE too large"), "scan").code(),
+        codes::R_INVALID
+    );
+    assert_eq!(
+        fault(&RedisError::refused(SCRIPT_UNAVAILABLE), "commit").code(),
+        failed::F_UNAVAILABLE
+    );
+    assert_eq!(
+        fault(&RedisError::from((ErrorKind::Parse, "other")), "read").code(),
+        failed::F_UNAVAILABLE
+    );
+}
+
+#[test]
+fn guard_scan_args_and_commit_args_reject_invalid_inputs() {
+    let st = store(6379, 64 << 20);
+    let mut args = Args::new();
+    let bad_guard = wire::TimeGuard {
+        flags: 0x80,
+        _r: 0,
+        not_before: 0,
+        before: 0,
+    };
+    assert_eq!(
+        guard(&mut args, &bad_guard).unwrap_err().code(),
+        busbar_plugin_sdk::typed::store::Bad::Malformed
+            .fail()
+            .code()
+    );
+
+    let bad_scan = bounded_scan_request(b"p", None, 0, 1024);
+    assert_eq!(
+        st.scan_args_bytes(bad_scan.as_bytes()).unwrap_err().code(),
+        codes::R_INVALID
+    );
+    let zero_bytes = bounded_scan_request(b"p", None, 10, 0);
+    assert_eq!(
+        st.scan_args_bytes(zero_bytes.as_bytes())
+            .unwrap_err()
+            .code(),
+        codes::R_INVALID
+    );
+
+    let mut unpinned = Reply::new();
+    unpinned
+        .put_pod(
+            wire::tag::SCAN_HEAD,
+            &wire::ScanHead {
+                dataset: DATASET,
+                namespace: NS,
+                flags: wire::SCAN_FLAG_AFTER,
+                max_rows: 10,
+                generation: 0,
+                max_bytes: 1024,
+            },
+        )
+        .unwrap();
+    unpinned.put(wire::tag::SCAN_PREFIX, b"p").unwrap();
+    unpinned.put(wire::tag::SCAN_AFTER, b"p0").unwrap();
+    assert_eq!(
+        st.scan_args_bytes(unpinned.as_bytes()).unwrap_err().code(),
+        codes::R_INVALID
+    );
+
+    let mut unknown_flag = Reply::new();
+    unknown_flag
+        .put_pod(
+            wire::tag::SCAN_HEAD,
+            &wire::ScanHead {
+                dataset: DATASET,
+                namespace: NS,
+                flags: 0x80,
+                max_rows: 10,
+                generation: 0,
+                max_bytes: 1024,
+            },
+        )
+        .unwrap();
+    unknown_flag.put(wire::tag::SCAN_PREFIX, b"p").unwrap();
+    assert_eq!(
+        st.scan_args_bytes(unknown_flag.as_bytes())
+            .unwrap_err()
+            .code(),
+        busbar_plugin_sdk::typed::store::Bad::Malformed
+            .fail()
+            .code()
+    );
+
+    let wrong_ds = slot::Commit {
+        head: slot::CommitHead {
+            id: wire::AttemptId {
+                dataset: [99; 16],
+                writer: WRITER,
+                operation: [1; 16],
+                writer_epoch: 1,
+                execution_epoch: 1,
+            },
+            codec: wire::CODEC_VERSION,
+            guard: NO_GUARD,
+            slot: CommitSlot::SelfFenced,
+            fences: Vec::new(),
+        },
+        predicates: Vec::new(),
+        mutations: Vec::new(),
+        result: b"",
+    };
+    assert_eq!(
+        st.commit_args(&wrong_ds, 0, &[0; 32]).unwrap_err().code(),
+        codes::R_INVALID
+    );
+
+    let mut bad_codec = wrong_ds.clone();
+    bad_codec.head.id.dataset = DATASET;
+    bad_codec.head.codec = wire::CODEC_VERSION + 1;
+    assert_eq!(
+        st.commit_args(&bad_codec, 0, &[0; 32]).unwrap_err().code(),
+        codes::R_INVALID
+    );
+
+    let mut bad_cond = wrong_ds.clone();
+    bad_cond.head.id.dataset = DATASET;
+    bad_cond.predicates.push(Cond {
+        namespace: NS,
+        tag: 99,
+        key: b"k",
+        expected: b"",
+    });
+    assert_eq!(
+        st.commit_args(&bad_cond, 0, &[0; 32]).unwrap_err().code(),
+        busbar_plugin_sdk::typed::store::Bad::Malformed
+            .fail()
+            .code()
+    );
+
+    let mut bad_mut = wrong_ds;
+    bad_mut.head.id.dataset = DATASET;
+    bad_mut.mutations.push(Mut {
+        namespace: NS,
+        tag: 99,
+        key: b"k",
+        value: b"",
+        exact_length: 0,
+    });
+    assert_eq!(
+        st.commit_args(&bad_mut, 0, &[0; 32]).unwrap_err().code(),
+        busbar_plugin_sdk::typed::store::Bad::Malformed
+            .fail()
+            .code()
+    );
+}
+
+#[test]
+fn malformed_script_answers_are_rejected_with_expected_codes() {
+    let st = store(6379, 64 << 20);
+    let ts = 1u64.to_le_bytes();
+
+    let mut out = Values::new();
+    assert_eq!(
+        st.read_answer(&[b"bogus", &ts], 0, &mut out)
+            .unwrap_err()
+            .code(),
+        failed::F_INTERNAL
+    );
+    assert_eq!(
+        st.read_answer(&[b"values", b"short", b""], 0, &mut out)
+            .unwrap_err()
+            .code(),
+        failed::F_INTERNAL
+    );
+    let bad_tag_record = [&5u32.to_le_bytes()[..], &[2, 1, 2, 3, 4]].concat();
+    assert_eq!(
+        st.read_answer(&[b"values", &ts, &bad_tag_record], 1, &mut out)
+            .unwrap_err()
+            .code(),
+        failed::F_INTERNAL
+    );
+    let trailing = [&0u32.to_le_bytes()[..], &[9]].concat();
+    assert_eq!(
+        st.read_answer(&[b"values", &ts, &trailing], 1, &mut out)
+            .unwrap_err()
+            .code(),
+        failed::F_INTERNAL
+    );
+
+    let mut rows = busbar_plugin_sdk::typed::store::Rows::new();
+    assert_eq!(
+        st.scan_answer(&[b"page", &ts, b"", b"next", b"0"], &mut rows)
+            .unwrap_err()
+            .code(),
+        failed::F_INTERNAL
+    );
+    assert_eq!(
+        st.scan_answer(&[b"page", &ts, b"", b"", b"2"], &mut rows)
+            .unwrap_err()
+            .code(),
+        failed::F_INTERNAL
+    );
+    assert_eq!(
+        st.scan_answer(&[b"refused"], &mut rows).unwrap_err().code(),
+        codes::R_INVALID
+    );
+    assert_eq!(
+        st.scan_answer(&[b"bogus"], &mut rows).unwrap_err().code(),
+        failed::F_INTERNAL
+    );
+
+    assert_eq!(
+        st.commit_answer(&[b"refused"]).unwrap_err().code(),
+        codes::R_INVALID
+    );
+    assert_eq!(
+        st.commit_answer(&[b"corrupt"]).unwrap_err().code(),
+        failed::F_INTERNAL
+    );
+    assert_eq!(
+        st.commit_answer(&[b"unknown_tag", &ts]).unwrap_err().code(),
+        failed::F_UNAVAILABLE
+    );
+    assert_eq!(
+        st.commit_answer(&[b"applied", b"short"])
+            .unwrap_err()
+            .code(),
+        failed::F_UNAVAILABLE
+    );
+    assert_eq!(
+        st.commit_answer(&[b"onlyone"]).unwrap_err().code(),
+        failed::F_UNAVAILABLE
+    );
+
+    assert_eq!(
+        st.clock_answer(&[b"values", &ts, b"extra"])
+            .unwrap_err()
+            .code(),
+        failed::F_INTERNAL
+    );
+    assert_eq!(
+        st.clock_answer(&[b"time", &ts]).unwrap_err().code(),
+        failed::F_INTERNAL
+    );
+}
+
 #[path = "rc1_promises.rs"]
 mod rc1_promises;

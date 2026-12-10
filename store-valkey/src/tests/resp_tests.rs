@@ -308,3 +308,141 @@ fn tag_shape_distinguishes_nil_from_unknown_tag_bytes() {
     assert_eq!(tag_shape(None), "nil");
     assert_eq!(tag_shape(Some(&b'?')), "unknown");
 }
+
+#[test]
+fn is_capability_denial_matches_only_permanent_denials() {
+    for msg in [
+        "NOPERM User default has no permissions to run 'get'",
+        "ERR unknown command 'FOO'",
+        "ERR unknown subcommand 'BAR'",
+        "ERR wrong number of arguments for 'get' command",
+    ] {
+        assert!(
+            RedisError::server(msg.into()).is_capability_denial(),
+            "{msg}"
+        );
+    }
+    for msg in [
+        "LOADING Redis is loading the dataset in memory",
+        "BUSY Redis is busy running a script",
+        "OOM command not allowed when used memory > 'maxmemory'",
+        "MASTERDOWN Link with MASTER is down",
+        "READONLY You can't write against a read only replica",
+        "NOAUTH Authentication required",
+        "ERR syntax error",
+    ] {
+        assert!(
+            !RedisError::server(msg.into()).is_capability_denial(),
+            "{msg}"
+        );
+    }
+    assert!(!RedisError::allocation().is_capability_denial());
+    assert!(!RedisError::refused("NOPERM").is_capability_denial());
+    assert!(!RedisError::io(WireError("NOPERM".into())).is_capability_denial());
+}
+
+#[test]
+fn taints_connection_and_handshake_config_match_expected_server_errors() {
+    for msg in [
+        "NOAUTH Authentication required.",
+        "READONLY You can't write against a read only replica.",
+        "MASTERDOWN Link with MASTER is down.",
+    ] {
+        assert!(RedisError::server(msg.into()).taints_connection(), "{msg}");
+    }
+    for msg in ["ERR other", "NOPERM denied", "NOSCRIPT missing"] {
+        assert!(!RedisError::server(msg.into()).taints_connection(), "{msg}");
+    }
+    assert!(!RedisError::allocation().taints_connection());
+
+    for msg in [
+        "WRONGPASS invalid username-password pair",
+        "NOPERM User has no permissions",
+        "ERR AUTH <password> called without any password configured",
+        "ERR DB index is out of range",
+    ] {
+        assert!(
+            RedisError::server(msg.into()).is_handshake_config(),
+            "{msg}"
+        );
+    }
+    for msg in ["ERR other", "LOADING", "BUSY", "NOAUTH"] {
+        assert!(
+            !RedisError::server(msg.into()).is_handshake_config(),
+            "{msg}"
+        );
+    }
+    assert!(!RedisError::allocation().is_handshake_config());
+}
+
+#[test]
+fn answer_in_place_handles_nil_max_answer_type_errors_and_server_errors() {
+    assert!(answer_in_place(b"*-1\r\n").unwrap().as_slice().is_empty());
+    assert!(answer_in_place(b"$-1\r\n").unwrap().as_slice().is_empty());
+    assert_eq!(
+        answer_in_place(b"*3\r\n$3\r\none\r\n$-1\r\n$3\r\ntwo\r\n")
+            .unwrap()
+            .as_slice(),
+        [&b"one"[..], &b""[..], &b"two"[..]]
+    );
+    assert_eq!(
+        answer_in_place(b"*5\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\nd\r\n$1\r\ne\r\n")
+            .unwrap()
+            .as_slice(),
+        [&b"a"[..], &b"b"[..], &b"c"[..], &b"d"[..], &b"e"[..]]
+    );
+    assert!(answer_in_place(
+        b"*6\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\nd\r\n$1\r\ne\r\n$1\r\nf\r\n"
+    )
+    .unwrap()
+    .as_slice()
+    .is_empty());
+
+    for (raw, expected) in [
+        (b":42\r\n".as_slice(), "expected a bulk string, got integer"),
+        (
+            b"*2\r\n$1\r\na\r\n+OK\r\n",
+            "expected a bulk string, got status",
+        ),
+        (b"?bad\r\n", "expected a bulk string, got unknown"),
+        (b"", "expected a bulk string, got nil"),
+    ] {
+        let err = match answer_in_place(raw) {
+            Err(e) => e,
+            Ok(_) => panic!("expected TypeError for {raw:?}"),
+        };
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+
+    let err = match answer_in_place(b"-ERR boom\r\n") {
+        Err(e) => e,
+        Ok(_) => panic!("expected server error"),
+    };
+    assert_eq!(err.to_string(), "ERR boom");
+}
+
+#[test]
+fn max_reply_depth_32_passes_and_33_is_refused() {
+    let at_cap = format!("{}:1\r\n", "*1\r\n".repeat(MAX_REPLY_DEPTH));
+    assert!(Frame::within(None)
+        .measure(at_cap.as_bytes())
+        .unwrap()
+        .is_some());
+    assert!(parse(at_cap.as_bytes()).unwrap().is_some());
+
+    let over_cap = format!("{}:1\r\n", "*1\r\n".repeat(MAX_REPLY_DEPTH + 1));
+    assert!(Frame::within(None).measure(over_cap.as_bytes()).is_err());
+    assert!(parse(over_cap.as_bytes()).is_err());
+}
+
+#[test]
+fn cold_helpers_escape_non_utf8_and_control_bytes() {
+    assert_eq!(
+        crate::cold::lossy_line(b"ERR \xff\xfe\r\nbad"),
+        "ERR \u{FFFD}\u{FFFD}\r\nbad"
+    );
+    assert_eq!(
+        crate::cold::printable(b"k:\xff\x1b[2J\x00\n"),
+        "k:\u{FFFD}\\u{1b}[2J\\u{0}\\n"
+    );
+}
