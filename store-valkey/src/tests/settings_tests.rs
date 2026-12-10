@@ -350,8 +350,9 @@ fn the_budget_reads_every_whole_number_the_schema_admits() {
     assert_eq!(budget("1e3"), 1000);
     assert_eq!(budget("18446744073709551615"), isize::MAX as usize);
     assert_eq!(budget("1e30"), isize::MAX as usize);
-    assert_eq!(budget("1e400"), isize::MAX as usize);
-    for bad in ["0", "0.0", "-1", "-1e3", "1.5", "\"4096\"", "null", "true"] {
+    for bad in [
+        "0", "0.0", "-1", "-1e3", "1.5", "1e400", "\"4096\"", "null", "true",
+    ] {
         assert_eq!(
             err(&format!(
                 r#"{{"url":"redis://h","durability":"local","input_budget":{bad}}}"#
@@ -433,4 +434,16 @@ fn every_1_5_x_bag_settles_to_a_budget_the_floor_opens() {
         assert!(budget_floor(settled.budget).is_ok(), "{json}");
         assert_eq!(canonical(&settled)["input_budget"], 67_108_864, "{json}");
     }
+}
+
+#[test]
+fn unrecognized_durability_string_and_whitespace_only_input_are_refused() {
+    assert_eq!(
+        err(r#"{"url":"redis://h","input_budget":4096,"durability":"regional"}"#),
+        "invalid valkey plugin config: `durability` must be local, got a string"
+    );
+    assert_eq!(
+        err("   \t\r\n  "),
+        "invalid valkey plugin config: `url` is required (a redis:// connection string)"
+    );
 }

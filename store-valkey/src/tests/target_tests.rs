@@ -422,3 +422,102 @@ fn the_split_reads_each_part_as_url_did() {
         assert!(split(refused).is_err(), "{refused}");
     }
 }
+
+#[test]
+fn unix_socket_urls_refuse_fragments() {
+    for url in [
+        "unix:///tmp/valkey.sock#frag",
+        "redis+unix:///tmp/valkey.sock#insecure",
+        "valkey+unix:///tmp/valkey.sock#x",
+    ] {
+        assert_eq!(
+            parse_target(url).expect_err(url).to_string(),
+            "a URL fragment is not supported - InvalidClientConfig",
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn target_covers_ipv6_wildcard_missing_host_userinfo_query_and_dot_segments() {
+    assert_eq!(
+        parse_target("redis://[::]:6379/0").unwrap_err().to_string(),
+        "Cannot connect to a wildcard address (0.0.0.0 or ::) - InvalidClientConfig"
+    );
+    assert_eq!(
+        parse_target("redis:///0").unwrap_err().to_string(),
+        "Missing hostname - InvalidClientConfig"
+    );
+    assert_eq!(
+        parse_target("redis://%FF:pw@h:6379/0")
+            .unwrap_err()
+            .to_string(),
+        "Username is not valid UTF-8 string - InvalidClientConfig"
+    );
+    assert_eq!(
+        parse_target("redis://u:%FF@h:6379/0")
+            .unwrap_err()
+            .to_string(),
+        "Password is not valid UTF-8 string - InvalidClientConfig"
+    );
+
+    let user_only = parse_target("redis://alice@h:6379/0").unwrap();
+    assert!(user_only.auth.is_none());
+
+    let pw = test_secret("qpw");
+    for url in [
+        format!("redis://127.0.0.1:6379/0?password={pw}"),
+        format!("redis://127.0.0.1:6379/0?password={pw}&extra=1"),
+    ] {
+        let err = parse_target(&url).unwrap_err().to_string();
+        assert!(!err.contains(&pw), "{url}: {err}");
+        assert!(err.contains("withheld"), "{url}: {err}");
+    }
+
+    for bad_unix in [
+        "unix://remote/run/v.sock",
+        "unix://[::1]/run/v.sock",
+        "unix:relative.sock",
+    ] {
+        assert_eq!(
+            parse_target(bad_unix).unwrap_err().to_string(),
+            "Missing path - InvalidClientConfig",
+            "{bad_unix}"
+        );
+    }
+    assert_eq!(
+        parse_target("redis+unix://localhost/run/v.sock")
+            .unwrap()
+            .addr,
+        "unix:/run/v.sock"
+    );
+    assert!(parse_target("valkey+unix:///run/v.sock?user=al&pass=")
+        .unwrap()
+        .auth
+        .is_none());
+    let multi = parse_target(
+        "valkey+unix:///run/v.sock?user=a&user=b&pass=p1&pass=p2&db=1&db=4&protocol=resp2",
+    )
+    .unwrap();
+    assert_eq!(multi.db, 4);
+    assert_auth(&multi, Some("b"), "p2");
+    assert_eq!(
+        parse_target("valkey+unix:///run/v.sock?protocol=9")
+            .unwrap_err()
+            .to_string(),
+        "Invalid protocol version - InvalidClientConfig: 9"
+    );
+
+    assert_eq!(parse_target("redis://h/a/../2").unwrap().db, 2);
+    assert_eq!(
+        parse_target("unix:///a/b/../%2e/v.sock").unwrap().addr,
+        "unix:/a/v.sock"
+    );
+    assert_eq!(
+        parse_target("unix:///a/b/%2e%2e/c/.%2e/d/%2e./v.sock")
+            .unwrap()
+            .addr,
+        "unix:/a/v.sock"
+    );
+    assert_eq!(parse_target("unix:///a/b/..").unwrap().addr, "unix:/a/");
+}

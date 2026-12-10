@@ -90,7 +90,7 @@ pub(crate) mod cut {
 }
 
 /// The store's package name: the name its stamp and its signed tarball carry.
-pub const NAME: &str = "busbar-store-valkey";
+pub(crate) const NAME: &str = "busbar-store-valkey";
 
 /// Lower-case hex of `bytes` as it displays: the collision-free spelling of a caller-supplied
 /// component inside a key or field name (hex contains no separator character), written where it

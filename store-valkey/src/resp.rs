@@ -40,7 +40,7 @@ impl Decimal {
 
 /// What kind of failure a [`RedisError`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorKind {
+pub(crate) enum ErrorKind {
     /// A reply that does not convert to the type asked for.
     TypeError,
     /// A reply that does not parse as RESP.
@@ -74,6 +74,7 @@ impl fmt::Display for Detail {
 #[derive(Debug, Clone)]
 enum Repr {
     Allocation,
+    Limit(&'static str),
     General(ErrorKind, &'static str, Option<Detail>),
     Server(String),
     Io(String),
@@ -84,7 +85,7 @@ enum Repr {
 /// A command's failure. Its text is the upstream driver's shape (`desc - Kind: detail`), so the
 /// store's error strings read as they did.
 #[derive(Debug, Clone)]
-pub struct RedisError {
+pub(crate) struct RedisError {
     repr: Repr,
 }
 
@@ -99,6 +100,16 @@ impl RedisError {
         matches!(self.repr, Repr::Allocation)
     }
 
+    fn limit(what: &'static str) -> Self {
+        Self {
+            repr: Repr::Limit(what),
+        }
+    }
+
+    pub(crate) fn is_limit(&self) -> bool {
+        matches!(self.repr, Repr::Limit(_))
+    }
+
     /// A connector failure: its sentence, taken as it is.
     #[must_use]
     pub(crate) fn io(e: WireError) -> Self {
@@ -110,7 +121,7 @@ impl RedisError {
     /// The store's own refusal (a script the server lost, a refused URL form): `text` reads verbatim, in the
     /// siblings' `<op>: <reason>` shape.
     #[must_use]
-    pub fn refused(text: impl Into<String>) -> Self {
+    pub(crate) fn refused(text: impl Into<String>) -> Self {
         Self {
             repr: Repr::Refused(text.into()),
         }
@@ -119,7 +130,7 @@ impl RedisError {
     /// Whether this is a store refusal ([`RedisError::refused`]), which reaches the caller as
     /// written.
     #[must_use]
-    pub fn is_refusal(&self) -> bool {
+    pub(crate) fn is_refusal(&self) -> bool {
         matches!(self.repr, Repr::Refused(_))
     }
 
@@ -127,7 +138,7 @@ impl RedisError {
     /// or will not execute this command. Transient server errors (`LOADING`, `BUSY`, `OOM`,
     /// `MASTERDOWN`, `READONLY`, `NOAUTH`) are **not** capability denials.
     #[must_use]
-    pub fn is_capability_denial(&self) -> bool {
+    pub(crate) fn is_capability_denial(&self) -> bool {
         let text = match &self.repr {
             Repr::Server(t) => t.as_str(),
             _ => return false,
@@ -136,6 +147,28 @@ impl RedisError {
             || text.starts_with("ERR unknown command")
             || text.starts_with("ERR unknown subcommand")
             || text.starts_with("ERR wrong number of arguments")
+    }
+
+    /// Whether this server error means the connection can no longer serve clean ops (unauthenticated,
+    /// read-only replica, or server down) and must be discarded rather than pooled.
+    pub(crate) fn taints_connection(&self) -> bool {
+        let text = match &self.repr {
+            Repr::Server(t) => t.as_str(),
+            _ => return false,
+        };
+        text.starts_with("NOAUTH") || text.starts_with("READONLY") || text.starts_with("MASTERDOWN")
+    }
+
+    /// Whether this server error during handshake is a permanent auth or database config refusal.
+    pub(crate) fn is_handshake_config(&self) -> bool {
+        let text = match &self.repr {
+            Repr::Server(t) => t.as_str(),
+            _ => return false,
+        };
+        text.starts_with("WRONGPASS")
+            || text.starts_with("NOPERM")
+            || text.starts_with("ERR AUTH")
+            || text.starts_with("ERR DB index is out of range")
     }
 
     /// Whether the server answered `NOSCRIPT`: an `EVALSHA` whose script it does not hold (nothing
@@ -159,6 +192,7 @@ impl RedisError {
                         }
                     }
             }
+            Repr::Limit(text) => text.contains(needle),
             Repr::Server(text) | Repr::Io(text) | Repr::Refused(text) => text.contains(needle),
         }
     }
@@ -202,6 +236,7 @@ impl fmt::Display for RedisError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.repr {
             Repr::Allocation => f.write_str("command encoding exceeds an allocation limit"),
+            Repr::Limit(text) => write!(f, "invalid RESP reply - {:?}: {text}", ErrorKind::Parse),
             Repr::General(kind, desc, detail) => {
                 write!(f, "{desc} - {kind:?}")?;
                 match detail {
@@ -227,11 +262,11 @@ impl fmt::Display for RedisError {
 impl std::error::Error for RedisError {}
 
 /// A command's result.
-pub type RedisResult<T> = Result<T, RedisError>;
+pub(crate) type RedisResult<T> = Result<T, RedisError>;
 
 /// One RESP2 reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Value {
+pub(crate) enum Value {
     /// The null bulk string or array.
     Nil,
     /// An integer.
@@ -305,7 +340,7 @@ pub(crate) fn length(t: &[u8]) -> RedisResult<Option<i64>> {
 
 /// Where a measuring walk of one reply has got to, so a reply that arrives over many fills is
 /// measured once, each element looked at once, not again from byte 0 at every fill. Valid only
-/// while the buffer it measures only grows; start afresh ([`Frame::default`]) after a reply is
+/// while the buffer it measures only grows; start afresh ([`Frame::within`]) after a reply is
 /// drained.
 #[derive(Debug)]
 struct Frame {
@@ -356,19 +391,22 @@ impl Frame {
                 return Ok(None);
             };
             if self.at >= self.max_bytes {
-                return Err(bad("reply exceeds the byte limit"));
+                return Err(RedisError::limit("reply exceeds the byte limit"));
             }
             let from = self.at + 1;
             let search = self.searched.max(from);
             let Some((_, next)) = line(buf, search) else {
                 if buf.len().saturating_sub(from) > MAX_REPLY_LINE {
-                    return Err(bad("reply line exceeds the limit"));
+                    return Err(RedisError::limit("reply line exceeds the limit"));
                 }
                 self.searched = buf.len().saturating_sub(1).max(from);
                 return Ok(None);
             };
-            if next - from > MAX_REPLY_LINE || next > self.max_bytes {
-                return Err(bad("reply line exceeds the limit"));
+            if next - from > MAX_REPLY_LINE {
+                return Err(RedisError::limit("reply line exceeds the limit"));
+            }
+            if next > self.max_bytes {
+                return Err(RedisError::limit("reply exceeds the byte limit"));
             }
             let text = &buf[from..next - 2];
             self.searched = 0;
@@ -387,7 +425,7 @@ impl Frame {
                             .and_then(|end| end.checked_add(2))
                             .ok_or_else(|| bad("a bulk length overflows"))?;
                         if after > self.max_bytes {
-                            return Err(bad("reply exceeds the byte limit"));
+                            return Err(RedisError::limit("reply exceeds the byte limit"));
                         }
                         if buf.len() < after {
                             return Ok(None);
@@ -407,7 +445,7 @@ impl Frame {
                     if let Some(n) = n.filter(|&n| n > 0) {
                         self.elements = self.elements.saturating_add(n.unsigned_abs());
                         if self.elements > MAX_REPLY_ELEMENTS {
-                            return Err(bad("reply exceeds the array element limit"));
+                            return Err(RedisError::limit("reply exceeds the array element limit"));
                         }
                         // This array is one of its parent's elements: counted before its items.
                         self.open[top] -= 1;
@@ -444,7 +482,7 @@ const ROOM: usize = 128;
 /// leads them: from its first argument to the wire, a command is this one buffer, a script call
 /// included. It wipes its bytes when dropped and whenever it outgrows an allocation, as arguments
 /// may carry secrets.
-pub struct Args {
+pub(crate) struct Args {
     /// `ROOM` bytes of room (the lead right-aligned in it), then the encoded arguments.
     buf: SecureVec,
     /// Encoding failed; no partial command may be submitted.
@@ -557,7 +595,7 @@ impl Args {
     }
 
     /// One bulk string: `bytes`.
-    pub fn bulk(&mut self, bytes: &[u8]) {
+    pub(crate) fn bulk(&mut self, bytes: &[u8]) {
         self.open(bytes.len());
         self.raw(bytes);
         self.close();
@@ -652,7 +690,8 @@ fn tag_shape(tag: Option<&u8>) -> &'static str {
         Some(b':') => "integer",
         Some(b'*') => "array",
         Some(b'-') => "error",
-        _ => "nil",
+        None => "nil",
+        Some(_) => "unknown",
     }
 }
 
@@ -739,7 +778,7 @@ fn answer_in_place(buf: &[u8]) -> RedisResult<Answer<'_>> {
 
 /// ONE OP'S CONNECTION to the server, over its [`Wire`].
 #[derive(Debug)]
-pub struct Conn {
+pub(crate) struct Conn {
     wire: Wire,
     reply_budget: Option<usize>,
 }
@@ -848,7 +887,11 @@ impl Conn {
                 }
             };
             if let Some(answered) = got {
-                self.wire.finish_reply();
+                if answered.as_ref().is_err_and(RedisError::taints_connection) {
+                    self.wire.discard();
+                } else {
+                    self.wire.finish_reply();
+                }
                 return answered;
             }
             self.fill_reply().await?;
@@ -862,7 +905,13 @@ impl Conn {
     pub(crate) async fn request(&mut self, command: &mut Args) -> RedisResult<Value> {
         self.send(command.encoded()?).await?;
         match self.read().await? {
-            Value::Error(e) => Err(RedisError::server(e)),
+            Value::Error(e) => {
+                let err = RedisError::server(e);
+                if err.taints_connection() {
+                    self.wire.discard();
+                }
+                Err(err)
+            }
             v => Ok(v),
         }
     }

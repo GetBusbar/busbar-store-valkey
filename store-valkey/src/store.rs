@@ -70,8 +70,7 @@ impl Script {
                 [sha] => <[u8; SHA_LEN]>::try_from(*sha).ok(),
                 _ => None,
             })
-            .await
-            .map_err(|e| if e.is_allocation() { e } else { unavailable() })?
+            .await?
             .ok_or_else(unavailable)?;
         if !sha.iter().all(u8::is_ascii_hexdigit) || *self.sha.get_or_init(|| sha) != sha {
             return Err(unavailable());
@@ -162,6 +161,8 @@ pub(crate) fn corrupt() -> Fail {
 pub(crate) fn fault(error: &RedisError, op: &str) -> Fail {
     if error.is_allocation() {
         Fail::failed(failed::F_LIMIT)
+    } else if error.is_limit() {
+        crate::cold::limit_in(op, error)
     } else if error.mentions("V4_CORRUPT") {
         corrupt()
     } else if error.mentions("V4_REPLY_BUDGET") {
@@ -232,7 +233,8 @@ impl std::fmt::Debug for ValkeyStore {
 }
 
 /// Dial one connection to `target` and make it ready (AUTH, SELECT) unless the host handed back a pooled one
-/// this store already set up. The failure is a fixed sentence, never a byte that crossed the connection.
+/// this store already set up. Transport failures map to fixed sentences; permanent handshake auth/config
+/// errors map to `R_CONFIG` and other handshake errors to `F_UNAVAILABLE` with control characters escaped.
 pub(crate) async fn dial(
     cx: Ctx<'static>,
     target: &Target,
@@ -262,9 +264,16 @@ pub(crate) async fn dial(
     c.reply_budget(budget);
     if !known {
         if let Err(e) = handshake(target, &mut c).await {
+            if let Ok(mut known) = ready.lock() {
+                known.remove(&c.wire().pooled());
+            }
             c.wire().discard();
             c.into_wire().close().await;
-            return Err(crate::cold::unavailable_in("connect", &e));
+            return Err(if e.is_handshake_config() {
+                crate::cold::config_in("connect", &e)
+            } else {
+                crate::cold::unavailable_in("connect", &e)
+            });
         }
     }
     Ok(c)
@@ -282,8 +291,8 @@ async fn handshake(target: &Target, c: &mut Conn) -> Result<(), RedisError> {
     Ok(())
 }
 
-/// The op on connection `id` ended: one that ended clean is remembered as set up (the oldest forgotten to make room
-/// for a new one), one that did not is forgotten.
+/// The op on connection `id` ended: one that ended clean is remembered as set up (evicting the lowest-id entry
+/// when at capacity), and one that did not is forgotten.
 fn remember(known: &mut BTreeSet<u64>, id: u64, clean: bool) {
     if clean {
         if !known.contains(&id) {
@@ -530,7 +539,6 @@ impl ValkeyStore {
     /// One commit on `c`: the one `EVALSHA` of `commit.lua`, between the two crash-cut points (before it, after it;
     /// only tests arm them).
     async fn commit_on(&self, c: &mut Conn, args: &mut Args) -> Result<Committed, Fail> {
-        args.check().map_err(|e| fault(&e, "commit"))?;
         let mut cut = Cut::take(self.info.dataset);
         cut.at()?;
         let committed = run_script(c, &EVAL_COMMIT, args, |rows| self.commit_answer(rows))
