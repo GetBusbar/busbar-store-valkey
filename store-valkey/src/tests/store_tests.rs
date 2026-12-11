@@ -2780,6 +2780,9 @@ fn malformed_script_answers_are_rejected_with_expected_codes() {
     );
 }
 
+/// Static check of `commit.lua` publication command order and `self_closed` guard parity between
+/// ACL preflight and publication (marker placement only; runtime failure/recovery boundaries are
+/// qualified separately).
 #[test]
 fn commit_lua_publishes_effects_before_recording_applied_verdict() {
     let script = include_str!("../v4/commit.lua");
@@ -2811,7 +2814,12 @@ fn commit_lua_publishes_effects_before_recording_applied_verdict() {
     assert!(mset_at < zadd_at && zadd_at < del_close_at);
     assert!(del_close_at < hset_at);
     assert!(
-        pub_block.contains("not self_closed"),
+        pub_block
+            .contains("if not fenced_self and not self_closed and not redis.acl_check_cmd('HSET'"),
+        "self-closing commits must skip HSET in ACL preflight to match publication"
+    );
+    assert!(
+        pub_block.contains("if not fenced_self and not self_closed then redis.call('HSET'"),
         "self-closing slotted commits must not recreate their deleted slot hash"
     );
 }

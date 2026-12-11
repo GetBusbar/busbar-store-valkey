@@ -153,8 +153,6 @@ for _,d in ipairs(drops) do check_index(d[1]) end
 -- No authoritative write has occurred. Stage the slot bytes, reply and complete MSET arguments before
 -- publication. Tail calls avoid unpack's stack cap; native command allocation and crash recovery still require
 -- separate qualification.
-local packed
-if not fenced_self then packed='BVS1'..ARGV[6]..ARGV[4]..string.char(1)..n end
 local applied={'applied',n}
 local write_count,close_count=#writes,#closed
 local self_closed=false
@@ -163,11 +161,14 @@ if not fenced_self then
         if closed[j]==ARGV[3] then self_closed=true; break end
     end
 end
+local packed
+if not fenced_self and not self_closed then packed='BVS1'..ARGV[6]..ARGV[4]..string.char(1)..n end
 local function emit(i, ...)
     if i==0 then
-        -- Exact command/argument checks preserve ACL selector correlation. Check EVERY closure before
-        -- recording Applied; a later denied DEL must not leave an earlier closure or data published.
-        if not fenced_self and not redis.acl_check_cmd('HSET',ARGV[3],ARGV[5],packed) then
+        -- Exact command/argument checks preserve ACL selector correlation. Check EVERY publication
+        -- command actually executed by this commit before writing; a self-closing commit skips HSET
+        -- and must not require HSET permission in preflight.
+        if not fenced_self and not self_closed and not redis.acl_check_cmd('HSET',ARGV[3],ARGV[5],packed) then
             error('NOPERM store publication HSET denied')
         end
         if write_count>0 and not redis.acl_check_cmd('MSET',...) then
@@ -186,11 +187,13 @@ local function emit(i, ...)
                 error('NOPERM store publication DEL denied')
             end
         end
-        -- Publish effects before recording Verdict::Applied so a mid-script OOM under noeviction cannot
-        -- persist an Applied slot row without the commit's records, indexes and deletes. Reclaim deleted
-        -- keys first, then publish MSET payloads/generations and ZADD indexes, drop closed writers' slot
-        -- hashes, and record the slot verdict strictly last (omitting HSET when this commit closed its
-        -- own writer slot hash).
+        -- Reclaim deleted keys first, then publish MSET payloads/generations and ZADD indexes, drop
+        -- closed writers' slot hashes, and record the slot verdict strictly last (omitting HSET when
+        -- this commit closed its own writer slot hash). Placing the slot marker last avoids recording
+        -- Verdict::Applied ahead of an unexpected publication failure, though Valkey Lua scripts do
+        -- not roll back prior writes and Valkey 8.1.1's scriptVerifyOOM stops rejecting allocating
+        -- commands once a script is write-dirty (native OOM/failure recovery still requires separate
+        -- qualification).
         for _,d in ipairs(drops) do redis.call('ZREM',d[1],d[2]); redis.call('DEL',d[3]) end
         if write_count>0 then redis.call('MSET',...) end
         for _,a in ipairs(adds) do redis.call('ZADD',a[1],'0',a[2]) end
