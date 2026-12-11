@@ -2780,5 +2780,41 @@ fn malformed_script_answers_are_rejected_with_expected_codes() {
     );
 }
 
+#[test]
+fn commit_lua_publishes_effects_before_recording_applied_verdict() {
+    let script = include_str!("../v4/commit.lua");
+    let (_, after_emit) = script
+        .split_once("local function emit(i, ...)")
+        .expect("emit helper in commit.lua");
+    let (pub_block, _) = after_emit
+        .split_once("return applied")
+        .expect("applied return in commit.lua");
+    let zrem_at = pub_block
+        .find("redis.call('ZREM'")
+        .expect("ZREM publication");
+    let del_drop_at = pub_block
+        .find("redis.call('DEL',d[3])")
+        .expect("record DEL publication");
+    let mset_at = pub_block
+        .find("redis.call('MSET'")
+        .expect("MSET publication");
+    let zadd_at = pub_block
+        .find("redis.call('ZADD'")
+        .expect("ZADD publication");
+    let del_close_at = pub_block
+        .find("redis.call('DEL',closed[j])")
+        .expect("closure DEL publication");
+    let hset_at = pub_block
+        .find("redis.call('HSET'")
+        .expect("HSET Verdict::Applied publication");
+    assert!(zrem_at < del_drop_at && del_drop_at < mset_at);
+    assert!(mset_at < zadd_at && zadd_at < del_close_at);
+    assert!(del_close_at < hset_at);
+    assert!(
+        pub_block.contains("not self_closed"),
+        "self-closing slotted commits must not recreate their deleted slot hash"
+    );
+}
+
 #[path = "rc1_promises.rs"]
 mod rc1_promises;
