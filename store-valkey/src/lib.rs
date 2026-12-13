@@ -68,6 +68,9 @@ mod door;
 pub use door::PLUGIN;
 pub use store::ValkeyStore;
 
+#[cfg(test)]
+pub(crate) mod test_sha256;
+
 /// The crash cuts the native conformance subject arms, per dataset (tests only; see `store::Cut`).
 #[cfg(test)]
 pub(crate) mod cut {
