@@ -1630,11 +1630,13 @@ async fn usage<S: Server>(
                         [USAGE_BILLABLE_REQUESTS] = Cell::Int(v);
                 }
                 (_, Some((model, tier))) => {
-                    let row = models
-                        .entry(model)
-                        .or_insert_with(|| usage_row(window, bucket, model));
                     match USAGE_TIERS.iter().find(|(named, _)| *named == tier) {
-                        Some((_, at)) => row[*at] = Cell::Int(v),
+                        Some((_, at)) => {
+                            let row = models
+                                .entry(model)
+                                .or_insert_with(|| usage_row(window, bucket, model));
+                            row[*at] = Cell::Int(v);
+                        }
                         None => t.ignored += 1,
                     }
                 }
@@ -1791,7 +1793,13 @@ async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], R
                 head = 1;
             } else if let Some(rest) = field.strip_prefix(b"m:") {
                 if let Some(at) = rest.iter().rposition(|b| *b == b':') {
-                    models.insert(&rest[..at]);
+                    let tier = &rest[at + 1..];
+                    if USAGE_TIERS
+                        .iter()
+                        .any(|(named, _)| named.as_bytes() == tier)
+                    {
+                        models.insert(&rest[..at]);
+                    }
                 }
             }
         }
@@ -1819,12 +1827,17 @@ async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], R
         let mut iter = members
             .iter()
             .filter_map(|m| Some([SAVED, m.strip_prefix(LIVE)?].concat()));
+        let mut batches = 0usize;
         loop {
             batch.clear();
             batch.extend(iter.by_ref().take(PAGE));
             if batch.is_empty() {
                 break;
             }
+            if batches > 0 {
+                renew(s, lease).await?;
+            }
+            batches += 1;
             let mut exists: Vec<&[u8]> = Vec::with_capacity(1 + batch.len());
             exists.push(b"EXISTS");
             exists.extend(batch.iter().map(Vec::as_slice));
@@ -1845,8 +1858,13 @@ pub(crate) async fn detect<S: Server>(s: &mut S) -> Result<Arm, Refusal> {
         return verdict(&marker);
     }
     match get(s, SCHEMA).await? {
-        Some(value) if value == SENTINEL => match get(s, SAVED_SCHEMA).await?.as_deref() {
-            Some(b"6") => Ok(Arm::Redo),
+        Some(value) if value == SENTINEL => match get(s, SAVED_SCHEMA)
+            .await?
+            .as_deref()
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .and_then(|v| v.parse::<i64>().ok())
+        {
+            Some(6) => Ok(Arm::Redo),
             _ => Err(refuse(
                 Word::Unknown,
                 "busbar:schema is the 1.6 sentinel, but busbar:v4:metadata is absent and \
