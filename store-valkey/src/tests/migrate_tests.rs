@@ -300,6 +300,16 @@ impl Fake {
                         .collect(),
                 )
             }
+            ("TYPE", _) => Value::Status(
+                match self.keys.get(args[1]) {
+                    None => "none",
+                    Some(Item::Str(_)) => "string",
+                    Some(Item::Hash(_)) => "hash",
+                    Some(Item::Set(_)) => "set",
+                    Some(Item::Zset(_)) => "zset",
+                }
+                .into(),
+            ),
             ("ZCARD", _) | ("SCARD", _) => count(match self.keys.get(args[1]) {
                 None => 0,
                 Some(Item::Zset(m)) => m.len(),
@@ -420,7 +430,22 @@ impl Fake {
         }
         let saved = |k: &[u8]| [b"busbar155:".as_slice(), &k[7..]].concat();
         match mode {
-            b"P" | b"F" => {
+            b"F" => {
+                if self.keys.contains_key(META) {
+                    return data(format!("LIVE {}", String::from_utf8_lossy(META)));
+                }
+                for k in STUBS {
+                    if self.keys.contains_key(k) {
+                        return data(format!("LIVE {}", String::from_utf8_lossy(k)));
+                    }
+                }
+                for k in STUBS {
+                    self.keys.insert(k.to_vec(), Item::Str(SENTINEL.to_vec()));
+                }
+                self.keys.remove(LOCK);
+                self.keys.insert(META.to_vec(), Item::Str(rest[0].to_vec()));
+            }
+            b"P" => {
                 let mut old = Vec::new();
                 for k in STUBS {
                     let is_old = match self.keys.get(k) {
@@ -439,10 +464,6 @@ impl Fake {
                         self.keys.insert(saved(k), v);
                     }
                     self.keys.insert(k.to_vec(), Item::Str(SENTINEL.to_vec()));
-                }
-                if mode == b"F" {
-                    self.keys.remove(LOCK);
-                    self.keys.insert(META.to_vec(), Item::Str(rest[0].to_vec()));
                 }
             }
             b"M" => {
@@ -496,6 +517,11 @@ impl Fake {
                 }
             }
             b"C" => {
+                for k in STUBS {
+                    if self.keys.get(k) != Some(&Item::Str(SENTINEL.to_vec())) {
+                        return data(format!("LIVE {}", String::from_utf8_lossy(k)));
+                    }
+                }
                 self.keys.remove(LOCK);
                 self.keys.insert(META.to_vec(), Item::Str(rest[0].to_vec()));
             }
@@ -2057,6 +2083,8 @@ fn fenced_exists_and_sweep_and_source_rows_batch_by_page() {
                     self.moved_batches.push(args.len() - 6);
                     data("OK")
                 }
+                b"EVAL" if args[5] == b"R" => data("OK"),
+                b"TYPE" => Value::Status("set".into()),
                 b"SCAN" if args[3] == OLD => {
                     let keys: Vec<Value> = (0..PAGE + 3)
                         .map(|i| Value::Data(format!("busbar:key:{i}").into_bytes()))
@@ -2175,4 +2203,51 @@ fn oversized_denylist_row_is_refused_in_preflight_and_redo_for_sdk_and_resp_scan
         redo.keys.keys().all(|k| !k.starts_with(b"busbar:v4:")),
         "no native marker or IMPORT rows remain after refusal"
     );
+}
+
+#[test]
+fn redo_refuses_to_purge_live_non_import_v4_keys_when_metadata_is_deleted() {
+    let mut fake = Fake::fixture();
+    block(run(&mut fake, &plan(true), &mut admits)).expect("initial upgrade succeeds");
+    let live_key = format!("busbar:v4:{{{}}}:r:0102030405060708:aabb", Hex(&[1; 16]));
+    fake.put(&live_key, Item::Str(b"live-post-upgrade-row".to_vec()));
+    fake.keys.remove(META);
+    fake.reboot();
+
+    assert_eq!(block(detect(&mut fake)), Ok(Arm::Redo));
+    let refusal = block(run(&mut fake, &plan(true), &mut admits))
+        .expect_err("redo must refuse when live non-IMPORT v4 keys exist");
+    assert_eq!(refusal.word, Some(Word::Unknown), "{refusal:?}");
+    assert_eq!(
+        fake.keys.get(live_key.as_bytes()),
+        Some(&Item::Str(b"live-post-upgrade-row".to_vec())),
+        "live post-upgrade v4 data must never be purged"
+    );
+}
+
+#[test]
+fn metering_bucket_with_colon_and_unknown_usage_text_fields_migrate_cleanly() {
+    let mut fake = Fake::fit().legacy();
+    let mut members = BTreeSet::new();
+    members.insert(s("busbar:metering:org:prod:row1"));
+    fake.put("busbar:metering:org:prod", Item::Set(members));
+    fake.put(
+        "busbar:metering:org:prod:row1",
+        Item::Hash(vec![(s("model"), s("gpt-5")), (s("requests"), s("7"))]),
+    );
+    fake.put(
+        "busbar:usage:org:prod:1700000000",
+        Item::Hash(vec![
+            (s("requests"), s("3")),
+            (s("note"), s("not-an-int")),
+            (s("m:ghost:future_tier"), s("99")),
+            (s("m:gpt-5:input"), s("42")),
+        ]),
+    );
+
+    let (arm, report) = block(run(&mut fake, &plan(true), &mut admits))
+        .expect("colon metering bucket and unknown usage fields migrate cleanly");
+    assert_eq!(arm, Arm::Migrate);
+    let report = report.expect("migrate report");
+    assert_eq!(report.tally.ignored, 2);
 }

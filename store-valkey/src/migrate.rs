@@ -74,6 +74,8 @@ const SCAN_LIMIT: usize = 1_000_000;
 const SCAN_BYTES: usize = 1 << 30;
 /// A read-only walk renews the lease once per this many cursor pages.
 const RENEW_PAGES: usize = 32;
+/// Per-key read walks renew the lease once per this many keys so slow RTTs never outlast the 30 s lease.
+const RENEW_ITEMS: usize = 64;
 /// An IMPORT write batch is flushed once it holds this many bytes, whatever its row count.
 const BATCH_BYTES: usize = 8 << 20;
 
@@ -160,7 +162,18 @@ if m=='F' or m=='C' then
   if not redis.acl_check_cmd('DEL',KEYS[1]) then error('NOPERM migration lease DEL denied') end
   if not redis.acl_check_cmd('SET',marker,ARGV[3]) then error('NOPERM migration marker SET denied') end
 end
-if m=='P' or m=='F' then
+if m=='F' then
+  local stubs={'busbar:schema','busbar:revision','busbar:denylist','busbar:audit'}
+  if redis.call('TYPE',marker).ok~='none' then return 'LIVE '..marker end
+  for _,k in ipairs(stubs) do
+    if redis.call('TYPE',k).ok~='none' then return 'LIVE '..k end
+    if not redis.acl_check_cmd('SET',k,'busbar-1.6') then error('NOPERM migration stub SET denied') end
+  end
+  for _,k in ipairs(stubs) do
+    redis.call('SET',k,'busbar-1.6')
+  end
+end
+if m=='P' then
   local stubs={'busbar:schema','busbar:revision','busbar:denylist','busbar:audit'}
   local old,destinations={},{}
   for i,k in ipairs(stubs) do
@@ -183,7 +196,7 @@ if m=='P' or m=='F' then
     if old[i] then redis.call('RENAME',k,destinations[i]) end
     redis.call('SET',k,'busbar-1.6')
   end
-  if m=='P' then return 'OK' end
+  return 'OK'
 end
 if m=='M' then
   for i=3,#ARGV do
@@ -214,6 +227,12 @@ if m=='D' then
     redis.call('DEL',ARGV[i])
   end
   return 'OK'
+end
+if m=='C' then
+  local stubs={'busbar:schema','busbar:revision','busbar:denylist','busbar:audit'}
+  for _,k in ipairs(stubs) do
+    if redis.call('TYPE',k).ok~='string' or redis.call('GET',k)~='busbar-1.6' then return 'LIVE '..k end
+  end
 end
 if m=='F' or m=='C' then
   -- No peer can interleave here. A failure before SET leaves no published marker; once
@@ -650,7 +669,9 @@ where
     if report.tally.recoverable > 0 {
         gate(report.tally.recoverable).map_err(|text| Refusal { word: None, text })?;
     }
-    // With no marker nothing under busbar:v4: was committed: an earlier attempt's IMPORT rows.
+    // Refuse before purging if busbar:v4:* holds any non-IMPORT key (e.g. a live post-upgrade
+    // 1.6 database whose metadata key was deleted). Only leftover IMPORT keys may be purged.
+    ensure_only_import_v4(s, lease, &plan.import).await?;
     purge(s, lease, b"busbar:v4:*").await?;
     fenced(s, lease, b"P", &[]).await?;
     sweep(s, lease, true).await?;
@@ -1035,6 +1056,97 @@ async fn sweep<S: Server>(
             return Ok((found, first));
         }
         cursor = next;
+    }
+}
+
+/// True only for keys an interrupted migration's IMPORT write could have created:
+/// `busbar:v4:{<hex>}:r:<import_ns>:<hex>` or `busbar:v4:{<hex>}:i:<import_ns>`.
+fn is_import_v4_key(key: &[u8], import_ns_hex: &str) -> bool {
+    let Some(rest) = key.strip_prefix(b"busbar:v4:{") else {
+        return false;
+    };
+    let Some(brace) = rest.iter().position(|&b| b == b'}') else {
+        return false;
+    };
+    let dataset = &rest[..brace];
+    if dataset.is_empty() || !dataset.iter().all(u8::is_ascii_hexdigit) {
+        return false;
+    }
+    let after = &rest[brace + 1..];
+    let ns = import_ns_hex.as_bytes();
+    if let Some(rem) = after.strip_prefix(b":r:") {
+        rem.strip_prefix(ns)
+            .and_then(|r| r.strip_prefix(b":"))
+            .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
+    } else if let Some(rem) = after.strip_prefix(b":i:") {
+        rem == ns
+    } else {
+        false
+    }
+}
+
+/// Scans `busbar:v4:*` under the lease and refuses if any key lies outside the IMPORT namespace,
+/// preventing `Arm::Redo` from purging a live 1.6 database whose `busbar:v4:metadata` was deleted.
+async fn ensure_only_import_v4<S: Server>(
+    s: &mut S,
+    lease: &str,
+    import_prefix: &str,
+) -> Result<(), Refusal> {
+    let import_ns = import_prefix
+        .split_once("}:r:")
+        .and_then(|(_, rest)| rest.strip_suffix(':'))
+        .filter(|ns| !ns.is_empty() && ns.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| refuse(Word::Unknown, "invalid IMPORT prefix in migration plan"))?;
+    let mut cursor = b"0".to_vec();
+    let mut budget = CursorBudget::new();
+    loop {
+        budget.page()?;
+        if budget.pages.is_multiple_of(RENEW_PAGES) {
+            renew(s, lease).await?;
+        }
+        let (next, keys) = page(
+            s,
+            &[b"SCAN".as_slice()],
+            &cursor,
+            &[
+                b"MATCH".as_slice(),
+                b"busbar:v4:*".as_slice(),
+                b"COUNT".as_slice(),
+                SCAN_COUNT,
+            ],
+        )
+        .await?;
+        for key in keys {
+            if !is_import_v4_key(&key, import_ns) {
+                return Err(refuse(
+                    Word::Unknown,
+                    format!(
+                        "busbar:v4:* holds non-IMPORT key {} while busbar:v4:metadata is absent; \
+                         refusing to purge live v4 data",
+                        lossy(&key)
+                    ),
+                ));
+            }
+        }
+        if next == b"0" {
+            return Ok(());
+        }
+        cursor = next;
+    }
+}
+
+/// Returns the Valkey key type (`"set"`, `"hash"`, `"string"`, `"none"`, ...).
+async fn key_type<S: Server>(s: &mut S, key: &[u8]) -> Result<String, Refusal> {
+    let args: [&[u8]; 2] = [b"TYPE", key];
+    match s.call(&args).await.map_err(store("TYPE"))? {
+        Value::Status(kind) => Ok(kind),
+        Value::Data(bytes) => {
+            String::from_utf8(bytes).map_err(|_| unread(key, "TYPE returned non-UTF-8"))
+        }
+        other => Err(refuse(
+            Word::Store,
+            format!("TYPE answered {}", other.shape()),
+        )),
     }
 }
 
@@ -1604,8 +1716,9 @@ async fn usage<S: Server>(
     let base = [root, b"usage:".as_slice()].concat();
     let names = scan_all(s, sink.lease, &[base.as_slice(), b"*".as_slice()].concat()).await?;
     for (n, name) in names.iter().enumerate() {
-        // One HGETALL per hash, whether or not it emits a row: the walk renews the lease every page of hashes.
-        if n > 0 && n.is_multiple_of(PAGE) {
+        // One HGETALL per hash, whether or not it emits a row: renew every RENEW_ITEMS hashes so
+        // slow links never outlast the 30 s lease.
+        if n > 0 && n.is_multiple_of(RENEW_ITEMS) {
             renew(s, sink.lease).await?;
         }
         let (bucket, window) = text(&name[base.len()..], name)?
@@ -1616,28 +1729,33 @@ async fn usage<S: Server>(
         let mut requests: Option<Vec<Cell<'_>>> = None;
         let mut models = BTreeMap::<&str, Vec<Cell<'_>>>::new();
         for (field, value) in &fields {
-            let v = value
-                .parse::<i64>()
-                .map_err(|_| unread(name, "a value is not an integer"))?;
             let model = field.strip_prefix("m:").and_then(|r| r.rsplit_once(':'));
             match (field.as_str(), model) {
                 ("requests", _) => {
+                    let v = value
+                        .parse::<i64>()
+                        .map_err(|_| unread(name, "a value is not an integer"))?;
                     requests.get_or_insert_with(|| usage_row(window, bucket, ""))[USAGE_REQUESTS] =
                         Cell::Int(v);
                 }
                 ("billable_requests", _) => {
+                    let v = value
+                        .parse::<i64>()
+                        .map_err(|_| unread(name, "a value is not an integer"))?;
                     requests.get_or_insert_with(|| usage_row(window, bucket, ""))
                         [USAGE_BILLABLE_REQUESTS] = Cell::Int(v);
                 }
                 (_, Some((model, tier))) => {
-                    match USAGE_TIERS.iter().find(|(named, _)| *named == tier) {
-                        Some((_, at)) => {
-                            let row = models
-                                .entry(model)
-                                .or_insert_with(|| usage_row(window, bucket, model));
-                            row[*at] = Cell::Int(v);
-                        }
-                        None => t.ignored += 1,
+                    if let Some((_, at)) = USAGE_TIERS.iter().find(|(named, _)| *named == tier) {
+                        let v = value
+                            .parse::<i64>()
+                            .map_err(|_| unread(name, "a value is not an integer"))?;
+                        let row = models
+                            .entry(model)
+                            .or_insert_with(|| usage_row(window, bucket, model));
+                        row[*at] = Cell::Int(v);
+                    } else {
+                        t.ignored += 1;
                     }
                 }
                 _ => t.ignored += 1,
@@ -1671,10 +1789,22 @@ async fn metering<S: Server>(
     head(s, sink, t, &METERING).await?;
     let base = [root, b"metering:".as_slice()].concat();
     let names = scan_all(s, sink.lease, &[base.as_slice(), b"*".as_slice()].concat()).await?;
-    let (sets, rows): (Vec<&Vec<u8>>, Vec<&Vec<u8>>) =
-        names.iter().partition(|n| !n[base.len()..].contains(&b':'));
+    // Classify metering bucket sets vs row hashes by actual Valkey TYPE so bucket names
+    // containing ':' are never misclassified as row hashes and silently skipped.
+    let mut sets: Vec<&Vec<u8>> = Vec::new();
+    let mut rows: Vec<&Vec<u8>> = Vec::new();
+    for (idx, name) in names.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(RENEW_ITEMS) {
+            renew(s, sink.lease).await?;
+        }
+        if key_type(s, name).await? == "set" {
+            sets.push(name);
+        } else {
+            rows.push(name);
+        }
+    }
     let mut unread_rows: BTreeSet<&[u8]> = rows.into_iter().map(Vec::as_slice).collect();
-    // One HGETALL per member, whether or not it emits a row: the walk renews the lease every page of members.
+    // One HGETALL per member, whether or not it emits a row: renew every RENEW_ITEMS members.
     let mut walked = 0_usize;
     for set in sets {
         let bucket = text(&set[base.len()..], set)?;
@@ -1693,7 +1823,7 @@ async fn metering<S: Server>(
             let at = [root, rest].concat();
             unread_rows.remove(at.as_slice());
             walked += 1;
-            if walked.is_multiple_of(PAGE) {
+            if walked.is_multiple_of(RENEW_ITEMS) {
                 renew(s, sink.lease).await?;
             }
             let fields = hgetall(s, &at).await?;
@@ -1778,7 +1908,7 @@ async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], R
         .iter()
         .enumerate()
     {
-        if at > 0 && at.is_multiple_of(PAGE) {
+        if at > 0 && at.is_multiple_of(RENEW_ITEMS) {
             renew(s, lease).await?;
         }
         let args: [&[u8]; 2] = [b"HKEYS", name];
@@ -1810,10 +1940,10 @@ async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], R
         .iter()
         .enumerate()
     {
-        if at > 0 && at.is_multiple_of(PAGE) {
+        if at > 0 && at.is_multiple_of(RENEW_ITEMS) {
             renew(s, lease).await?;
         }
-        if set["busbar155:metering:".len()..].contains(&b':') {
+        if key_type(s, set).await? != "set" {
             continue;
         }
         let members = cursor_all(
