@@ -491,3 +491,13 @@ fn unrecognized_durability_string_and_whitespace_only_input_are_refused() {
         "invalid valkey plugin config: `url` is required (a redis:// connection string)"
     );
 }
+
+#[test]
+fn whole_decimal_reads_signed_zeros_as_zero() {
+    for zero in ["0", "-0", "0.0", "-0.0", "0e0", "-0e0", "-0.00e-400"] {
+        assert_eq!(whole_decimal(zero.as_bytes()), Some(0), "{zero}");
+    }
+    for negative in ["-1", "-0.1", "-1e0", "-1e400"] {
+        assert_eq!(whole_decimal(negative.as_bytes()), None, "{negative}");
+    }
+}

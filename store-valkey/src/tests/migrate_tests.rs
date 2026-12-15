@@ -2434,3 +2434,32 @@ fn the_redo_preflight_ignores_a_credential_member_that_is_no_pointer() {
     assert_eq!((arm, asked), (Arm::Redo, vec![1]));
     assert_eq!(fake.keys, whole.keys, "converged");
 }
+
+/// #15: recognized usage counters still refuse non-integer text and non-UTF-8 bytes as "a value is not an integer".
+#[test]
+fn recognized_usage_counters_still_refuse_non_integer_and_binary_values() {
+    for (field, value) in [
+        ("requests", b"not-a-number".to_vec()),
+        ("requests", b"\xff".to_vec()),
+        ("billable_requests", b"1.5".to_vec()),
+        ("m:gpt-4o:input", b"abc".to_vec()),
+        ("m:gpt-4o:output", b"\xff\xfe".to_vec()),
+    ] {
+        let mut fake = Fake::fixture();
+        let Item::Hash(mut fields) = hash(&[("requests", "1")]) else {
+            unreachable!("hash builds a hash")
+        };
+        fields.retain(|(k, _)| k != field.as_bytes());
+        fields.push((s(field), value));
+        fake.put(
+            &format!("busbar:usage:{BUCKET}:{WINDOW}"),
+            Item::Hash(fields),
+        );
+        let refusal = block(run(&mut fake, &plan(true), &mut admits)).expect_err("must refuse");
+        assert_eq!(refusal.word, Some(Word::Unknown), "{field}: {refusal:?}");
+        assert!(
+            refusal.text.contains("a value is not an integer"),
+            "{field}: {refusal:?}"
+        );
+    }
+}
