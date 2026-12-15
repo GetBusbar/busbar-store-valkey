@@ -1347,6 +1347,26 @@ async fn hgetall<S: Server>(s: &mut S, key: &[u8]) -> Result<Vec<(String, String
     Ok(out)
 }
 
+/// `HGETALL key` with text field names and raw values: a value is decoded only by a reader that uses it.
+async fn hgetall_raw<S: Server>(s: &mut S, key: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Refusal> {
+    let args: [&[u8]; 2] = [b"HGETALL", key];
+    let items = match s.call(&args).await {
+        Ok(Value::Array(items)) => items,
+        Err(fail) if !fail.text.starts_with("WRONGTYPE") => return Err(store("HGETALL")(fail)),
+        Ok(_) | Err(_) => return Err(unread(key, "it is not a hash")),
+    };
+    let mut out = Vec::with_capacity(items.len() / 2);
+    let mut items = items.into_iter();
+    while let Some(field) = items.next() {
+        let (Value::Data(field), Some(Value::Data(value))) = (field, items.next()) else {
+            return Err(unread(key, "a field is not a string"));
+        };
+        let field = String::from_utf8(field).map_err(|_| unread(key, "a field is not text"))?;
+        out.push((field, value));
+    }
+    Ok(out)
+}
+
 /// Validate a nonnegative cardinality; EXISTS cannot exceed its supplied key count.
 fn count_value(args: &[&[u8]], value: Value) -> Result<u64, Refusal> {
     let command = args.first().copied().unwrap_or(b"count");
@@ -1725,37 +1745,41 @@ async fn usage<S: Server>(
             .rsplit_once(':')
             .and_then(|(b, w)| Some((b, i64::try_from(w.parse::<u64>().ok()?).ok()?)))
             .ok_or_else(|| unread(name, "it is not usage:<bucket>:<window>"))?;
-        let fields = hgetall(s, name).await?;
+        let fields = hgetall_raw(s, name).await?;
         let mut requests: Option<Vec<Cell<'_>>> = None;
         let mut models = BTreeMap::<&str, Vec<Cell<'_>>>::new();
         for (field, value) in &fields {
-            let model = field.strip_prefix("m:").and_then(|r| r.rsplit_once(':'));
+            // Only a counter 1.5.5 reads must be an integer: an ignored field is never parsed.
+            let v = || {
+                std::str::from_utf8(value)
+                    .ok()
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .map(Cell::Int)
+                    .ok_or_else(|| unread(name, "a value is not an integer"))
+            };
+            // An empty model would share the head row's key: `m::<tier>` is a field 1.5.5 never wrote.
+            let model = field
+                .strip_prefix("m:")
+                .and_then(|r| r.rsplit_once(':'))
+                .filter(|(m, _)| !m.is_empty());
             match (field.as_str(), model) {
                 ("requests", _) => {
-                    let v = value
-                        .parse::<i64>()
-                        .map_err(|_| unread(name, "a value is not an integer"))?;
+                    let v = v()?;
                     requests.get_or_insert_with(|| usage_row(window, bucket, ""))[USAGE_REQUESTS] =
-                        Cell::Int(v);
+                        v;
                 }
                 ("billable_requests", _) => {
-                    let v = value
-                        .parse::<i64>()
-                        .map_err(|_| unread(name, "a value is not an integer"))?;
+                    let v = v()?;
                     requests.get_or_insert_with(|| usage_row(window, bucket, ""))
-                        [USAGE_BILLABLE_REQUESTS] = Cell::Int(v);
+                        [USAGE_BILLABLE_REQUESTS] = v;
                 }
                 (_, Some((model, tier))) => {
-                    if let Some((_, at)) = USAGE_TIERS.iter().find(|(named, _)| *named == tier) {
-                        let v = value
-                            .parse::<i64>()
-                            .map_err(|_| unread(name, "a value is not an integer"))?;
-                        let row = models
-                            .entry(model)
-                            .or_insert_with(|| usage_row(window, bucket, model));
-                        row[*at] = Cell::Int(v);
-                    } else {
-                        t.ignored += 1;
+                    let row = models
+                        .entry(model)
+                        .or_insert_with(|| usage_row(window, bucket, model));
+                    match USAGE_TIERS.iter().find(|(named, _)| *named == tier) {
+                        Some((_, at)) => row[*at] = v()?,
+                        None => t.ignored += 1,
                     }
                 }
                 _ => t.ignored += 1,
@@ -1922,14 +1946,8 @@ async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], R
             if field.as_slice() == b"requests" || field.as_slice() == b"billable_requests" {
                 head = 1;
             } else if let Some(rest) = field.strip_prefix(b"m:") {
-                if let Some(at) = rest.iter().rposition(|b| *b == b':') {
-                    let tier = &rest[at + 1..];
-                    if USAGE_TIERS
-                        .iter()
-                        .any(|(named, _)| named.as_bytes() == tier)
-                    {
-                        models.insert(&rest[..at]);
-                    }
+                if let Some(at) = rest.iter().rposition(|b| *b == b':').filter(|at| *at > 0) {
+                    models.insert(&rest[..at]);
                 }
             }
         }
@@ -1987,39 +2005,45 @@ pub(crate) async fn detect<S: Server>(s: &mut S) -> Result<Arm, Refusal> {
     if let Some(marker) = get(s, META).await? {
         return verdict(&marker);
     }
-    match get(s, SCHEMA).await? {
+    let refusal = match get(s, SCHEMA).await? {
         Some(value) if value == SENTINEL => match get(s, SAVED_SCHEMA)
             .await?
             .as_deref()
             .and_then(|v| std::str::from_utf8(v).ok())
             .and_then(|v| v.parse::<i64>().ok())
         {
-            Some(6) => Ok(Arm::Redo),
-            _ => Err(refuse(
+            Some(6) => return Ok(Arm::Redo),
+            _ => refuse(
                 Word::Unknown,
                 "busbar:schema is the 1.6 sentinel, but busbar:v4:metadata is absent and \
                  busbar155:schema is not 1.5.5's 6; nothing was written",
-            )),
+            ),
         },
         Some(value) => match std::str::from_utf8(&value)
             .ok()
             .and_then(|v| v.parse::<i64>().ok())
         {
-            Some(6) => Ok(Arm::Migrate),
-            Some(n) if n < 6 => Err(text_e(&n.to_string())),
-            _ => Err(refuse(
+            Some(6) => return Ok(Arm::Migrate),
+            Some(n) if n < 6 => text_e(&n.to_string()),
+            _ => refuse(
                 Word::Unknown,
                 format!(
                     "busbar:schema is {:?}, which no busbar release wrote (1.5.5 writes 6); \
                      nothing was written",
                     lossy(&value)
                 ),
-            )),
+            ),
         },
         None => match first_key(s).await? {
-            None => Ok(Arm::Fresh),
-            Some(_) => Err(text_e("absent")),
+            None => return Ok(Arm::Fresh),
+            Some(_) => text_e("absent"),
         },
+    };
+    // A peer may have published the marker (finishing a fresh open or an upgrade) between the first read and the
+    // legacy reads, so those mixed observations refuse nothing on their own: the marker read again decides.
+    match get(s, META).await? {
+        Some(marker) => verdict(&marker),
+        None => Err(refusal),
     }
 }
 
@@ -2263,6 +2287,11 @@ pub(crate) async fn preflight<S: Server>(s: &mut S, lease: &str) -> Result<Tally
     loop {
         let members = zpage(s, lease, &set, start).await?;
         for member in &members {
+            // A member that is no pointer is ignored, as the conversion and the source count have it.
+            if pointer(member).is_none() {
+                t.ignored += 1;
+                continue;
+            }
             let mut seen = None;
             for root in roots {
                 let key = [root, b"cred:".as_slice(), member.as_slice()].concat();
