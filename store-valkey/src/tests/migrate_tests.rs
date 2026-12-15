@@ -1639,7 +1639,11 @@ fn the_source_count_renews_the_lease_every_page() {
     }
     let counted = block(source_rows(&mut fake, "token")).expect("counted under the lease");
     assert_eq!(counted[usize::from(table::ROW)], hashes as u64);
-    assert_eq!(fake.fenced, 2, "one renewal per full page of usage hashes");
+    assert_eq!(
+        fake.fenced,
+        hashes / RENEW_ITEMS,
+        "one renewal per RENEW_ITEMS usage hashes"
+    );
 
     fake.keys.remove(LOCK);
     let lost = block(source_rows(&mut fake, "token")).unwrap_err();

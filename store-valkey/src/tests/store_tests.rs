@@ -2099,6 +2099,18 @@ fn migration_publication_notifies_lease_release_before_metadata_set() {
     pubsub.subscribe(lock_channel).unwrap();
     pubsub.subscribe(marker_channel).unwrap();
 
+    for stub in [
+        "busbar:schema",
+        "busbar:revision",
+        "busbar:denylist",
+        "busbar:audit",
+    ] {
+        redis::cmd("SET")
+            .arg(stub)
+            .arg("busbar-1.6")
+            .query::<()>(&mut server.conn)
+            .unwrap();
+    }
     let answer: String = redis::cmd("EVAL")
         .arg(crate::migrate::MOVE155)
         .arg(1)
@@ -2809,8 +2821,8 @@ fn commit_lua_publishes_effects_before_recording_applied_verdict() {
     let hset_at = pub_block
         .find("redis.call('HSET'")
         .expect("HSET Verdict::Applied publication");
-    assert!(zrem_at < del_drop_at && del_drop_at < mset_at);
-    assert!(mset_at < zadd_at && zadd_at < del_close_at);
+    assert!(mset_at < zadd_at && zadd_at < zrem_at);
+    assert!(zrem_at < del_drop_at && del_drop_at < del_close_at);
     assert!(del_close_at < hset_at);
     assert!(
         pub_block
