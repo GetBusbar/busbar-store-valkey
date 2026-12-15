@@ -104,16 +104,16 @@ pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
     block[56..].copy_from_slice(&bits.to_be_bytes());
     compress(&mut state, &block);
     let mut out = [0_u8; 32];
-    for (word, chunk) in state.iter().zip(out.chunks_exact_mut(4)) {
-        chunk.copy_from_slice(&word.to_be_bytes());
+    for (word, chunk) in state.iter().zip(out.as_chunks_mut::<4>().0) {
+        *chunk = word.to_be_bytes();
     }
     out
 }
 
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0_u32; 64];
-    for (word, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
-        *word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (word, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*chunk);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
