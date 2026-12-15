@@ -350,13 +350,57 @@ fn the_budget_reads_every_whole_number_the_schema_admits() {
     assert_eq!(budget("1e3"), 1000);
     assert_eq!(budget("18446744073709551615"), isize::MAX as usize);
     assert_eq!(budget("1e30"), isize::MAX as usize);
+    assert_eq!(budget("1e400"), isize::MAX as usize);
     for bad in [
-        "0", "0.0", "-1", "-1e3", "1.5", "1e400", "\"4096\"", "null", "true",
+        "0", "0.0", "-1", "-1e3", "1.5", "1e-400", "\"4096\"", "null", "true",
     ] {
         assert_eq!(
             err(&format!(
                 r#"{{"url":"redis://h","durability":"local","input_budget":{bad}}}"#
             )),
+            "invalid valkey plugin config: `input_budget` must be a positive integer (bytes)",
+            "{bad}"
+        );
+    }
+}
+
+/// #14: `input_budget` is read exactly from its decimal text, never through a float: a fraction too small for an
+/// f64 to keep is still a fraction, a whole number past 2^53 keeps its last digit, and a whole number whose
+/// exponent is past f64's range saturates one past the address space like any other.
+#[test]
+fn the_budget_is_read_exactly_without_float_rounding() {
+    let doc = |n: &str| format!(r#"{{"url":"redis://h","durability":"local","input_budget":{n}}}"#);
+    // Expected values are u64 so the table compiles on 32-bit targets; each saturates at `isize::MAX` there.
+    let cap = isize::MAX as u64;
+    for (n, want) in [
+        ("9007199254740993.0", 9_007_199_254_740_993_u64),
+        ("9007199254740993", 9_007_199_254_740_993),
+        ("90071992547409930e-1", 9_007_199_254_740_993),
+        ("1e400", cap),
+        ("1E+99999999999999999999999", cap),
+        ("9223372036854775807", cap),
+        ("9223372036854775808.000", cap),
+        ("0.5e1", 5),
+        ("1.5e1", 15),
+        ("150e-1", 15),
+        ("0.00100e3", 1),
+    ] {
+        let want = usize::try_from(want.min(cap)).unwrap_or(isize::MAX as usize);
+        assert_eq!(ok(&doc(n)).budget, want, "{n}");
+    }
+    for bad in [
+        "9007199254740992.5",
+        "16777216.00000000000000001",
+        "15e-1",
+        "1e-99999999999999999999999",
+        "0e400",
+        "-0",
+        "-0.0",
+        "-0e0",
+        "-1e400",
+    ] {
+        assert_eq!(
+            err(&doc(bad)),
             "invalid valkey plugin config: `input_budget` must be a positive integer (bytes)",
             "{bad}"
         );

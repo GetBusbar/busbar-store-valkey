@@ -2254,3 +2254,183 @@ fn metering_bucket_with_colon_and_unknown_usage_text_fields_migrate_cleanly() {
     let report = report.expect("migrate report");
     assert_eq!(report.tally.ignored, 2);
 }
+
+/// #15: a usage field 1.5.5 never reads (another name, or a model tier of no 1.5.5 column) is ignored whatever it
+/// holds: its text is never read as an integer, so it refuses nothing. The model row a tier of no column names is
+/// still one row, as the source count has it, and each such field is counted ignored once.
+#[test]
+fn ignored_usage_fields_are_never_read_as_integers() {
+    let mut baseline = Fake::fixture();
+    let (_, report) = block(run(&mut baseline, &plan(true), &mut admits)).expect("migrated");
+    let baseline = report.expect("a report").tally;
+
+    let mut fake = Fake::fixture();
+    let Item::Hash(mut fields) = hash(&[
+        ("requests", "5"),
+        ("billable_requests", "4"),
+        ("note", "n/a"),
+        ("m:gpt-4o:input", "100"),
+        ("m:gpt-4o:output", "20"),
+        ("m:gpt-4o:unknown_tier", "lots"),
+        ("m:claude:cache_read", "-3"),
+        ("m:solo:unknown_tier", "x"),
+        // An empty model would share the head row's key: never a row of its own.
+        ("m::unknown_tier", "x"),
+        ("m::input", "7"),
+    ]) else {
+        unreachable!("hash builds a hash")
+    };
+    // An ignored field's value is never decoded, so bytes that are not text do not refuse it.
+    fields.push((s("note_bin"), b"\xff".to_vec()));
+    fields.push((s("m:gpt-4o:unknown_bin"), b"\xff\xfe".to_vec()));
+    fake.put(
+        &format!("busbar:usage:{BUCKET}:{WINDOW}"),
+        Item::Hash(fields),
+    );
+    let (arm, report) = block(run(&mut fake, &plan(true), &mut admits)).expect("migrated");
+    assert_eq!(arm, Arm::Migrate);
+    let tally = report.expect("a report").tally;
+    let row = usize::from(table::ROW);
+    assert_eq!(
+        tally.ignored,
+        baseline.ignored + 7,
+        "two notes, three unknown tiers and two empty-model fields"
+    );
+    assert_eq!(
+        tally.source[row],
+        baseline.source[row] + 1,
+        "the solo model row"
+    );
+    assert_eq!(tally.emitted[row], tally.source[row]);
+}
+
+/// A scripted server on which a peer acts once, right after this node's `after`-th GET is answered.
+struct PeerAfterGets {
+    inner: Fake,
+    after: usize,
+    gets: usize,
+    peer: Option<fn(&mut Fake)>,
+}
+
+impl Server for PeerAfterGets {
+    fn call<'a>(&'a mut self, args: &'a [&'a [u8]]) -> Reply<'a, Value> {
+        let answer = self.inner.answer(args);
+        if args[0] == b"GET" {
+            self.gets += 1;
+            if self.gets == self.after {
+                if let Some(peer) = self.peer.take() {
+                    peer(&mut self.inner);
+                }
+            }
+        }
+        Box::pin(async move { answer })
+    }
+    fn peek<'a, R: Send + 'a>(
+        &'a mut self,
+        key: &'a [u8],
+        read: fn(&[u8]) -> R,
+    ) -> Reply<'a, Option<R>> {
+        self.inner.peek(key, read)
+    }
+}
+
+/// A peer's fresh open, as it lands at once: the stubs holding the sentinel and the native marker.
+fn peer_fresh(f: &mut Fake) {
+    for k in STUBS {
+        f.keys.insert(k.to_vec(), Item::Str(SENTINEL.to_vec()));
+    }
+    f.keys
+        .insert(META.to_vec(), Item::Str(native(PHYSICAL_VERSION)));
+}
+
+/// One race: the keyspace before, the GET after which the peer acts, and what it writes.
+type Race = (fn(&mut Fake), usize, fn(&mut Fake));
+
+/// #17: a peer that publishes the native marker after this node read it absent, but before the legacy reads,
+/// leaves mixed observations (the sentinel with no saved schema, `busbar:*` keys with no schema, a schema that is
+/// not 6): detect reads the marker again before refusing on them and takes its verdict, the current arm here, a
+/// newer format's refusal when the peer wrote one; nothing is written.
+#[test]
+fn a_marker_published_during_detect_decides_over_mixed_legacy_reads() {
+    let races: [Race; 4] = [
+        (|_| {}, 1, peer_fresh),
+        (|_| {}, 2, peer_fresh),
+        (
+            |f| f.put("busbar:schema", str_item("5")),
+            1,
+            |f| {
+                f.keys
+                    .insert(META.to_vec(), Item::Str(native(PHYSICAL_VERSION)));
+            },
+        ),
+        (
+            |f| f.put("busbar:schema", str_item("x")),
+            1,
+            |f| {
+                f.keys
+                    .insert(META.to_vec(), Item::Str(native(PHYSICAL_VERSION)));
+            },
+        ),
+    ];
+    for (n, (before, after, peer)) in races.into_iter().enumerate() {
+        let mut inner = Fake::fit();
+        before(&mut inner);
+        let mut racing = PeerAfterGets {
+            inner,
+            after,
+            gets: 0,
+            peer: Some(peer),
+        };
+        assert_eq!(block(detect(&mut racing)), Ok(Arm::Current), "race {n}");
+        assert!(racing.peer.is_none(), "race {n}: the peer acted");
+        assert_nothing_written(&racing.inner);
+    }
+
+    let mut racing = PeerAfterGets {
+        inner: Fake::fit(),
+        after: 1,
+        gets: 0,
+        peer: Some(|f| {
+            peer_fresh(f);
+            f.keys
+                .insert(META.to_vec(), Item::Str(native(PHYSICAL_VERSION + 1)));
+        }),
+    };
+    let refusal = block(detect(&mut racing)).expect_err("a newer format");
+    assert_eq!(refusal.word, Some(Word::Newer), "{refusal:?}");
+}
+
+/// The fixture with one more `creds:byrev` member that is no pointer, whose row does not read.
+fn fixture_with_a_member_that_is_no_pointer() -> Fake {
+    let mut fake = Fake::fixture();
+    let Some(Item::Zset(members)) = fake.keys.get_mut(b"busbar:creds:byrev".as_slice()) else {
+        panic!("the fixture's credential index")
+    };
+    members.push(s("not-a-pointer"));
+    fake.put("busbar:cred:not-a-pointer", str_item("{\"meta\":{"));
+    fake
+}
+
+/// #18: the redo arm's preflight reads `creds:byrev` as the conversion and the source count do: a member that is
+/// no pointer is ignored without reading its row, so a row the first attempt ignored never blocks the redo of an
+/// interrupted upgrade, which converges on what an uninterrupted one writes.
+#[test]
+fn the_redo_preflight_ignores_a_credential_member_that_is_no_pointer() {
+    let mut whole = fixture_with_a_member_that_is_no_pointer();
+    let (arm, _) = block(run(&mut whole, &plan(true), &mut admits)).expect("uninterrupted");
+    assert_eq!(arm, Arm::Migrate);
+
+    let mut fake = fixture_with_a_member_that_is_no_pointer();
+    fake.kill = Some((3, true));
+    let _ = block(run(&mut fake, &plan(true), &mut admits));
+    fake.reboot();
+    assert_eq!(block(detect(&mut fake)), Ok(Arm::Redo));
+    let mut asked = Vec::new();
+    let (arm, _) = block(run(&mut fake, &plan(true), &mut |n| {
+        asked.push(n);
+        Ok(())
+    }))
+    .expect("the redo completes");
+    assert_eq!((arm, asked), (Arm::Redo, vec![1]));
+    assert_eq!(fake.keys, whole.keys, "converged");
+}
