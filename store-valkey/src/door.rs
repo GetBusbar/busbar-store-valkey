@@ -128,8 +128,8 @@ impl Plugin for ValkeyStore {
         // `FB_ATOMIC_COMMIT` (M17, the store's ATOMIC_COMMIT): one commit is one EVALSHA of `v4/commit.lua` on the
         // one non-cluster master (`server_fit` refuses a cluster and a replica at open): a script runs without
         // interleaving, judges the slot row, every fence, the guard and every predicate before its first write,
-        // checks every publication command (ACL and index types) before the first write, then publishes the slot
-        // row and the effects; the AOF the fit requires (`appendfsync always`) logs the script's writes as one
+        // checks every publication command (ACL and index types) before the first write, then publishes the effects
+        // and records the slot verdict last; the AOF the fit requires (`appendfsync always`) logs the script's writes as one
         // transaction. `max_out` is also the per-instance commit bound core sizes a commit by (12b; 16 MiB, above
         // the 256 KiB floor). Row 17: `/url` is the one position whose operator-written value names the host this
         // instance dials (`redis://`, `rediss://`, `valkey://`, `valkeys://`: its port or the scheme default 6379).

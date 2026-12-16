@@ -12,7 +12,6 @@ use crate::meta::PHYSICAL_VERSION;
 use busbar_plugin_sdk::fail::refused as codes;
 use busbar_plugin_sdk::records::{Records, Reply, Writer};
 use busbar_plugin_sdk::store as wire;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -50,7 +49,7 @@ fn legacy_revision_migrates_and_redoes_through_the_real_lua() {
             meta: store.marker.to_vec(),
             import: format!("{}r:{}:", Prefix(DATASET), Hex(&wire::IMPORT_NS)),
             token: [71; 16],
-            sha256: crate::migrate::HostSha(&|b| Ok(Sha256::digest(b).into())),
+            sha256: crate::migrate::HostSha(&|b| Ok(crate::test_sha256::digest(b))),
         };
         if poison_first {
             // Simulate death after the real poison instruction and expiration of that process's lease.
@@ -226,7 +225,7 @@ impl Live {
 
     fn commit(&self, cand: &Cand) -> wire::Committed {
         let bytes = cand.encode();
-        let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+        let fp: [u8; 32] = crate::test_sha256::digest(bytes.as_bytes());
         let mut args = self.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
         let rows = self.run(&EVAL_COMMIT, &mut args);
         let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
@@ -1381,7 +1380,7 @@ fn commit_with_acl(
     last_close: bool,
 ) {
     let bytes = cand.encode();
-    let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+    let fp: [u8; 32] = crate::test_sha256::digest(bytes.as_bytes());
     let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
     redis::cmd("ACL")
         .arg("SETUSER")
@@ -1599,7 +1598,7 @@ fn native_memory_pressure_refuses_before_any_authoritative_write() {
     live.commit(&Cand::new(0, 1).put(NS, b"k", b"before"));
     let candidate = Cand::new(1, 1).put(NS, b"k", b"after");
     let bytes = candidate.encode();
-    let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+    let fp: [u8; 32] = crate::test_sha256::digest(bytes.as_bytes());
     let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
     redis::cmd("CONFIG")
         .arg(&["SET", "maxmemory-policy", "noeviction", "maxmemory", "1"])
@@ -1780,7 +1779,7 @@ fn concurrent_native_writers_serialize_absent_predicates() {
         candidate.writer = writer;
         candidate.predicates.push((NS, b"winner", None));
         let bytes = candidate.encode();
-        let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+        let fp: [u8; 32] = crate::test_sha256::digest(bytes.as_bytes());
         let mut args = local.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
         barrier.wait();
         let rows = run_at(port, &EVAL_COMMIT, &mut args).unwrap();
@@ -1832,7 +1831,7 @@ fn lost_native_commit_response_recovers_original_receipt_after_aof_restart() {
     let _ = live.commit(&Cand::new(2, 1).put(NS, b"prime", b"ready"));
     let candidate = Cand::new(3, 1).put(NS, b"unknown", b"original");
     let bytes = candidate.encode();
-    let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+    let fp: [u8; 32] = crate::test_sha256::digest(bytes.as_bytes());
     let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let fault_port = listener.local_addr().unwrap().port();
@@ -1941,7 +1940,7 @@ fn inconsistent_index_leaves_the_candidate_untouched() {
             _ => cand.mutations.push((NS2, M::Put(b"new", b"new value"))),
         }
         let bytes = cand.encode();
-        let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+        let fp: [u8; 32] = crate::test_sha256::digest(bytes.as_bytes());
         let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
         let answer = live.try_run(&EVAL_COMMIT, &mut args);
         assert_eq!(
@@ -2100,6 +2099,18 @@ fn migration_publication_notifies_lease_release_before_metadata_set() {
     pubsub.subscribe(lock_channel).unwrap();
     pubsub.subscribe(marker_channel).unwrap();
 
+    for stub in [
+        "busbar:schema",
+        "busbar:revision",
+        "busbar:denylist",
+        "busbar:audit",
+    ] {
+        redis::cmd("SET")
+            .arg(stub)
+            .arg("busbar-1.6")
+            .query::<()>(&mut server.conn)
+            .unwrap();
+    }
     let answer: String = redis::cmd("EVAL")
         .arg(crate::migrate::MOVE155)
         .arg(1)
@@ -2315,7 +2326,7 @@ fn a_commit_cut_at_its_native_write_leaves_all_of_it_or_none() {
             c.put(NS, k.as_bytes(), b"v")
         });
         let bytes = cand.encode();
-        let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+        let fp: [u8; 32] = crate::test_sha256::digest(bytes.as_bytes());
         let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
         crate::cut::arm(DATASET, cut);
         let store = &live.store;
@@ -2777,6 +2788,50 @@ fn malformed_script_answers_are_rejected_with_expected_codes() {
     assert_eq!(
         st.clock_answer(&[b"time", &ts]).unwrap_err().code(),
         failed::F_INTERNAL
+    );
+}
+
+/// Static check of `commit.lua` publication command order and `self_closed` guard parity between
+/// ACL preflight and publication (marker placement only; runtime failure/recovery boundaries are
+/// qualified separately).
+#[test]
+fn commit_lua_publishes_effects_before_recording_applied_verdict() {
+    let script = include_str!("../v4/commit.lua");
+    let (_, after_emit) = script
+        .split_once("local function emit(i, ...)")
+        .expect("emit helper in commit.lua");
+    let (pub_block, _) = after_emit
+        .split_once("return applied")
+        .expect("applied return in commit.lua");
+    let zrem_at = pub_block
+        .find("redis.call('ZREM'")
+        .expect("ZREM publication");
+    let del_drop_at = pub_block
+        .find("redis.call('DEL',d[3])")
+        .expect("record DEL publication");
+    let mset_at = pub_block
+        .find("redis.call('MSET'")
+        .expect("MSET publication");
+    let zadd_at = pub_block
+        .find("redis.call('ZADD'")
+        .expect("ZADD publication");
+    let del_close_at = pub_block
+        .find("redis.call('DEL',closed[j])")
+        .expect("closure DEL publication");
+    let hset_at = pub_block
+        .find("redis.call('HSET'")
+        .expect("HSET Verdict::Applied publication");
+    assert!(mset_at < zadd_at && zadd_at < zrem_at);
+    assert!(zrem_at < del_drop_at && del_drop_at < del_close_at);
+    assert!(del_close_at < hset_at);
+    assert!(
+        pub_block
+            .contains("if not fenced_self and not self_closed and not redis.acl_check_cmd('HSET'"),
+        "self-closing commits must skip HSET in ACL preflight to match publication"
+    );
+    assert!(
+        pub_block.contains("if not fenced_self and not self_closed then redis.call('HSET'"),
+        "self-closing slotted commits must not recreate their deleted slot hash"
     );
 }
 

@@ -19,7 +19,7 @@ fn usage(n: u64) -> Vec<u8> {
 /// `cand` committed through `node`, a store instance of its own, against the server on `port`.
 fn commit_on(node: &ValkeyStore, port: u16, cand: &Cand) -> wire::Committed {
     let bytes = cand.encode();
-    let fp: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+    let fp: [u8; 32] = crate::test_sha256::digest(bytes.as_bytes());
     let mut args = node.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
     let rows = run_at(port, &EVAL_COMMIT, &mut args).unwrap();
     let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();

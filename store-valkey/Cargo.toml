@@ -41,8 +41,6 @@ hex = { workspace = true }
 golden = ["busbar-plugin-sdk/host"]
 
 [dev-dependencies]
-# The tests stand in for the host's SHA-256 (production code calls the host, never a hash crate of its own).
-sha2 = { workspace = true }
 jsonschema = { workspace = true }
 # The URL parser the store replaced (the upstream driver's), kept to prove the hand split reads as it did.
 url = { workspace = true }
