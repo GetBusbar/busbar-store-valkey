@@ -2067,6 +2067,69 @@ fn lex_scan_byte_limit_is_exact_and_continuation_does_not_skip_the_next_row() {
     assert_eq!(live.run(&EVAL_SCAN, &mut args), vec![b"refused".to_vec()]);
 }
 
+/// MOVE155's own ACL preflight denials reach the client as `NOPERM`, so the migration reports
+/// them as a capability denial (`CONFIG`), never as a transient store failure; nothing is written.
+#[test]
+fn move155_acl_preflight_denial_is_a_capability_denial() {
+    for (deny, restore, mode) in [("-del", "+del", "F"), ("-set", "+set", "C")] {
+        let mut server = Server::start();
+        let token = "acl-preflight-lease";
+        redis::cmd("SET")
+            .arg(crate::migrate::LOCK)
+            .arg(token)
+            .query::<()>(&mut server.conn)
+            .unwrap();
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg("default")
+            .arg(deny)
+            .query::<()>(&mut server.conn)
+            .unwrap();
+        let fail = on_native(server.port, async |conn| {
+            let call: [&[u8]; 7] = [
+                b"EVAL",
+                crate::migrate::MOVE155,
+                b"1",
+                crate::migrate::LOCK,
+                token.as_bytes(),
+                mode.as_bytes(),
+                b"marker",
+            ];
+            match crate::fit::Server::call(conn, &call).await {
+                Ok(_) => panic!("{mode} with {deny} must be refused by the ACL preflight"),
+                Err(fail) => fail,
+            }
+        });
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg("default")
+            .arg(restore)
+            .query::<()>(&mut server.conn)
+            .unwrap();
+        assert!(
+            fail.text.starts_with("NOPERM migration "),
+            "{mode}: {}",
+            fail.text
+        );
+        assert!(fail.denied, "{mode}: {}", fail.text);
+        let lease: Option<String> = redis::cmd("GET")
+            .arg(crate::migrate::LOCK)
+            .query(&mut server.conn)
+            .unwrap();
+        assert_eq!(lease.as_deref(), Some(token));
+        let marker: Option<String> = redis::cmd("GET")
+            .arg(crate::migrate::META)
+            .query(&mut server.conn)
+            .unwrap();
+        assert_eq!(marker, None);
+        let stub: Option<String> = redis::cmd("GET")
+            .arg("busbar:schema")
+            .query(&mut server.conn)
+            .unwrap();
+        assert_eq!(stub, None);
+    }
+}
+
 /// Normal final publication releases the owned migration lease before writing the last marker.
 #[test]
 fn migration_publication_notifies_lease_release_before_metadata_set() {

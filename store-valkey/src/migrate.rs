@@ -158,16 +158,18 @@ end
 local marker='busbar:v4:metadata'
 -- Check exact commands and arguments: restricted ACL selectors must authorize each command
 -- together. In F these checks must precede the poison, which has no saved schema to redo.
+-- A denial is an error reply, not error(): a raised string reaches the client as
+-- 'ERR user_script:N: NOPERM ...', which no longer reads as a capability denial.
 if m=='F' or m=='C' then
-  if not redis.acl_check_cmd('DEL',KEYS[1]) then error('NOPERM migration lease DEL denied') end
-  if not redis.acl_check_cmd('SET',marker,ARGV[3]) then error('NOPERM migration marker SET denied') end
+  if not redis.acl_check_cmd('DEL',KEYS[1]) then return redis.error_reply('NOPERM migration lease DEL denied') end
+  if not redis.acl_check_cmd('SET',marker,ARGV[3]) then return redis.error_reply('NOPERM migration marker SET denied') end
 end
 if m=='F' then
   local stubs={'busbar:schema','busbar:revision','busbar:denylist','busbar:audit'}
   if redis.call('TYPE',marker).ok~='none' then return 'LIVE '..marker end
   for _,k in ipairs(stubs) do
     if redis.call('TYPE',k).ok~='none' then return 'LIVE '..k end
-    if not redis.acl_check_cmd('SET',k,'busbar-1.6') then error('NOPERM migration stub SET denied') end
+    if not redis.acl_check_cmd('SET',k,'busbar-1.6') then return redis.error_reply('NOPERM migration stub SET denied') end
   end
   for _,k in ipairs(stubs) do
     redis.call('SET',k,'busbar-1.6')
@@ -187,9 +189,9 @@ if m=='P' then
   -- No stub changes until every actual SET and conditional RENAME is authorized.
   -- Reuse each saved destination for both its ACL check and the corresponding write.
   for i,k in ipairs(stubs) do
-    if not redis.acl_check_cmd('SET',k,'busbar-1.6') then error('NOPERM migration stub SET denied') end
+    if not redis.acl_check_cmd('SET',k,'busbar-1.6') then return redis.error_reply('NOPERM migration stub SET denied') end
     if old[i] and not redis.acl_check_cmd('RENAME',k,destinations[i]) then
-      error('NOPERM migration stub RENAME denied')
+      return redis.error_reply('NOPERM migration stub RENAME denied')
     end
   end
   for i,k in ipairs(stubs) do
