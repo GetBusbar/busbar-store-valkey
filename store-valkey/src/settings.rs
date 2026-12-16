@@ -98,27 +98,81 @@ impl Raw<'_> {
 
     /// A byte count the schema's `integer` admits: a whole number, also when written with a fraction or an
     /// exponent (`4096.0`, `1e3`). One past the address space saturates at `isize::MAX` (the most any buffer
-    /// can hold, so it bounds nothing smaller); a negative number, non-finite value, or fraction is `None`.
+    /// can hold, so it bounds nothing smaller, however large the exponent); a negative number or a non-zero
+    /// fraction is `None`. Read exactly from the decimal text, never through a float that would round.
     fn whole_bytes(&self) -> Option<u64> {
-        let n = match self.as_u64() {
-            Some(n) => n,
-            None if self.kind == Kind::Number => {
-                let f: f64 = std::str::from_utf8(self.text).ok()?.parse().ok()?;
-                if f < 0.0 || !f.is_finite() || f.fract() != 0.0 {
-                    return None;
-                }
-                // `as` saturates: a finite whole number past u64 (like 1e30) becomes u64::MAX.
-                f as u64
-            }
-            None => return None,
-        };
-        Some(n.min(isize::MAX as u64))
+        if self.kind != Kind::Number {
+            return None;
+        }
+        whole_decimal(self.text)
     }
 
     /// A string's decoded text (for a value that is not secret).
     fn text(&self) -> Option<String> {
         (self.kind == Kind::String).then(|| decoded_name(self.text))
     }
+}
+
+/// A JSON number's text (checked against JSON's grammar by [`Reader::number`]) as a whole byte count, exactly:
+/// its significand times ten to its exponent, with no float in between. A negative number or a non-zero
+/// fraction is `None`; a whole number past `isize::MAX`, however large its exponent, saturates there.
+fn whole_decimal(text: &[u8]) -> Option<u64> {
+    const CAP: u64 = isize::MAX as u64;
+    let (signed, text) = match text.strip_prefix(b"-") {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (mantissa, exponent) = match text.iter().position(|b| matches!(b, b'e' | b'E')) {
+        Some(at) => (text.get(..at)?, text.get(at + 1..)?),
+        None => (text, &[][..]),
+    };
+    let (int, frac) = match mantissa.iter().position(|b| *b == b'.') {
+        Some(at) => (mantissa.get(..at)?, mantissa.get(at + 1..)?),
+        None => (mantissa, &[][..]),
+    };
+    let (negative, exponent) = match exponent.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        Some((b'+', rest)) => (false, rest),
+        _ => (false, exponent),
+    };
+    let digits = || int.iter().chain(frac);
+    if !digits().chain(exponent).all(u8::is_ascii_digit) {
+        return None;
+    }
+    // The exponent's magnitude saturates: past u64 it saturates the value or leaves a fraction all the same.
+    let magnitude = exponent.iter().fold(0u64, |n, b| {
+        n.saturating_mul(10).saturating_add(u64::from(b - b'0'))
+    });
+    let total = int.len() + frac.len();
+    let lead = digits().take_while(|b| **b == b'0').count();
+    if lead == total {
+        return Some(0);
+    }
+    // Every zero spelling (`-0`, `-0.0`, `-0e0`) is 0 above; any other negative number is none.
+    if signed {
+        return None;
+    }
+    let trail = digits().rev().take_while(|b| **b == b'0').count();
+    let significant = total - lead - trail;
+    // The value is the significant digits (the last one non-zero) times ten to `shift`.
+    let magnitude = i128::from(magnitude);
+    let exponent = if negative { -magnitude } else { magnitude };
+    let shift = exponent - i128::try_from(frac.len()).ok()? + i128::try_from(trail).ok()?;
+    if shift < 0 {
+        return None;
+    }
+    // More than 19 whole digits is at least 10^19, past the cap.
+    if i128::try_from(significant).ok()? + shift > 19 {
+        return Some(CAP);
+    }
+    let n = digits()
+        .skip(lead)
+        .take(significant)
+        .try_fold(0u64, |n, b| {
+            n.checked_mul(10)?.checked_add(u64::from(b - b'0'))
+        })
+        .and_then(|n| n.checked_mul(10u64.checked_pow(u32::try_from(shift).ok()?)?));
+    Some(n.map_or(CAP, |n| n.min(CAP)))
 }
 
 /// The bag's top-level value, as `settle` needs it.
