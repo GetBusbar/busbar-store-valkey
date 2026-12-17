@@ -2254,7 +2254,7 @@ fn move155_stub_acl_preflight_denials_leave_every_stub_unchanged() {
     for (deny, mode, text) in cases {
         let mut server = Server::start();
         let token = "acl-stub-lease";
-        let set = |conn: &mut redis::Connection, key: &str, value: &str| {
+        let set = |conn: &mut redis::Connection, key: &[u8], value: &str| {
             redis::cmd("SET")
                 .arg(key)
                 .arg(value)
@@ -2263,8 +2263,8 @@ fn move155_stub_acl_preflight_denials_leave_every_stub_unchanged() {
         };
         set(&mut server.conn, crate::migrate::LOCK, token);
         if mode == "P" {
-            set(&mut server.conn, "busbar:schema", "6");
-            set(&mut server.conn, "busbar:revision", "2");
+            set(&mut server.conn, b"busbar:schema", "6");
+            set(&mut server.conn, b"busbar:revision", "2");
         }
         let mut acl = redis::cmd("ACL");
         acl.arg("SETUSER").arg("default");
@@ -2297,16 +2297,16 @@ fn move155_stub_acl_preflight_denials_leave_every_stub_unchanged() {
             .unwrap();
         assert!(fail.text.starts_with(text), "{deny:?}: {}", fail.text);
         assert!(fail.denied, "{deny:?}: {}", fail.text);
-        let get = |conn: &mut redis::Connection, key: &str| -> Option<String> {
+        let get = |conn: &mut redis::Connection, key: &[u8]| -> Option<String> {
             redis::cmd("GET").arg(key).query(conn).unwrap()
         };
         let old = (mode == "P").then_some(["6", "2"]);
         assert_eq!(
-            get(&mut server.conn, "busbar:schema").as_deref(),
+            get(&mut server.conn, b"busbar:schema").as_deref(),
             old.map(|o| o[0])
         );
         assert_eq!(
-            get(&mut server.conn, "busbar:revision").as_deref(),
+            get(&mut server.conn, b"busbar:revision").as_deref(),
             old.map(|o| o[1])
         );
         for stub in [
@@ -2315,7 +2315,11 @@ fn move155_stub_acl_preflight_denials_leave_every_stub_unchanged() {
             "busbar155:schema",
             "busbar155:revision",
         ] {
-            assert_eq!(get(&mut server.conn, stub), None, "{deny:?}: {stub}");
+            assert_eq!(
+                get(&mut server.conn, stub.as_bytes()),
+                None,
+                "{deny:?}: {stub}"
+            );
         }
         assert_eq!(get(&mut server.conn, crate::migrate::META), None);
         assert_eq!(
