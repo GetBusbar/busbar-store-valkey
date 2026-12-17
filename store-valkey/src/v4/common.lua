@@ -27,6 +27,14 @@ local function stored(k)
     if v and string.byte(v,1)~=1 then error('V4_CORRUPT') end
     return v
 end
+-- Whether a record is present, read from its tag byte alone: a test of presence never copies the value.
+local function has_record(k)
+    local kind=redis.call('TYPE',k).ok
+    if kind=='none' then return false end
+    if kind~='string' then error('V4_CORRUPT') end
+    if redis.call('GETRANGE',k,0,0)~=string.char(1) then error('V4_CORRUPT') end
+    return true
+end
 local function generation(k)
     local v=stored(k)
     if not v then return nil end

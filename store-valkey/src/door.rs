@@ -50,6 +50,17 @@ fn refusal(r: &Refusal) -> Fail {
         Some(Word::Config) | None => Fail::refused_because(refused::R_CONFIG, text),
         Some(Word::Verify) => Fail::failed_because(failed::F_INTERNAL, text),
         Some(Word::Store) => Fail::failed_because(failed::F_UNAVAILABLE, text),
+        // A fixed bound answers the same on every attempt: a limit, not an outage to retry.
+        Some(Word::Limit) => Fail::failed_because(failed::F_LIMIT, text),
+    }
+}
+
+/// The upgrade's refusal as core reads it: the recoverable gate's own answer (the one refusal with no word) comes
+/// back exactly as `migrate_admit` gave it, its status and code included; every other one by its word.
+pub(crate) fn upgrade_refusal(r: &Refusal, gate: Option<Fail>) -> Fail {
+    match gate {
+        Some(fail) if r.word.is_none() => fail,
+        _ => refusal(r),
     }
 }
 
@@ -169,10 +180,17 @@ impl ValkeyStore {
             token: identity(cx)?,
             sha256: migrate::HostSha(&sha256),
         };
-        let mut gate = |n: u64| migrate_admit(cx, n).map_err(|fail| fail.text().to_owned());
-        let (_, report) = migrate::run(c, &plan, &mut gate)
-            .await
-            .map_err(|r| refusal(&r))?;
+        // The gate's answer is kept whole: the migration carries only its text, and the refusal returns it unchanged.
+        let mut gated = None;
+        let mut gate = |n: u64| {
+            migrate_admit(cx, n).map_err(|fail| {
+                let text = fail.text().to_owned();
+                gated = Some(fail);
+                text
+            })
+        };
+        let ran = migrate::run(c, &plan, &mut gate).await;
+        let (_, report) = ran.map_err(|r| upgrade_refusal(&r, gated.take()))?;
         if let Some(report) = report {
             for line in report.lines() {
                 cx.services().log(level::INFO, &line);

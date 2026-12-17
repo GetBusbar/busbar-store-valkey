@@ -81,12 +81,20 @@ end
 local nm=tonumber(ARGV[i]); i=i+1
 local base=ARGV[2]
 local staged,order,present,spaces,closed={},{},{},{},{}
--- Keys a put of this commit staged that were absent before it: the only ones a later range finds outside the index.
-local fresh={}
+-- A range reads the index a page at a time, and the keys all of this commit's ranges select from it are capped:
+-- an oversized range is refused (V4_RESOURCE) before any write, never staged whole in the script.
+local RANGE_PAGE,RANGE_KEYS=1024,1000000
+local ranged=0
+-- Keys a put of this commit staged that were absent before it (the only ones a later range finds outside the
+-- index), and the mutation number of each key's last put.
+local fresh,put_at={},{}
+-- Every range by the exact key length it selects, then by its prefix length: prefix -> its last mutation number.
+-- A fresh key is looked up once per prefix length, never compared with every range.
+local ranges={}
 local function stage(k,v,indexed)
     if staged[k]==nil then
         order[#order+1]=k
-        present[k]=stored(k)~=nil
+        present[k]=has_record(k)
     end
     -- A put after a delete of the same key counts too (a repeat only costs a second look).
     if v and not present[k] then fresh[#fresh+1]=k end
@@ -100,27 +108,48 @@ for m=1,nm do
     if kind=='put' then
         -- The value arrives as it is stored (tagged present), so it is never copied to add the tag.
         if string.byte(v,1)~=1 then return {'refused'} end
-        stage(k,v)
+        stage(k,v); put_at[k]=m
     elseif kind=='delete' then
         stage(k,false)
     elseif kind=='range' then
-        local p=string.sub(k,#base+36); local width=tonumber(v)-#base-35
-        for _,h in ipairs(members(base..'i:'..ns,'['..p,'('..p..'g')) do
-            if #h%2~=0 or not string.match(h,'^[0-9a-f]*$') then return {'corrupt'} end
-            if #h==width then
-                local at=base..'r:'..ns..':'..h
-                stage(at,false,true)
-            end
-        end
-        -- In order: a key an earlier mutation of this commit put, not yet in the index, is in the range too.
         local length=tonumber(v)
-        for _,sk in ipairs(fresh) do
-            if staged[sk] and #sk==length and string.sub(sk,1,#k)==k then staged[sk]=false end
+        local p=string.sub(k,#base+36); local width=length-#base-35
+        local idx,lo,hi=base..'i:'..ns,'['..p,'('..p..'g'
+        while true do
+            local page=members(idx,lo,hi,RANGE_PAGE)
+            for _,h in ipairs(page) do
+                if #h%2~=0 or not string.match(h,'^[0-9a-f]*$') then return {'corrupt'} end
+                if #h==width then
+                    ranged=ranged+1
+                    if ranged>RANGE_KEYS then error('V4_RESOURCE') end
+                    stage(base..'r:'..ns..':'..h,false,true)
+                end
+            end
+            if #page<RANGE_PAGE then break end
+            lo='('..page[#page]
         end
+        -- A key an earlier put of this commit staged, not yet in the index, is in the range too: settled once
+        -- every mutation is staged, by the last range after that key's last put.
+        local widths=ranges[length]
+        if not widths then widths={}; ranges[length]=widths end
+        local at=widths[#k]
+        if not at then at={}; widths[#k]=at end
+        at[k]=m
     elseif kind=='close' then
         closed[#closed+1]=k
     else return {'refused'} end
     spaces[ns]=true
+end
+-- In order: a fresh key still put is deleted by a range of a later mutation that selects it (its exact length and
+-- one of its prefixes); a put after that range keeps it.
+for _,sk in ipairs(fresh) do
+    local widths=ranges[#sk]
+    if staged[sk] and widths then
+        for w,at in pairs(widths) do
+            local r=at[string.sub(sk,1,w)]
+            if r and r>put_at[sk] then staged[sk]=false; break end
+        end
+    end
 end
 local writes,adds,drops={},{},{}
 local function put(k,v) writes[#writes+1]=k; writes[#writes+1]=v end
@@ -150,9 +179,12 @@ local function check_index(k)
 end
 for _,a in ipairs(adds) do check_index(a[1]) end
 for _,d in ipairs(drops) do check_index(d[1]) end
--- No authoritative write has occurred. Stage the slot bytes, reply and complete MSET arguments before
--- publication. Tail calls avoid unpack's stack cap; native command allocation and crash recovery still require
+-- No authoritative write has occurred. Stage the slot bytes and reply before publication. The MSET arguments go in
+-- chunks of whole key/value pairs, each argument copied once by one unpack (well under its C stack limit) whatever
+-- the commit's size. Only a script's first write is refused under the `noeviction` OOM check, so the first chunk
+-- is where such a refusal lands, before any mutation. Native command allocation and crash recovery still require
 -- separate qualification.
+local MSET_CHUNK=4000
 local applied={'applied',n}
 local write_count,close_count=#writes,#closed
 local self_closed=false
@@ -163,44 +195,41 @@ if not fenced_self then
 end
 local packed
 if not fenced_self and not self_closed then packed='BVS1'..ARGV[6]..ARGV[4]..string.char(1)..n end
-local function emit(i, ...)
-    if i==0 then
-        -- Exact command/argument checks preserve ACL selector correlation. Check EVERY publication
-        -- command actually executed by this commit before writing; a self-closing commit skips HSET
-        -- and must not require HSET permission in preflight.
-        if not fenced_self and not self_closed and not redis.acl_check_cmd('HSET',ARGV[3],ARGV[5],packed) then
-            error('NOPERM store publication HSET denied')
-        end
-        if write_count>0 and not redis.acl_check_cmd('MSET',...) then
-            error('NOPERM store publication MSET denied')
-        end
-        for _,a in ipairs(adds) do
-            if not redis.acl_check_cmd('ZADD',a[1],'0',a[2]) then error('NOPERM store publication ZADD denied') end
-        end
-        for _,d in ipairs(drops) do
-            if not redis.acl_check_cmd('ZREM',d[1],d[2]) or not redis.acl_check_cmd('DEL',d[3]) then
-                error('NOPERM store publication record removal denied')
-            end
-        end
-        for j=1,close_count do
-            if not redis.acl_check_cmd('DEL',closed[j]) then
-                error('NOPERM store publication DEL denied')
-            end
-        end
-        -- Publish allocating writes (MSET payloads/generations and ZADD indexes) before deleting
-        -- keys so Valkey's `noeviction` OOM check still refuses before any mutation on mixed
-        -- delete+put commits, then reclaim deleted keys and closed writers' slot hashes, and record
-        -- the slot verdict strictly last (omitting HSET when this commit closed its own writer slot
-        -- hash). Placing the slot marker last avoids recording Verdict::Applied ahead of an
-        -- unexpected publication failure, though Valkey Lua scripts do not roll back prior writes.
-        if write_count>0 then redis.call('MSET',...) end
-        for _,a in ipairs(adds) do redis.call('ZADD',a[1],'0',a[2]) end
-        for _,d in ipairs(drops) do redis.call('ZREM',d[1],d[2]); redis.call('DEL',d[3]) end
-        for j=1,close_count do redis.call('DEL',closed[j]) end
-        if not fenced_self and not self_closed then redis.call('HSET',ARGV[3],ARGV[5],packed) end
-        return applied
-    end
-    if i<128 then return emit(i-2,writes[i-1],writes[i],...) end
-    return emit(i-128,writes[i-127],writes[i-126],writes[i-125],writes[i-124],writes[i-123],writes[i-122],writes[i-121],writes[i-120],writes[i-119],writes[i-118],writes[i-117],writes[i-116],writes[i-115],writes[i-114],writes[i-113],writes[i-112],writes[i-111],writes[i-110],writes[i-109],writes[i-108],writes[i-107],writes[i-106],writes[i-105],writes[i-104],writes[i-103],writes[i-102],writes[i-101],writes[i-100],writes[i-99],writes[i-98],writes[i-97],writes[i-96],writes[i-95],writes[i-94],writes[i-93],writes[i-92],writes[i-91],writes[i-90],writes[i-89],writes[i-88],writes[i-87],writes[i-86],writes[i-85],writes[i-84],writes[i-83],writes[i-82],writes[i-81],writes[i-80],writes[i-79],writes[i-78],writes[i-77],writes[i-76],writes[i-75],writes[i-74],writes[i-73],writes[i-72],writes[i-71],writes[i-70],writes[i-69],writes[i-68],writes[i-67],writes[i-66],writes[i-65],writes[i-64],writes[i-63],writes[i-62],writes[i-61],writes[i-60],writes[i-59],writes[i-58],writes[i-57],writes[i-56],writes[i-55],writes[i-54],writes[i-53],writes[i-52],writes[i-51],writes[i-50],writes[i-49],writes[i-48],writes[i-47],writes[i-46],writes[i-45],writes[i-44],writes[i-43],writes[i-42],writes[i-41],writes[i-40],writes[i-39],writes[i-38],writes[i-37],writes[i-36],writes[i-35],writes[i-34],writes[i-33],writes[i-32],writes[i-31],writes[i-30],writes[i-29],writes[i-28],writes[i-27],writes[i-26],writes[i-25],writes[i-24],writes[i-23],writes[i-22],writes[i-21],writes[i-20],writes[i-19],writes[i-18],writes[i-17],writes[i-16],writes[i-15],writes[i-14],writes[i-13],writes[i-12],writes[i-11],writes[i-10],writes[i-9],writes[i-8],writes[i-7],writes[i-6],writes[i-5],writes[i-4],writes[i-3],writes[i-2],writes[i-1],writes[i-0],...)
+-- Exact command/argument checks preserve ACL selector correlation. Check EVERY publication
+-- command actually executed by this commit before writing; a self-closing commit skips HSET
+-- and must not require HSET permission in preflight.
+if not fenced_self and not self_closed and not redis.acl_check_cmd('HSET',ARGV[3],ARGV[5],packed) then
+    error('NOPERM store publication HSET denied')
 end
-return emit(write_count)
+for a=1,write_count,MSET_CHUNK do
+    if not redis.acl_check_cmd('MSET',unpack(writes,a,math.min(a+MSET_CHUNK-1,write_count))) then
+        error('NOPERM store publication MSET denied')
+    end
+end
+for _,a in ipairs(adds) do
+    if not redis.acl_check_cmd('ZADD',a[1],'0',a[2]) then error('NOPERM store publication ZADD denied') end
+end
+for _,d in ipairs(drops) do
+    if not redis.acl_check_cmd('ZREM',d[1],d[2]) or not redis.acl_check_cmd('DEL',d[3]) then
+        error('NOPERM store publication record removal denied')
+    end
+end
+for j=1,close_count do
+    if not redis.acl_check_cmd('DEL',closed[j]) then
+        error('NOPERM store publication DEL denied')
+    end
+end
+-- Publish allocating writes (MSET payloads/generations and ZADD indexes) before deleting
+-- keys so Valkey's `noeviction` OOM check still refuses before any mutation on mixed
+-- delete+put commits, then reclaim deleted keys and closed writers' slot hashes, and record
+-- the slot verdict strictly last (omitting HSET when this commit closed its own writer slot
+-- hash). Placing the slot marker last avoids recording Verdict::Applied ahead of an
+-- unexpected publication failure, though Valkey Lua scripts do not roll back prior writes.
+for a=1,write_count,MSET_CHUNK do
+    redis.call('MSET',unpack(writes,a,math.min(a+MSET_CHUNK-1,write_count)))
+end
+for _,a in ipairs(adds) do redis.call('ZADD',a[1],'0',a[2]) end
+for _,d in ipairs(drops) do redis.call('ZREM',d[1],d[2]); redis.call('DEL',d[3]) end
+for j=1,close_count do redis.call('DEL',closed[j]) end
+if not fenced_self and not self_closed then redis.call('HSET',ARGV[3],ARGV[5],packed) end
+return applied

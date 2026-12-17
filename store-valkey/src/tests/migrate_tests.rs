@@ -1430,9 +1430,9 @@ fn cursor_page_and_retained_key_limits_are_inclusive() {
     let mut budget = CursorBudget::within(2, 2);
     assert!(budget.page().is_ok());
     assert!(budget.page().is_ok());
-    assert_eq!(budget.page().unwrap_err().word, Some(Word::Store));
+    assert_eq!(budget.page().unwrap_err().word, Some(Word::Limit));
     assert!(budget.retain(2).is_ok());
-    assert_eq!(budget.retain(3).unwrap_err().word, Some(Word::Store));
+    assert_eq!(budget.retain(3).unwrap_err().word, Some(Word::Limit));
 }
 
 #[test]
@@ -1769,7 +1769,7 @@ fn a_cursor_walk_follows_every_page_renews_the_lease_and_bounds_its_bytes() {
 
     let mut budget = CursorBudget::new();
     assert!(budget.hold(SCAN_BYTES).is_ok());
-    assert_eq!(budget.hold(1).unwrap_err().word, Some(Word::Store));
+    assert_eq!(budget.hold(1).unwrap_err().word, Some(Word::Limit));
 }
 
 /// A sorted set that never answers a short page cannot hold the open: past SCAN_LIMIT pages the walk is refused,
@@ -1785,7 +1785,7 @@ fn a_sorted_set_walk_renews_the_lease_and_is_bounded() {
         SCAN_LIMIT * PAGE,
     ))
     .unwrap_err();
-    assert_eq!(refused.word, Some(Word::Store));
+    assert_eq!(refused.word, Some(Word::Limit));
     assert_eq!(fake.fenced, 0, "refused before anything is sent");
     assert!(block(zpage(&mut fake, "token", b"busbar155:audit", PAGE))
         .unwrap()

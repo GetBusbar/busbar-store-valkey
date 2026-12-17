@@ -105,7 +105,8 @@ After the conversion, and on every later open, the store **binds to the dataset 
 
 - A keyspace written by a newer store is refused with `R_VERSION`. Run a build of that version or later.
 - A pre-release 1.6.0 format (physical version 1 or 2) is refused with an explanation.
-- If a 1.5.5 writer is still running, or a peer holds the lease, the open is refused with `R_CONFLICT` or waits. Nothing is written in either case.
+- If a 1.5.5 writer is still running, or a peer holds the lease, the open is refused with `R_CONFLICT` or waits. When the writer is found before the poison (step 6), nothing is written. When it is found after the poison, the open is still refused with `R_CONFLICT`, but the 1.5.5 data has already moved to `busbar155:*` and the refusal says so. Stop every 1.5.5 instance and start 1.6.0 again to finish the upgrade, or restore the backup to go back to 1.5.5.
+- If a 1.5.5 keyspace exceeds a fixed bound of the upgrade (for example more than 1M usage hashes in one walk), the open fails with `F_LIMIT`. The same keyspace fails the same way on every attempt, so this is not reported as an outage to retry.
 
 ### Settings conversion
 
