@@ -172,11 +172,21 @@ fn a_large_array_arriving_in_many_fills_is_measured_in_linear_time() {
     let mut have = 0;
     let mut done = None;
     let mut frame = Frame::within(None);
+    let mut fills = 0;
     while done.is_none() {
         have = (have + 16 * 1024).min(reply.len());
+        fills += 1;
         done = parse_from(&mut frame, &reply[..have]).unwrap();
     }
     assert_eq!(done.expect("whole").1, reply.len());
+    // Each element is looked at once, plus at most one cut element per fill: a walk restarted from byte 0
+    // on any fill would look at ~n more.
+    assert!(fills > 10, "many fills: {fills}");
+    assert!(
+        frame.steps <= n + 1 + fills,
+        "steps {} over {n} elements in {fills} fills",
+        frame.steps
+    );
 }
 
 #[test]

@@ -228,7 +228,19 @@ fn legacy_durability_shapes_pass_schema_and_convert_without_weakening_current_ba
         bag["input_budget"] = serde_json::json!(4096);
         assert!(!validator.is_valid(&bag), "current {bag}");
         assert!(err(&bag.to_string()).contains("`durability` must be local"));
+        // With a valid budget the durability alone decides the schema's answer.
+        bag["input_budget"] = serde_json::json!(16_777_216);
+        assert!(!validator.is_valid(&bag), "current {bag}");
     }
+    // A current bag takes only `local`: every other string is refused by the schema as `open` refuses it.
+    for durability in ["ephemeral", "quorum", "fast", ""] {
+        let bag = serde_json::json!({"url": "redis://h", "durability": durability, "input_budget": 16_777_216});
+        assert!(!validator.is_valid(&bag), "current {bag}");
+        err(&bag.to_string());
+    }
+    let bag =
+        serde_json::json!({"url": "redis://h", "durability": "local", "input_budget": 16_777_216});
+    assert!(validator.is_valid(&bag), "current {bag}");
 }
 
 /// NO-SKIP-VALKEY-EPHEMERAL: this store's static describe facts never carry `FB_EPHEMERAL` (it is a durable

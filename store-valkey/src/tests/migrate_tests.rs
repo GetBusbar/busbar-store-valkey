@@ -392,6 +392,37 @@ impl Fake {
                     ok()
                 }
             }
+            ("EVAL", _) if args[1] == BATCH_GET => {
+                let n: usize = up[2].parse().unwrap();
+                let budget: usize = up[3 + n].parse().unwrap();
+                let (mut out, mut held) = (Vec::new(), 0);
+                for (i, key) in args[3..3 + n].iter().enumerate() {
+                    match self.keys.get(*key) {
+                        None => out.push(Value::Nil),
+                        Some(Item::Str(v)) => {
+                            if i > 0 && held + v.len() > budget {
+                                break;
+                            }
+                            held += v.len();
+                            out.push(Value::Data(v.clone()));
+                        }
+                        Some(_) => return Ok(count(i + 1)),
+                    }
+                }
+                Value::Array(out)
+            }
+            ("EVAL", _) if args[1] == VERIFY => {
+                let n: usize = up[2].parse().unwrap();
+                let (rows, values) = args[3..].split_at(n);
+                let bad = rows.iter().zip(values).position(|(key, value)| {
+                    let held = self.keys.get(*key) == Some(&Item::Str(value.to_vec()));
+                    let member = indexed(key).is_some_and(|(index, member)| {
+                        matches!(self.keys.get(&index), Some(Item::Zset(m)) if m.contains(&member))
+                    });
+                    !(held && member)
+                });
+                count(bad.map_or(0, |at| at + 1))
+            }
             ("EVAL", _) if args[1] == RELEASE => {
                 if self.keys.get(args[3]) == Some(&Item::Str(args[4].to_vec())) {
                     self.keys.remove(args[3]);
