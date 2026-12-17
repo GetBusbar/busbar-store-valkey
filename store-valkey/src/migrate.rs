@@ -78,6 +78,8 @@ const RENEW_PAGES: usize = 32;
 const RENEW_ITEMS: usize = 64;
 /// An IMPORT write batch is flushed once it holds this many bytes, whatever its row count.
 const BATCH_BYTES: usize = 8 << 20;
+/// The most IMPORT row ids (16 bytes each) the preflight holds: the same bound as the bytes one walk retains.
+const PREFLIGHT_IDS: usize = SCAN_BYTES / 16;
 
 struct CursorBudget {
     pages: usize,
@@ -102,7 +104,7 @@ impl CursorBudget {
 
     fn page(&mut self) -> Result<(), Refusal> {
         if self.pages >= self.max_pages {
-            return Err(refuse(Word::Store, "SCAN exceeds the page limit"));
+            return Err(refuse(Word::Limit, "SCAN exceeds the page limit"));
         }
         self.pages += 1;
         Ok(())
@@ -110,7 +112,7 @@ impl CursorBudget {
 
     fn retain(&self, count: usize) -> Result<(), Refusal> {
         if count > self.max_keys {
-            return Err(refuse(Word::Store, "SCAN exceeds the collected key limit"));
+            return Err(refuse(Word::Limit, "SCAN exceeds the collected key limit"));
         }
         Ok(())
     }
@@ -119,7 +121,7 @@ impl CursorBudget {
     fn hold(&mut self, len: usize) -> Result<(), Refusal> {
         self.bytes = self.bytes.saturating_add(len);
         if self.bytes > SCAN_BYTES {
-            return Err(refuse(Word::Store, "SCAN exceeds the collected byte limit"));
+            return Err(refuse(Word::Limit, "SCAN exceeds the collected byte limit"));
         }
         Ok(())
     }
@@ -291,6 +293,10 @@ if m=='R' then return 'OK' end
 return redis.error_reply('MOVE155: unknown mode')";
 /// How a VERIFY refusal ends when the IMPORT rows it wrote were cleaned up.
 const DELETED: &str = "the IMPORT rows were deleted";
+/// What a live-writer refusal after the poison adds: the 1.5.5 data is no longer under 1.5.5's names.
+const MOVED: &str = "; this upgrade already moved the 1.5.5 data to busbar155:* and left sentinels under its \
+                     names, so a 1.5.5 started now finds none of it: once every 1.5.5 instance is stopped, start \
+                     1.6.0 again to finish the upgrade, or restore the backup to go back to 1.5.5";
 /// What a fenced call refuses with when another node holds the lease now.
 const LEASE_LOST: &str = "another busbar 1.6 node took busbar:migrate:lock from this one, so this \
                           one wrote nothing more; start it again once that node is done";
@@ -430,6 +436,8 @@ pub(crate) enum Word {
     LiveWriter,
     Verify,
     Store,
+    /// A fixed bound of the upgrade: the same on every attempt, so never retried as an outage.
+    Limit,
 }
 
 /// Why the store did not open. `word` is `None` for core's own text (the gate), returned unchanged.
@@ -451,6 +459,7 @@ impl Refusal {
             Some(Word::LiveWriter) => "LIVE_WRITER",
             Some(Word::Verify) => "VERIFY",
             Some(Word::Store) => "STORE",
+            Some(Word::Limit) => "LIMIT",
         };
         format!("{word}: {}", self.text)
     }
@@ -798,7 +807,12 @@ async fn data_step<S: Server>(
         ..tally
     };
     // The point of no return: no 1.5.5 connected, and none wrote under its names since the move.
-    live_writers(s, plan.db).await?;
+    live_writers(s, plan.db).await.map_err(|mut refusal| {
+        if refusal.word == Some(Word::LiveWriter) {
+            refusal.text.push_str(MOVED);
+        }
+        refusal
+    })?;
     let (found, first) = sweep(s, lease, false).await?;
     if let Some(first) = first {
         return Err(refuse(
@@ -871,12 +885,14 @@ struct Sink<'a> {
     batch: Vec<SecureVec>,
     /// The rows so far, chained: sha256(previous ‖ key ‖ value).
     digest: [u8; 32],
-    /// Rows seen: a read-only pass renews the lease every page.
-    rows: usize,
+    /// Per-item round trips under the lease so far: the lease is renewed every [`RENEW_ITEMS`] of them.
+    reads: usize,
     /// Bytes the write batch holds: it is flushed at [`BATCH_BYTES`] as well as at a page of rows.
     held: usize,
     /// The preflight (Discard) pass: the digest of every IMPORT key it would write.
     keys: BTreeSet<[u8; 16]>,
+    /// The most ids `keys` holds before the preflight refuses ([`PREFLIGHT_IDS`]).
+    max_ids: usize,
 }
 
 impl<'a> Sink<'a> {
@@ -888,10 +904,21 @@ impl<'a> Sink<'a> {
             import,
             batch: Vec::new(),
             digest: [0; 32],
-            rows: 0,
+            reads: 0,
             held: 0,
             keys: BTreeSet::new(),
+            max_ids: PREFLIGHT_IDS,
         }
+    }
+
+    /// One more round trip of a per-item read walk under the lease: the lease is renewed every [`RENEW_ITEMS`] of
+    /// them, so a walk over a slow link never outlasts its 30 s.
+    async fn read<S: Server>(&mut self, s: &mut S) -> Result<(), Refusal> {
+        self.reads += 1;
+        if self.reads.is_multiple_of(RENEW_ITEMS) {
+            renew(s, self.lease).await?;
+        }
+        Ok(())
     }
 
     /// The host's SHA-256 of `parts` joined. The joined bytes may hold a credential row's secret, so they sit in a
@@ -937,6 +964,12 @@ impl<'a> Sink<'a> {
             let digest = self.sha256(&[key.as_slice()])?;
             let mut id = [0_u8; 16];
             id.copy_from_slice(&digest[..16]);
+            if self.keys.len() >= self.max_ids {
+                return Err(refuse(
+                    Word::Limit,
+                    "the 1.5.5 keyspace holds more rows than the preflight checks; nothing was written",
+                ));
+            }
             if !self.keys.insert(id) {
                 let physical = format!("{}{}", self.import, Hex(&key));
                 return Err(refuse(
@@ -965,6 +998,7 @@ impl<'a> Sink<'a> {
                     self.flush(s).await?;
                 }
             } else {
+                self.read(s).await?;
                 let get: [&[u8]; 2] = [b"GET", &physical];
                 let held = s.call(&get).await.map_err(store("GET"))?;
                 let same = matches!(&held, Value::Data(v) if v.as_slice() == stored.as_slice());
@@ -982,10 +1016,6 @@ impl<'a> Sink<'a> {
                     ));
                 }
             }
-        }
-        self.rows += 1;
-        if self.mode != Mode::Write && self.rows.is_multiple_of(PAGE) {
-            self.flush(s).await?;
         }
         Ok(())
     }
@@ -1305,7 +1335,7 @@ async fn zpage<S: Server>(
 ) -> Result<Vec<Vec<u8>>, Refusal> {
     if start > 0 {
         if start / PAGE >= SCAN_LIMIT {
-            return Err(refuse(Word::Store, "ZRANGE exceeds the page limit"));
+            return Err(refuse(Word::Limit, "ZRANGE exceeds the page limit"));
         }
         renew(s, lease).await?;
     }
@@ -1433,6 +1463,7 @@ async fn convert<S: Server>(
     .await?
     {
         let at = [root, b"denylist:".as_slice(), sub.as_slice()].concat();
+        sink.read(s).await?;
         let reason = get(s, &at).await?.unwrap_or_default();
         let (sub, reason) = (text(sub, &set)?, text(&reason, &at)?);
         let row = [Cell::Text(sub), Cell::Text(reason), Cell::Int(0)];
@@ -1594,6 +1625,7 @@ async fn keys<S: Server>(
         let members = zpage(s, sink.lease, &set, start).await?;
         for id in &members {
             let at = [root, b"key:".as_slice(), id.as_slice()].concat();
+            sink.read(s).await?;
             let Some(json) = get(s, &at).await? else {
                 t.ignored += 1;
                 continue;
@@ -1652,7 +1684,10 @@ async fn credentials<S: Server>(
         for member in &members {
             let at = [root, b"cred:".as_slice(), member.as_slice()].concat();
             let read = match pointer(member) {
-                Some(()) => get(s, &at).await?,
+                Some(()) => {
+                    sink.read(s).await?;
+                    get(s, &at).await?
+                }
                 None => None,
             };
             let Some(json) = read else {
@@ -2284,6 +2319,8 @@ pub(crate) async fn preflight<S: Server>(s: &mut S, lease: &str) -> Result<Tally
     }
     let mut t = Tally::default();
     let mut start = 0;
+    // One GET per root tried: the lease is renewed every RENEW_ITEMS of them, as the conversion's walks do.
+    let mut reads = 0_usize;
     loop {
         let members = zpage(s, lease, &set, start).await?;
         for member in &members {
@@ -2294,6 +2331,10 @@ pub(crate) async fn preflight<S: Server>(s: &mut S, lease: &str) -> Result<Tally
             }
             let mut seen = None;
             for root in roots {
+                reads += 1;
+                if reads.is_multiple_of(RENEW_ITEMS) {
+                    renew(s, lease).await?;
+                }
                 let key = [root, b"cred:".as_slice(), member.as_slice()].concat();
                 if let Some(read) = s.peek(&key, form).await.map_err(store("GET"))? {
                     seen = Some((read, key));
