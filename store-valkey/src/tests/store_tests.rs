@@ -2375,6 +2375,178 @@ fn a_range_deletes_a_key_deleted_then_put_earlier_in_the_same_commit() {
     assert!(rows.is_empty());
 }
 
+/// The keys a commit put are settled against its ranges by order alone, however many ranges and puts it holds: the
+/// last range after a key's last put deletes it, a put after that range keeps it, and a range of another prefix,
+/// key length or namespace leaves it.
+#[test]
+fn ranges_settle_fresh_keys_by_the_last_range_after_their_last_put() {
+    let mut live = live();
+    let mut cand = Cand::new(0, 1)
+        .put(NS, b"ab1", b"put, then ranged")
+        .put(NS, b"ab2", b"put, ranged, put again")
+        .put(NS, b"ac1", b"no range selects it")
+        .put(NS, b"xy1", b"a later shorter prefix")
+        .put(NS2, b"ab3", b"another namespace");
+    cand.mutations.push((NS, M::Range(b"ab", 3)));
+    cand.mutations.push((NS, M::Put(b"ab2", b"after")));
+    cand.mutations.push((NS, M::Range(b"abd", 3)));
+    cand.mutations.push((NS, M::Range(b"a", 4)));
+    cand.mutations.push((NS, M::Range(b"xy1", 4)));
+    cand.mutations.push((NS, M::Range(b"x", 3)));
+    assert_eq!(live.commit(&cand).code, wire::COMMIT_APPLIED);
+    assert_eq!(live.raw(NS, b"ab1"), None);
+    assert_eq!(live.raw(NS, b"ab2"), Some(b"after".to_vec()));
+    assert_eq!(live.raw(NS, b"ac1"), Some(b"no range selects it".to_vec()));
+    assert_eq!(live.raw(NS, b"xy1"), None);
+    assert_eq!(live.raw(NS2, b"ab3"), Some(b"another namespace".to_vec()));
+    let (_, rows, _) = page(&live.scan(&scan_request(NS, b"a", None, 10, None, false)));
+    assert_eq!(
+        rows.iter().map(|r| r.0.as_slice()).collect::<Vec<_>>(),
+        [&b"ab2"[..], &b"ac1"[..]],
+        "the index holds exactly the surviving keys"
+    );
+    let (_, rows, _) = page(&live.scan(&scan_request(NS, b"x", None, 10, None, false)));
+    assert!(rows.is_empty());
+}
+
+/// A range reads the namespace index a page at a time: a range over more members than one page holds deletes every
+/// key it selects, reading the index once per page, and leaves a longer key under the same prefix.
+#[test]
+fn a_range_over_many_index_pages_deletes_every_key_page_by_page() {
+    let mut live = live();
+    let keys: Vec<Vec<u8>> = (0..2500).map(|i| format!("m{i:04}").into_bytes()).collect();
+    let mut seq = 0;
+    for page in keys.chunks(500) {
+        seq += 1;
+        let mut cand = Cand::new(0, seq);
+        for k in page {
+            cand = cand.put(NS, k, b"v");
+        }
+        assert_eq!(live.commit(&cand).code, wire::COMMIT_APPLIED);
+    }
+    seq += 1;
+    let longer = Cand::new(0, seq).put(NS, b"m00001", b"keep");
+    assert_eq!(live.commit(&longer).code, wire::COMMIT_APPLIED);
+    let _: () = redis::cmd("CONFIG")
+        .arg("RESETSTAT")
+        .query(&mut live.server.conn)
+        .unwrap();
+    let mut ranged = Cand::new(0, seq + 1);
+    ranged.mutations.push((NS, M::Range(b"m", 5)));
+    assert_eq!(live.commit(&ranged).code, wire::COMMIT_APPLIED);
+    let profile = data_commands(&mut live);
+    // 2,501 index members under the prefix: pages of 1,024, 1,024 and 453.
+    assert_eq!(profile.get("zrangebylex"), Some(&3), "{profile:?}");
+    for k in &keys {
+        assert_eq!(live.raw(NS, k), None, "every selected key is deleted");
+    }
+    assert_eq!(live.raw(NS, b"m00001"), Some(b"keep".to_vec()));
+}
+
+/// The keys a commit's ranges select are capped: past the cap the commit is refused (V4_RESOURCE, REFUSED
+/// R_INVALID) before any write, so an oversized range is never staged whole inside the script. The cap is lowered
+/// in a copy of the script so the test stays small; the store's own script applies the same range.
+#[test]
+fn ranges_selecting_more_than_the_key_cap_are_refused_before_any_write() {
+    let mut live = live();
+    let keys: Vec<Vec<u8>> = (0..10).map(|i| format!("k{i}").into_bytes()).collect();
+    let mut seed = Cand::new(0, 1);
+    for k in &keys {
+        seed = seed.put(NS, k, b"v");
+    }
+    assert_eq!(live.commit(&seed).code, wire::COMMIT_APPLIED);
+    let shipped = "local RANGE_PAGE,RANGE_KEYS=1024,1000000";
+    assert!(
+        EVAL_COMMIT.body.contains(shipped),
+        "the cap is a script constant"
+    );
+    let capped = Script {
+        body: Box::leak(
+            EVAL_COMMIT
+                .body
+                .replace(shipped, "local RANGE_PAGE,RANGE_KEYS=3,9")
+                .into_boxed_str(),
+        ),
+        sha: OnceLock::new(),
+    };
+    let mut ranged = Cand::new(0, 2);
+    ranged.mutations.push((NS, M::Range(b"k", 2)));
+    let bytes = ranged.encode();
+    let fp: [u8; 32] = crate::test_sha256::digest(bytes.as_bytes());
+    let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
+    let err = live.try_run(&capped, &mut args).unwrap_err();
+    assert!(err.mentions("V4_RESOURCE"), "{err}");
+    assert_eq!(fault(&err, "commit").code(), codes::R_INVALID);
+    for k in &keys {
+        assert_eq!(live.raw(NS, k), Some(b"v".to_vec()), "nothing was written");
+    }
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS).as_deref(),
+        Some(&1u64.to_le_bytes()[..])
+    );
+    assert_eq!(live.slot_rows(WRITER), 1);
+    assert_eq!(live.commit(&ranged).code, wire::COMMIT_APPLIED);
+    for k in &keys {
+        assert_eq!(live.raw(NS, k), None);
+    }
+}
+
+/// Publication copies each MSET argument once: a commit of more puts than one MSET chunk holds is checked and
+/// published in chunks, all of it lands, and its replay changes nothing.
+#[test]
+fn a_commit_larger_than_one_mset_chunk_is_published_whole_in_chunks() {
+    let mut live = live();
+    // 2,100 puts and one generation pair: 4,202 MSET arguments, two chunks of at most 4,000.
+    let keys: Vec<_> = (0u32..2100).map(u32::to_le_bytes).collect();
+    let mut candidate = Cand::new(0, 1);
+    for key in &keys {
+        candidate = candidate.put(NS, key, b"value");
+    }
+    let _: () = redis::cmd("CONFIG")
+        .arg("RESETSTAT")
+        .query(&mut live.server.conn)
+        .unwrap();
+    assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+    let profile = data_commands(&mut live);
+    assert_eq!(profile.get("mset"), Some(&2), "{profile:?}");
+    for key in &keys {
+        assert_eq!(live.raw(NS, key).as_deref(), Some(b"value".as_slice()));
+    }
+    assert_eq!(live.commit(&candidate).code, wire::COMMIT_APPLIED);
+    assert_eq!(
+        live.raw(wire::GENERATION_NS, &NS).as_deref(),
+        Some(&1u64.to_le_bytes()[..])
+    );
+    assert_eq!(live.slot_rows(WRITER), 1);
+}
+
+/// Staging tests a record's presence from its tag byte alone: deleting large records reads none of their values
+/// (the two GETs are the marker and the namespace's generation).
+#[test]
+fn a_presence_check_reads_only_the_tag_byte() {
+    let mut live = live();
+    let large = vec![b'x'; 1 << 20];
+    let seed = Cand::new(0, 1)
+        .put(NS, b"big0", &large)
+        .put(NS, b"big1", &large)
+        .put(NS, b"big2", &large);
+    assert_eq!(live.commit(&seed).code, wire::COMMIT_APPLIED);
+    let _: () = redis::cmd("CONFIG")
+        .arg("RESETSTAT")
+        .query(&mut live.server.conn)
+        .unwrap();
+    let mut cand = Cand::new(0, 2);
+    cand.mutations.push((NS, M::Delete(b"big0")));
+    cand.mutations.push((NS, M::Range(b"big", 4)));
+    assert_eq!(live.commit(&cand).code, wire::COMMIT_APPLIED);
+    let profile = data_commands(&mut live);
+    assert_eq!(profile.get("getrange"), Some(&3), "{profile:?}");
+    assert_eq!(profile.get("get"), Some(&2), "{profile:?}");
+    for key in [b"big0", b"big1", b"big2"] {
+        assert_eq!(live.raw(NS, key), None);
+    }
+}
+
 /// M17's crash case on the commit path itself: one commit is one `EVALSHA` of `commit.lua`, which judges, stages
 /// and type-checks before its first write and runs to its end on the server's one thread, so the script is the
 /// store's one native write. The cut points are before it (nothing sent) and after it (all applied, the answer
@@ -2860,12 +3032,21 @@ fn malformed_script_answers_are_rejected_with_expected_codes() {
 #[test]
 fn commit_lua_publishes_effects_before_recording_applied_verdict() {
     let script = include_str!("../v4/commit.lua");
-    let (_, after_emit) = script
-        .split_once("local function emit(i, ...)")
-        .expect("emit helper in commit.lua");
-    let (pub_block, _) = after_emit
+    let (_, after_guard) = script
+        .split_once("local self_closed=false")
+        .expect("self_closed guard in commit.lua");
+    let (pub_block, _) = after_guard
         .split_once("return applied")
         .expect("applied return in commit.lua");
+    assert!(
+        !script.contains("local function emit("),
+        "MSET publication must not build its arguments through the recursive emit helper"
+    );
+    assert!(
+        pub_block
+            .contains("redis.call('MSET',unpack(writes,a,math.min(a+MSET_CHUNK-1,write_count)))"),
+        "MSET publication must go in bounded chunks of whole key/value pairs"
+    );
     let zrem_at = pub_block
         .find("redis.call('ZREM'")
         .expect("ZREM publication");
