@@ -9,7 +9,7 @@
   },
   "then": {
     "properties": {
-      "durability": { "type": "string" }
+      "durability": { "const": "local" }
     }
   },
   "properties": {

@@ -29,7 +29,7 @@ use busbar_plugin_sdk::typed::store::{
 };
 use busbar_plugin_sdk::typed::{egress, Ctx, TrustHandle};
 use std::collections::BTreeSet;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 /// The native marker's key.
 pub(crate) const META: &str = "busbar:v4:metadata";
@@ -86,15 +86,16 @@ pub(crate) fn scan_row_fits(key_len: usize, value_len: usize, reply_budget: usiz
     resp <= reply_budget
 }
 
-/// Connections whose AUTH and SELECT the store remembers (the host pools the sockets; IF §6.1 round 19).
-const KNOWN_CONNECTIONS: usize = 64;
+/// Connections whose AUTH and SELECT the store remembers (the host pools the sockets; IF §6.1 round 19): sized
+/// well above any host pool, so a large pool never churns its handshakes (8 KiB of ids at most).
+const KNOWN_CONNECTIONS: usize = 1024;
 
 /// One per-op script's whole source, spelled at compile time: the common functions, then the script. It is
-/// sent to the server once per process with `SCRIPT LOAD` (again only after a `NOSCRIPT`), and every op sends
-/// `EVALSHA` of the SHA1 the server returned.
+/// sent to the server with `SCRIPT LOAD` (again only after a `NOSCRIPT`), and every op sends `EVALSHA` of the
+/// SHA1 the server last returned.
 pub(crate) struct Script {
     body: &'static str,
-    sha: OnceLock<[u8; SHA_LEN]>,
+    sha: Mutex<Option<[u8; SHA_LEN]>>,
 }
 /// A script SHA1 in hex, as `SCRIPT LOAD` answers it and `EVALSHA` takes it.
 pub(crate) const SHA_LEN: usize = 40;
@@ -102,12 +103,13 @@ pub(crate) const SHA_LEN: usize = 40;
 pub(crate) const SCRIPT_UNAVAILABLE: &str = "V4_SCRIPT_UNAVAILABLE";
 
 impl Script {
-    /// This script's SHA: the one this process already loaded, or a `SCRIPT LOAD` of the body when none is
-    /// kept yet or on `reload` (the server answered `NOSCRIPT`). The answer must be 40 hex digits and, once
-    /// kept, never changes: it is the SHA1 of a constant body.
+    /// This script's SHA: the one this process last loaded, or a `SCRIPT LOAD` of the body when none is kept
+    /// yet or on `reload` (the server answered `NOSCRIPT`). The answer must be 40 hex digits; a reload replaces
+    /// the kept one, so a wrong answer from one server never outlives the next `NOSCRIPT` of another.
     async fn sha(&self, c: &mut Conn, reload: bool) -> Result<[u8; SHA_LEN], RedisError> {
-        if let (false, Some(sha)) = (reload, self.sha.get()) {
-            return Ok(*sha);
+        let kept = self.sha.lock().ok().and_then(|kept| *kept);
+        if let (false, Some(sha)) = (reload, kept) {
+            return Ok(sha);
         }
         let unavailable = || RedisError::refused(SCRIPT_UNAVAILABLE);
         let mut load = cmd("SCRIPT");
@@ -120,8 +122,11 @@ impl Script {
             })
             .await?
             .ok_or_else(unavailable)?;
-        if !sha.iter().all(u8::is_ascii_hexdigit) || *self.sha.get_or_init(|| sha) != sha {
+        if !sha.iter().all(u8::is_ascii_hexdigit) {
             return Err(unavailable());
+        }
+        if let Ok(mut kept) = self.sha.lock() {
+            *kept = Some(sha);
         }
         Ok(sha)
     }
@@ -164,7 +169,7 @@ macro_rules! script {
     ($file:literal) => {
         Script {
             body: concat!(include_str!("v4/common.lua"), "\n", include_str!($file)),
-            sha: OnceLock::new(),
+            sha: Mutex::new(None),
         }
     };
 }
@@ -221,6 +226,9 @@ pub(crate) fn fault(error: &RedisError, op: &str) -> Fail {
     } else if error.mentions(SCRIPT_UNAVAILABLE) || error.is_noscript() {
         // The script never ran, so even a commit had no effect.
         crate::cold::unavailable_in(op, &"the store's script is unavailable on the server")
+    } else if error.is_capability_denial() {
+        // NOPERM or an unknown command (`SCRIPT LOAD`, `EVALSHA`): nothing ran, and a retry is denied again.
+        crate::cold::config_in(op, error)
     } else {
         crate::cold::unavailable_in(op, error)
     }

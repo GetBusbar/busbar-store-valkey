@@ -183,6 +183,38 @@ impl Server {
     }
 }
 
+impl Server {
+    /// Respawn on the same port, socket and data directory (a crash restart; the store under test dialed this
+    /// port). A child that exits at once is noticed, not polled for 5 s; one that lost the port to another
+    /// process (probe-and-release ports) is retried for about 5 s, then fails naming its log.
+    pub(super) fn respawn(&mut self, socket: &std::path::Path, durable: bool) -> redis::Connection {
+        let mut attempt = 0;
+        loop {
+            let log_offset = std::fs::metadata(self.path.join("server.log")).map_or(0, |m| m.len());
+            self.child =
+                spawn(&self.path, self.port, socket, durable).expect("restarted Valkey server");
+            let child = &mut self.child;
+            match ready_while(socket, || matches!(child.try_wait(), Ok(None))) {
+                Ok(conn) => return conn,
+                Err(e) => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    if startup_port_conflict(&self.path, log_offset) && attempt < 50 {
+                        attempt += 1;
+                        std::thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                    panic!(
+                        "durable Valkey did not restart on port {} ({e}); see {}",
+                        self.port,
+                        self.path.join("server.log").display()
+                    );
+                }
+            }
+        }
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();

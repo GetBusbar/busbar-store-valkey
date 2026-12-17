@@ -93,7 +93,10 @@ fn parse_direct_deps(manifest: &str, include_dev: bool) -> Vec<String> {
     }
 
     let mut section = Section::Other;
-    let mut deps = BTreeSet::new();
+    // Alias (the manifest's key) -> package name; a `package =` override replaces the alias.
+    let mut deps: BTreeMap<String, String> = BTreeMap::new();
+    // Inside a `[dependencies.<alias>]` table: that alias, whose `package =` line renames it.
+    let mut table: Option<String> = None;
     for raw in manifest.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -101,6 +104,7 @@ fn parse_direct_deps(manifest: &str, include_dev: bool) -> Vec<String> {
         }
         if line.starts_with('[') && line.ends_with(']') {
             let header = line[1..line.len() - 1].trim();
+            table = None;
             section = if header == "dependencies"
                 || header == "build-dependencies"
                 || header.ends_with(".dependencies")
@@ -109,9 +113,26 @@ fn parse_direct_deps(manifest: &str, include_dev: bool) -> Vec<String> {
                 Section::Normal
             } else if header == "dev-dependencies" || header.ends_with(".dev-dependencies") {
                 Section::Dev
+            } else if let Some((alias, dev)) = dependency_table(header) {
+                if !dev || include_dev {
+                    deps.entry(alias.clone()).or_insert_with(|| alias.clone());
+                    table = Some(alias);
+                }
+                Section::Other
             } else {
                 Section::Other
             };
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        if let Some(alias) = &table {
+            if lhs.trim().trim_matches('"') == "package" {
+                if let Some(pkg) = quoted(rhs) {
+                    deps.insert(alias.clone(), pkg);
+                }
+            }
             continue;
         }
         let active = match section {
@@ -122,17 +143,61 @@ fn parse_direct_deps(manifest: &str, include_dev: bool) -> Vec<String> {
         if !active {
             continue;
         }
-        let Some((lhs, rhs)) = line.split_once('=') else {
-            continue;
-        };
-        let key = lhs.trim().trim_matches('"');
+        // A dotted key (`ring.workspace = true`, `ring.package = "x"`) names its dependency before the dot.
+        let mut parts = lhs.split('.').map(|p| p.trim().trim_matches('"'));
+        let key = parts.next().unwrap_or("");
         if key.is_empty() {
             continue;
         }
-        let pkg = extract_quoted_field(rhs, "package").unwrap_or_else(|| key.to_owned());
-        deps.insert(pkg);
+        let pkg = match parts.next() {
+            Some("package") => quoted(rhs),
+            Some(_) => None,
+            None => extract_quoted_field(rhs, "package"),
+        };
+        match pkg {
+            Some(pkg) => {
+                deps.insert(key.to_owned(), pkg);
+            }
+            None => {
+                deps.entry(key.to_owned()).or_insert_with(|| key.to_owned());
+            }
+        }
     }
-    deps.into_iter().collect()
+    deps.into_values()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// `dependencies.<alias>` (also build-, dev- and `target.<cfg>.` forms): the alias, and whether it is dev-only.
+fn dependency_table(header: &str) -> Option<(String, bool)> {
+    for (kind, dev) in [
+        ("dependencies", false),
+        ("build-dependencies", false),
+        ("dev-dependencies", true),
+    ] {
+        let alias = header
+            .strip_prefix(kind)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .or_else(|| {
+                header
+                    .rsplit_once(&format!(".{kind}."))
+                    .map(|(_, rest)| rest)
+            });
+        if let Some(alias) = alias {
+            let alias = alias.trim().trim_matches('"');
+            if !alias.is_empty() && !alias.contains('.') {
+                return Some((alias.to_owned(), dev));
+            }
+        }
+    }
+    None
+}
+
+/// The first `"..."` string of a TOML value.
+fn quoted(rhs: &str) -> Option<String> {
+    let inner = rhs.trim().strip_prefix('"')?;
+    inner.find('"').map(|end| inner[..end].to_owned())
 }
 
 fn extract_quoted_field(rhs: &str, field: &str) -> Option<String> {
