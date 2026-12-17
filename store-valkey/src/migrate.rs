@@ -125,6 +125,50 @@ impl CursorBudget {
     }
 }
 
+/// A `SCAN MATCH` walk, one page per [`KeyScan::next`] under one [`CursorBudget`]; each caller keeps its own
+/// lease rule.
+struct KeyScan {
+    cursor: Option<Vec<u8>>,
+    budget: CursorBudget,
+}
+
+impl KeyScan {
+    fn new() -> Self {
+        Self {
+            cursor: Some(b"0".to_vec()),
+            budget: CursorBudget::new(),
+        }
+    }
+
+    /// The next page of keys matching `pattern`, or `None` once the cursor has come back to `0`.
+    async fn next<S: Server>(
+        &mut self,
+        s: &mut S,
+        pattern: &[u8],
+    ) -> Result<Option<Vec<Vec<u8>>>, Refusal> {
+        let Some(cursor) = self.cursor.take() else {
+            return Ok(None);
+        };
+        self.budget.page()?;
+        let (next, keys) = page(
+            s,
+            &[b"SCAN".as_slice()],
+            &cursor,
+            &[
+                b"MATCH".as_slice(),
+                pattern,
+                b"COUNT".as_slice(),
+                SCAN_COUNT,
+            ],
+        )
+        .await?;
+        if next != b"0" {
+            self.cursor = Some(next);
+        }
+        Ok(Some(keys))
+    }
+}
+
 /// SCAN callers use a literal prefix followed by `*`, except the legacy exclusion.
 /// SSCAN members are opaque values and never pass through this check.
 fn scan_name(pattern: &[u8], key: &[u8]) -> bool {
@@ -1026,17 +1070,8 @@ async fn sweep<S: Server>(
     apply: bool,
 ) -> Result<(u64, Option<Vec<u8>>), Refusal> {
     let (mut found, mut first) = (0, None);
-    let mut cursor = b"0".to_vec();
-    let mut budget = CursorBudget::new();
-    loop {
-        budget.page()?;
-        let (next, keys) = page(
-            s,
-            &[b"SCAN".as_slice()],
-            &cursor,
-            &[b"MATCH".as_slice(), OLD, b"COUNT".as_slice(), SCAN_COUNT],
-        )
-        .await?;
+    let mut scan = KeyScan::new();
+    while let Some(keys) = scan.next(s, OLD).await? {
         let keys: Vec<Vec<u8>> = keys
             .into_iter()
             .filter(|k| k.as_slice() != LOCK && !STUBS.contains(&k.as_slice()))
@@ -1054,11 +1089,8 @@ async fn sweep<S: Server>(
             // A page that moves nothing still renews the lease: a whole-keyspace walk outlasts 30 s.
             renew(s, lease).await?;
         }
-        if next == b"0" {
-            return Ok((found, first));
-        }
-        cursor = next;
     }
+    Ok((found, first))
 }
 
 /// True only for keys an interrupted migration's IMPORT write could have created:
@@ -1099,25 +1131,11 @@ async fn ensure_only_import_v4<S: Server>(
         .and_then(|(_, rest)| rest.strip_suffix(':'))
         .filter(|ns| !ns.is_empty() && ns.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(|| refuse(Word::Unknown, "invalid IMPORT prefix in migration plan"))?;
-    let mut cursor = b"0".to_vec();
-    let mut budget = CursorBudget::new();
-    loop {
-        budget.page()?;
-        if budget.pages.is_multiple_of(RENEW_PAGES) {
+    let mut scan = KeyScan::new();
+    while let Some(keys) = scan.next(s, b"busbar:v4:*").await? {
+        if scan.budget.pages.is_multiple_of(RENEW_PAGES) {
             renew(s, lease).await?;
         }
-        let (next, keys) = page(
-            s,
-            &[b"SCAN".as_slice()],
-            &cursor,
-            &[
-                b"MATCH".as_slice(),
-                b"busbar:v4:*".as_slice(),
-                b"COUNT".as_slice(),
-                SCAN_COUNT,
-            ],
-        )
-        .await?;
         for key in keys {
             if !is_import_v4_key(&key, import_ns) {
                 return Err(refuse(
@@ -1130,11 +1148,8 @@ async fn ensure_only_import_v4<S: Server>(
                 ));
             }
         }
-        if next == b"0" {
-            return Ok(());
-        }
-        cursor = next;
     }
+    Ok(())
 }
 
 /// Returns the Valkey key type (`"set"`, `"hash"`, `"string"`, `"none"`, ...).
@@ -1155,22 +1170,8 @@ async fn key_type<S: Server>(s: &mut S, key: &[u8]) -> Result<String, Refusal> {
 /// Deletes every key matching `pattern` through the fence, a SCAN page at a time: nothing is kept, so any number
 /// of keys is removed (a key present for the whole walk is always returned by SCAN).
 async fn purge<S: Server>(s: &mut S, lease: &str, pattern: &[u8]) -> Result<(), Refusal> {
-    let mut cursor = b"0".to_vec();
-    let mut budget = CursorBudget::new();
-    loop {
-        budget.page()?;
-        let (next, keys) = page(
-            s,
-            &[b"SCAN".as_slice()],
-            &cursor,
-            &[
-                b"MATCH".as_slice(),
-                pattern,
-                b"COUNT".as_slice(),
-                SCAN_COUNT,
-            ],
-        )
-        .await?;
+    let mut scan = KeyScan::new();
+    while let Some(keys) = scan.next(s, pattern).await? {
         if keys.is_empty() {
             renew(s, lease).await?;
         }
@@ -1178,11 +1179,8 @@ async fn purge<S: Server>(s: &mut S, lease: &str, pattern: &[u8]) -> Result<(), 
             let names: Vec<&[u8]> = batch.iter().map(Vec::as_slice).collect();
             fenced(s, lease, b"D", &names).await?;
         }
-        if next == b"0" {
-            return Ok(());
-        }
-        cursor = next;
     }
+    Ok(())
 }
 
 /// One page of a cursor command (`SCAN`, `SSCAN key`): `head`, the cursor, then `tail`.
@@ -2323,22 +2321,8 @@ pub(crate) async fn preflight<S: Server>(s: &mut S, lease: &str) -> Result<Tally
 /// namespace indexes, slot rows and (so a receipt-era dataset reaches its explained refusal) receipts. Walked a
 /// page at a time: nothing is kept, and no other client waits behind it.
 pub(crate) async fn foreign<S: Server>(s: &mut S, prefix: &[u8]) -> Result<bool, Refusal> {
-    let mut cursor = b"0".to_vec();
-    let mut budget = CursorBudget::new();
-    loop {
-        budget.page()?;
-        let (next, keys) = page(
-            s,
-            &[b"SCAN".as_slice()],
-            &cursor,
-            &[
-                b"MATCH".as_slice(),
-                b"busbar:*".as_slice(),
-                b"COUNT".as_slice(),
-                SCAN_COUNT,
-            ],
-        )
-        .await?;
+    let mut scan = KeyScan::new();
+    while let Some(keys) = scan.next(s, b"busbar:*").await? {
         for key in &keys {
             let family = key.strip_prefix(prefix).and_then(|rest| rest.get(..2));
             // The lease is a store key too: a peer booting beside this one holds it briefly.
@@ -2361,11 +2345,8 @@ pub(crate) async fn foreign<S: Server>(s: &mut S, prefix: &[u8]) -> Result<bool,
                 Err(fail) => return Err(store("GET")(fail)),
             }
         }
-        if next == b"0" {
-            return Ok(false);
-        }
-        cursor = next;
     }
+    Ok(false)
 }
 
 /// `GET key`: `None` when absent.
@@ -2381,30 +2362,13 @@ async fn get<S: Server>(s: &mut S, key: &[u8]) -> Result<Option<Vec<u8>>, Refusa
 
 /// The first `busbar:*` key other than the lease, if any.
 async fn first_key<S: Server>(s: &mut S) -> Result<Option<Vec<u8>>, Refusal> {
-    let mut cursor = b"0".to_vec();
-    let mut budget = CursorBudget::new();
-    loop {
-        budget.page()?;
-        let (next, keys) = page(
-            s,
-            &[b"SCAN".as_slice()],
-            &cursor,
-            &[
-                b"MATCH".as_slice(),
-                b"busbar:*".as_slice(),
-                b"COUNT".as_slice(),
-                SCAN_COUNT,
-            ],
-        )
-        .await?;
+    let mut scan = KeyScan::new();
+    while let Some(keys) = scan.next(s, b"busbar:*").await? {
         if let Some(key) = keys.into_iter().find(|k| k.as_slice() != LOCK) {
             return Ok(Some(key));
         }
-        if next == b"0" {
-            return Ok(None);
-        }
-        cursor = next;
     }
+    Ok(None)
 }
 
 #[cfg(test)]
