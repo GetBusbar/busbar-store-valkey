@@ -9,11 +9,12 @@
 -- leaves format 1 and the next open redoes it; after it, the marker names format 2 and nothing is redone. A node
 -- still running format 1 is fenced: every script it sends binds to the old marker bytes and is refused.
 local gen_ns=ARGV[2]
+local COUNT_NS='6275736261722e636e742e7631000000'
 local function hex(s)
     return (string.gsub(s,'.',function(c) return string.format('%02x',string.byte(c)) end))
 end
-local function keys(pattern)
-    local out,seen,cursor,pages={},{},'0',0
+local function keys(pattern,index_prefix)
+    local out,indexes,seen,cursor,pages={},{},{},'0',0
     repeat
         if pages>=1000000 then error('V4_RESOURCE') end
         pages=pages+1
@@ -21,12 +22,17 @@ local function keys(pattern)
         for _,k in ipairs(page[2]) do
             if string.sub(k,1,7)~='busbar:' then error('V4_CORRUPT') end
             if not seen[k] then
-                if #out>=1000000 then error('V4_RESOURCE') end
-                seen[k]=true; out[#out+1]=k
+                seen[k]=true
+                if index_prefix and string.sub(k,1,#index_prefix)==index_prefix then
+                    indexes[#indexes+1]=k
+                else
+                    if #out>=1000000 then error('V4_RESOURCE') end
+                    out[#out+1]=k
+                end
             end
         end
     until cursor=='0'
-    return out
+    return out,indexes
 end
 local indexed='BSP4'..string.char(2,0,0,0)
 local unindexed='BSP4'..string.char(1,0,0,0)
@@ -45,7 +51,8 @@ if existing then
     local prefix='busbar:v4:{'..hex(string.sub(existing,9,24))..'}:'
     -- The poison's stubs under 1.5.5's names (src/migrate.rs), each holding the sentinel.
     local stubs={['busbar:schema']=true,['busbar:revision']=true,['busbar:denylist']=true,['busbar:audit']=true}
-    local all=keys('busbar:*')
+    local all,indexes=keys('busbar:*',prefix..'i:')
+    local tombstones,old_counts,to_index,counts={},{},{},{}
     for _,k in ipairs(all) do
         -- Records, namespace indexes and per-writer slot-row hashes are a current dataset's keys. Receipt keys
         -- ('o:') are admitted here only so a receipt-era dataset reaches the explained physical-version refusal.
@@ -63,26 +70,63 @@ if existing then
                 error('V4_CORRUPT')
             end
             local v=redis.call('GET',k)
-            if v~=string.char(0) then
-                if string.byte(v,1)~=1 then error('V4_CORRUPT') end
-                if string.sub(name,1,32)==gen_ns and (#v~=9 or string.sub(v,2)==zero) then error('V4_CORRUPT') end
-            end
-        end
-    end
-    for _,k in ipairs(all) do
-        if string.sub(k,1,#prefix+2)==prefix..'i:' then redis.call('DEL',k) end
-    end
-    for _,k in ipairs(all) do
-        if string.sub(k,1,#prefix+2)==prefix..'r:' then
-            local v=get(k)
+            local ns=string.sub(name,1,32)
             if v==string.char(0) then
-                redis.call('DEL',k)
+                tombstones[#tombstones+1]=k
             else
-                local idx,h=index_of(prefix,k); redis.call('ZADD',idx,0,h)
+                if string.byte(v,1)~=1 then error('V4_CORRUPT') end
+                if ns==gen_ns and (#v~=9 or string.sub(v,2)==zero) then error('V4_CORRUPT') end
+                if ns==COUNT_NS then
+                    local cnt=tonumber(string.sub(v,2))
+                    if not cnt or cnt<0 or cnt%1~=0 then error('V4_CORRUPT') end
+                    old_counts[#old_counts+1]=k
+                else
+                    local idx,h=index_of(prefix,k)
+                    to_index[#to_index+1]={idx,h}
+                    if ns~=gen_ns then
+                        counts[ns]=(counts[ns] or 0)+1
+                    end
+                end
             end
         end
     end
     local upgraded=indexed..string.sub(existing,9)
+    -- Preflight every write command ACL before mutating any index or deleting tombstones.
+    for _,k in ipairs(indexes) do
+        if not redis.acl_check_cmd('DEL',k) then return redis.error_reply('NOPERM store upgrade DEL denied') end
+    end
+    for _,k in ipairs(old_counts) do
+        if not redis.acl_check_cmd('DEL',k) then return redis.error_reply('NOPERM store upgrade DEL denied') end
+    end
+    for _,k in ipairs(tombstones) do
+        if not redis.acl_check_cmd('DEL',k) then return redis.error_reply('NOPERM store upgrade DEL denied') end
+    end
+    for _,entry in ipairs(to_index) do
+        if not redis.acl_check_cmd('ZADD',entry[1],'0',entry[2]) then
+            return redis.error_reply('NOPERM store upgrade ZADD denied')
+        end
+    end
+    local cnt_idx=prefix..'i:'..COUNT_NS
+    for ns,cnt in pairs(counts) do
+        local c_key=prefix..'r:'..COUNT_NS..':'..ns
+        if not redis.acl_check_cmd('SET',c_key,string.char(1)..tostring(cnt)) then
+            return redis.error_reply('NOPERM store upgrade SET denied')
+        end
+        if not redis.acl_check_cmd('ZADD',cnt_idx,'0',ns) then
+            return redis.error_reply('NOPERM store upgrade ZADD denied')
+        end
+    end
+    if not redis.acl_check_cmd('SET',KEYS[1],upgraded) then
+        return redis.error_reply('NOPERM store upgrade SET denied')
+    end
+    for _,k in ipairs(indexes) do redis.call('DEL',k) end
+    for _,k in ipairs(old_counts) do redis.call('DEL',k) end
+    for _,k in ipairs(tombstones) do redis.call('DEL',k) end
+    for _,entry in ipairs(to_index) do redis.call('ZADD',entry[1],0,entry[2]) end
+    for ns,cnt in pairs(counts) do
+        redis.call('SET',prefix..'r:'..COUNT_NS..':'..ns,string.char(1)..tostring(cnt))
+        redis.call('ZADD',cnt_idx,0,ns)
+    end
     redis.call('SET',KEYS[1],upgraded)
     return {'metadata',upgraded}
 end

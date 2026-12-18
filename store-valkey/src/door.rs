@@ -7,14 +7,13 @@
 //! marker names (`connect.lua`). It runs once per load path, never per op, so this module carries no request-path
 //! marker; the per-op half is `store`.
 
-use crate::fit::{server_fit, Unfit};
 use crate::meta::{self, PHYSICAL_VERSION};
 use crate::migrate::{self, Refusal, Word};
 use crate::resp::{Args, Conn};
 use crate::settings::{self, Settled};
 use crate::store::{
-    corrupt, dial, fault, invalid, run_script, unavailable, Prefix, ValkeyStore, EVAL_CONNECT,
-    OUT_MAX,
+    corrupt, dial, fault, invalid, run_script, verify_server_fit, Prefix, ValkeyStore,
+    EVAL_CONNECT, OUT_MAX,
 };
 use crate::target::Target;
 use crate::Hex;
@@ -28,6 +27,7 @@ use busbar_plugin_sdk::typed::{
 };
 use std::collections::BTreeSet;
 use std::sync::Mutex;
+use std::time::Instant;
 
 /// 16 random bytes that are not all zero (a zero identity reads as absent).
 fn identity(cx: Ctx<'_>) -> Result<[u8; 16], Fail> {
@@ -95,6 +95,8 @@ impl Plugin for ValkeyStore {
             canonical,
             core_cfg,
             ready: Mutex::new(BTreeSet::new()),
+            enforce_fit: true,
+            last_fit: Mutex::new(None),
         })
     }
 
@@ -105,6 +107,9 @@ impl Plugin for ValkeyStore {
             Ok((info, marker)) => {
                 self.info = info;
                 self.marker = marker;
+                if let Ok(mut last) = self.last_fit.lock() {
+                    *last = Some(Instant::now());
+                }
                 self.finish(c).await;
                 Ok(self)
             }
@@ -197,14 +202,7 @@ impl ValkeyStore {
                 cx.services().log(lvl, &line);
             }
         }
-        server_fit(c, true).await.map_err(|unfit| match unfit {
-            Unfit::Inspect(text) => unavailable(text),
-            // As the migration arms answer them (`fit_refusal`: UNSUPPORTED): a server this store cannot use at all.
-            unusable @ (Unfit::Version(_) | Unfit::Cluster) => {
-                Fail::refused_because(refused::R_VERSION, unusable.text())
-            }
-            other => Fail::refused_because(refused::R_CONFIG, other.text()),
-        })?;
+        verify_server_fit(c).await?;
         let mut args = Args::new();
         args.bulk(&marker);
         args.bulk_hex(&wire::GENERATION_NS);
@@ -230,6 +228,9 @@ impl ValkeyStore {
             {
                 return Err(foreign());
             }
+            migrate::reconcile_indexes(c, prefix.as_bytes())
+                .await
+                .map_err(|r| refusal(&r))?;
         }
         if info.physical_version == RECEIPT_ERA_VERSION {
             return Err(Fail::refused_because(

@@ -438,7 +438,9 @@ pub(crate) fn parse_target(input: &str) -> RedisResult<Target> {
         "" => 0,
         path => path
             .parse::<i64>()
-            .map_err(|_| url_refused("Invalid database number"))?,
+            .ok()
+            .filter(|db| *db >= 0)
+            .ok_or_else(|| url_refused("Invalid database number"))?,
     };
     let user = if parts.user.is_empty() {
         None
@@ -488,6 +490,7 @@ fn parse_unix(parts: &Parts<'_>, mut pairs: Vec<(SecureVec, SecureVec)>) -> Redi
         Some(db) => std::str::from_utf8(db)
             .ok()
             .and_then(|db| db.parse::<i64>().ok())
+            .filter(|db| *db >= 0)
             .ok_or_else(|| url_refused("Invalid database number"))?,
         None => 0,
     };

@@ -24,7 +24,7 @@
 //! request-path marker.
 
 use crate::cells::{self, table, Cell};
-use crate::fit::{config_get, server_fit, Fail, Server, Unfit};
+use crate::fit::{config_get, server_fit, Fail, Reply, Server, Unfit};
 use crate::meta::{self as metadata, PHYSICAL_VERSION};
 use crate::resp::Value;
 use crate::Hex;
@@ -206,6 +206,64 @@ repeat
     end
 until cursor=='0' or pages>=50
 return {cursor,0,pages}";
+/// Reconciles missing namespace index entries for present records of `prefix`, bounded to 50 SCAN pages per call.
+const RECONCILE_SLICE: &[u8] = br"local cursor,prefix,gen_ns,cnt_ns=ARGV[1],ARGV[2],ARGV[3],ARGV[4]
+local seen,namespaces,pages={},{},0
+repeat
+    pages=pages+1
+    local page=redis.call('SCAN',cursor,'MATCH',prefix..'r:*','COUNT',1000)
+    cursor=page[1]
+    for _,k in ipairs(page[2]) do
+        local ns,h=string.match(k,'^busbar:v4:{%x+}:r:(%x+):(%x*)$')
+        if not ns or (#h%2~=0) then return redis.error_reply('V4_CORRUPT') end
+        if ns~=gen_ns and ns~=cnt_ns then
+            if redis.call('TYPE',k).ok~='string' or redis.call('GETRANGE',k,0,0)~=string.char(1) then
+                return redis.error_reply('V4_CORRUPT')
+            end
+            local idx=prefix..'i:'..ns
+            local kind=redis.call('TYPE',idx).ok
+            if kind~='none' and kind~='zset' then return redis.error_reply('V4_CORRUPT') end
+            if not redis.call('ZSCORE',idx,h) then
+                if not redis.acl_check_cmd('ZADD',idx,'0',h) then
+                    return redis.error_reply('NOPERM store open ZADD denied')
+                end
+                redis.call('ZADD',idx,0,h)
+            end
+            if not seen[ns] then seen[ns]=true; namespaces[#namespaces+1]=ns end
+        end
+    end
+until cursor=='0' or pages>=50
+return {cursor,pages,namespaces}";
+/// Atomically synchronizes per-namespace live record counts after index reconciliation.
+const SYNC_COUNTS: &[u8] = br"local prefix,cnt_ns=ARGV[1],ARGV[2]
+for i=3,#ARGV do
+    local ns=ARGV[i]
+    local idx=prefix..'i:'..ns
+    local kind=redis.call('TYPE',idx).ok
+    if kind~='none' and kind~='zset' then return redis.error_reply('V4_CORRUPT') end
+    local zc=redis.call('ZCARD',idx)
+    local c_key=prefix..'r:'..cnt_ns..':'..ns
+    local c_idx=prefix..'i:'..cnt_ns
+    local c_kind=redis.call('TYPE',c_idx).ok
+    if c_kind~='none' and c_kind~='zset' then return redis.error_reply('V4_CORRUPT') end
+    local val=string.char(1)..tostring(zc)
+    if zc>0 then
+        if redis.call('TYPE',c_key).ok~='string' or redis.call('GET',c_key)~=val then
+            if not redis.acl_check_cmd('SET',c_key,val) or not redis.acl_check_cmd('ZADD',c_idx,'0',ns) then
+                return redis.error_reply('NOPERM store open SET denied')
+            end
+            redis.call('SET',c_key,val)
+            redis.call('ZADD',c_idx,0,ns)
+        end
+    elseif redis.call('EXISTS',c_key)==1 then
+        if not redis.acl_check_cmd('ZREM',c_idx,ns) or not redis.acl_check_cmd('DEL',c_key) then
+            return redis.error_reply('NOPERM store open DEL denied')
+        end
+        redis.call('ZREM',c_idx,ns)
+        redis.call('DEL',c_key)
+    end
+end
+return 1";
 /// Read-only batch `TYPE` for `metering()`.
 pub(crate) const BATCH_TYPES: &[u8] =
     b"local out={} for i=1,#ARGV do out[i]=redis.call('TYPE',ARGV[i]).ok end return out";
@@ -301,12 +359,28 @@ if m=='F' then
     if redis.call('TYPE',k).ok~='none' then return 'INIT '..k end
     if not redis.acl_check_cmd('SET',k,'busbar-1.6') then return redis.error_reply('NOPERM migration stub SET denied') end
   end
+  local cursor,pages=ARGV[4] or '0',0
+  repeat
+    pages=pages+1
+    local page=redis.call('SCAN',cursor,'MATCH','busbar:*','COUNT',1000)
+    cursor=page[1]
+    for _,k in ipairs(page[2]) do
+      if k~=KEYS[1] then return 'INIT '..k end
+    end
+  until cursor=='0' or pages>=50
+  if cursor~='0' then return 'SCAN '..cursor end
   for _,k in ipairs(stubs) do
     redis.call('SET',k,'busbar-1.6')
   end
 end
 if m=='P' then
   local stubs={'busbar:schema','busbar:revision','busbar:denylist','busbar:audit'}
+  if ARGV[3]=='redo' then
+    for _,k in ipairs(stubs) do
+      if redis.call('TYPE',k).ok~='string' or redis.call('GET',k)~='busbar-1.6' then return 'SENTINEL '..k end
+    end
+    return 'OK'
+  end
   local old,destinations={},{}
   for i,k in ipairs(stubs) do
     local t=redis.call('TYPE',k).ok
@@ -365,14 +439,16 @@ if m=='C' then
   for k,_ in pairs(stubs) do
     if redis.call('TYPE',k).ok~='string' or redis.call('GET',k)~='busbar-1.6' then return 'SENTINEL '..k end
   end
-  local cursor='0'
+  local cursor,pages=ARGV[4] or '0',0
   repeat
+    pages=pages+1
     local page=redis.call('SCAN',cursor,'MATCH','busbar:[^v]*','COUNT',1000)
     cursor=page[1]
     for _,k in ipairs(page[2]) do
       if k~=KEYS[1] and not stubs[k] then return 'LATE '..k end
     end
-  until cursor=='0'
+  until cursor=='0' or pages>=50
+  if cursor~='0' then return 'SCAN '..cursor end
 end
 if m=='F' or m=='C' then
   -- No peer can interleave here. A failure before SET leaves no published marker; once
@@ -819,7 +895,7 @@ where
             }
         }
         let done = if arm == Arm::Fresh {
-            fenced(s, &lease, b"F", &[plan.meta.as_slice()]).await
+            fenced_scan(s, &lease, b"F", plan.meta.as_slice(), None).await
         } else {
             upgrade(s, plan, &lease, &mut report, gate).await
         };
@@ -851,9 +927,40 @@ where
         // Before the poison no release writes busbar155:*: a saved copy now would be imported as 1.5.5 data.
         no_saved_copies(s, lease).await?;
         // Every UNKNOWN the data can cause fires here, with the source untouched.
+        struct Metered<'a, S> {
+            inner: &'a mut S,
+            calls: u64,
+        }
+        impl<S: Server> Server for Metered<'_, S> {
+            fn call<'a>(&'a mut self, args: &'a [&'a [u8]]) -> Reply<'a, Value> {
+                self.calls += 1;
+                self.inner.call(args)
+            }
+            fn pause(&mut self) -> Reply<'_, ()> {
+                self.calls += 1;
+                self.inner.pause()
+            }
+            fn reply_budget(&self) -> usize {
+                self.inner.reply_budget()
+            }
+        }
         let mut seen = Tally::default();
         let mut discard = Sink::new(Mode::Discard, lease, &plan.import, plan.sha256);
-        convert(s, LIVE, &mut discard, &mut seen).await?;
+        let mut metered = Metered { inner: s, calls: 0 };
+        convert(&mut metered, LIVE, &mut discard, &mut seen).await?;
+        // Each Valkey call consumes 2 host steps in the 10,000-step single-open ceiling; refuse before
+        // poisoning if Write + Check would exceed the remaining open budget.
+        let emitted = seen.emitted.iter().sum::<u64>() + seen.heads;
+        let write_pages = emitted.div_ceil(PAGE as u64);
+        let projected_calls = metered
+            .calls
+            .saturating_add(2_u64.saturating_mul(metered.calls.saturating_add(write_pages)));
+        if projected_calls > 4_500 {
+            return Err(refuse(
+                Word::Limit,
+                "the 1.5.5 keyspace exceeds the single-open host step budget; nothing was written",
+            ));
+        }
         report.tally.recoverable = seen.recoverable;
     } else {
         // Redo: an earlier attempt passed the preflight; the saved copies are counted first.
@@ -866,7 +973,12 @@ where
     // 1.6 database whose metadata key was deleted). Only leftover IMPORT keys may be purged.
     ensure_only_import_v4(s, lease, &plan.import).await?;
     purge(s, lease, b"busbar:v4:*").await?;
-    fenced(s, lease, b"P", &[]).await?;
+    let poison: &[&[u8]] = if report.arm == Arm::Redo {
+        &[b"redo"]
+    } else {
+        &[]
+    };
+    fenced(s, lease, b"P", poison).await?;
     sweep(s, lease, true).await?;
     let mut done = data_step(s, plan, lease, report).await;
     if let Err(refusal) = &mut done {
@@ -968,7 +1080,7 @@ async fn data_step<S: Server>(
             ),
         ));
     }
-    fenced(s, lease, b"C", &[plan.meta.as_slice()]).await
+    fenced_scan(s, lease, b"C", plan.meta.as_slice(), Some(plan.db)).await
 }
 
 /// The SUMMARY row (§A4): from 6 to this store's format, per table source, emitted and consumed
@@ -1070,7 +1182,11 @@ impl<'a> Sink<'a> {
         value: Vec<u8>,
     ) -> Result<(), Refusal> {
         let value = SecureVec::from(value);
-        if !crate::store::scan_row_fits(key.len(), value.len(), s.reply_budget()) {
+        if !crate::store::scan_row_fits(
+            key.len(),
+            value.len(),
+            s.reply_budget().min(crate::store::MIN_REPLY_BUDGET),
+        ) {
             let physical = format!("{}{}", self.import, Hex(&key));
             let suffix = if self.mode == Mode::Discard {
                 "nothing was written"
@@ -1224,28 +1340,28 @@ impl LeaseKeepalive {
     }
 }
 
-/// One fenced call of `MOVE155` in `mode`.
-async fn fenced<S: Server>(
+async fn fenced_reply<S: Server>(
     s: &mut S,
     lease: &str,
     mode: &[u8],
     args: &[&[u8]],
-) -> Result<(), Refusal> {
+) -> Result<String, Refusal> {
     let head: [&[u8]; 6] = [b"EVAL", MOVE155, b"1", LOCK, lease.as_bytes(), mode];
     let mut call: Vec<&[u8]> = Vec::with_capacity(head.len() + args.len());
     call.extend_from_slice(&head);
     call.extend_from_slice(args);
-    let answer = match s.call(&call).await.map_err(command_err("MOVE155"))? {
-        Value::Data(bytes) => crate::cold::printable(&bytes),
-        Value::Status(text) => crate::cold::printable(text.as_bytes()),
-        other => {
-            return Err(refuse(
-                Word::Store,
-                format!("MOVE155 answered {}", other.shape()),
-            ));
-        }
-    };
-    let (what, key) = answer.split_once(' ').unwrap_or((answer.as_str(), ""));
+    match s.call(&call).await.map_err(command_err("MOVE155"))? {
+        Value::Data(bytes) => Ok(crate::cold::printable(&bytes)),
+        Value::Status(text) => Ok(crate::cold::printable(text.as_bytes())),
+        other => Err(refuse(
+            Word::Store,
+            format!("MOVE155 answered {}", other.shape()),
+        )),
+    }
+}
+
+fn decode_fenced(answer: &str) -> Result<(), Refusal> {
+    let (what, key) = answer.split_once(' ').unwrap_or((answer, ""));
     match what {
         "OK" => Ok(()),
         "LEASE_LOST" => Err(refuse(Word::LiveWriter, LEASE_LOST)),
@@ -1288,6 +1404,50 @@ async fn fenced<S: Server>(
     }
 }
 
+/// One fenced call of `MOVE155` in `mode`.
+async fn fenced<S: Server>(
+    s: &mut S,
+    lease: &str,
+    mode: &[u8],
+    args: &[&[u8]],
+) -> Result<(), Refusal> {
+    let answer = fenced_reply(s, lease, mode, args).await?;
+    decode_fenced(&answer)
+}
+
+/// Runs `MOVE155` mode `F` or `C` in bounded 50-page SCAN slices until complete, re-checking live writers between
+/// slices when `db` is `Some`.
+async fn fenced_scan<S: Server>(
+    s: &mut S,
+    lease: &str,
+    mode: &[u8],
+    meta_arg: &[u8],
+    db: Option<i64>,
+) -> Result<(), Refusal> {
+    let mut cursor: Option<Vec<u8>> = None;
+    for slice in 0..SCAN_LIMIT {
+        if slice > 0 {
+            if let Some(db) = db {
+                live_writers(s, db).await.map_err(|mut refusal| {
+                    if refusal.word == Some(Word::LiveWriter) {
+                        refusal.text.push_str(MOVED);
+                    }
+                    refusal
+                })?;
+            }
+        }
+        let reply = match cursor.as_deref() {
+            None => fenced_reply(s, lease, mode, &[meta_arg]).await?,
+            Some(cur) => fenced_reply(s, lease, mode, &[meta_arg, cur]).await?,
+        };
+        match reply.split_once(' ') {
+            Some(("SCAN", next)) => cursor = Some(next.as_bytes().to_vec()),
+            _ => return decode_fenced(&reply),
+        }
+    }
+    Err(refuse(Word::Limit, "SCAN exceeds the page limit"))
+}
+
 /// Every 1.5.5 key but the stubs and the lease: moved to `busbar155:` a page per fenced call
 /// (`apply`), or only counted (the reappearance rule). The count, and the first key found.
 async fn sweep<S: Server>(
@@ -1319,8 +1479,13 @@ async fn sweep<S: Server>(
     Ok((found, first))
 }
 
+fn is_lower_hex(bytes: &[u8]) -> bool {
+    bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// True only for keys an interrupted migration's IMPORT write could have created:
-/// `busbar:v4:{<hex>}:r:<import_ns>:<hex>` or `busbar:v4:{<hex>}:i:<import_ns>`.
+/// `busbar:v4:{<32 lower-hex>}:r:<import_ns>:<non-empty even lower-hex>` or
+/// `busbar:v4:{<32 lower-hex>}:i:<import_ns>`.
 fn is_import_v4_key(key: &[u8], import_ns_hex: &str) -> bool {
     let Some(rest) = key.strip_prefix(b"busbar:v4:{") else {
         return false;
@@ -1329,7 +1494,7 @@ fn is_import_v4_key(key: &[u8], import_ns_hex: &str) -> bool {
         return false;
     };
     let dataset = &rest[..brace];
-    if dataset.is_empty() || !dataset.iter().all(u8::is_ascii_hexdigit) {
+    if dataset.len() != 32 || !is_lower_hex(dataset) {
         return false;
     }
     let after = &rest[brace + 1..];
@@ -1337,7 +1502,7 @@ fn is_import_v4_key(key: &[u8], import_ns_hex: &str) -> bool {
     if let Some(rem) = after.strip_prefix(b":r:") {
         rem.strip_prefix(ns)
             .and_then(|r| r.strip_prefix(b":"))
-            .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
+            .is_some_and(|h| !h.is_empty() && h.len().is_multiple_of(2) && is_lower_hex(h))
     } else if let Some(rem) = after.strip_prefix(b":i:") {
         rem == ns
     } else {
@@ -1588,7 +1753,7 @@ async fn zpage<S: Server>(
         .collect()
 }
 
-const BATCH_HASH_COUNT: usize = 64;
+const BATCH_HASH_COUNT: usize = 1024;
 
 /// Fetch one nonempty prefix. Callers consume and drop its decoded fields before the next exchange.
 async fn batch_hash_items<S: Server, T>(
@@ -2884,6 +3049,85 @@ pub(crate) async fn foreign<S: Server>(s: &mut S, prefix: &[u8]) -> Result<bool,
         }
         cursor = next_cursor;
     }
+}
+
+/// Reconciles any missing namespace index entries and synchronizes per-namespace live record counts
+/// on an already-bound dataset in bounded 50-page SCAN slices.
+pub(crate) async fn reconcile_indexes<S: Server>(s: &mut S, prefix: &[u8]) -> Result<(), Refusal> {
+    const COUNT_NS_HEX: &[u8] = b"6275736261722e636e742e7631000000";
+    let gen_ns = format!("{}", Hex(&busbar_plugin_sdk::typed::store::GENERATION_NS));
+    let mut cursor = b"0".to_vec();
+    let mut total_pages = 0_usize;
+    let mut namespaces: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let reconcile_err = |what: &str| {
+        move |fail: Fail| {
+            if fail.text.contains("V4_CORRUPT") {
+                refuse(Word::Verify, format!("valkey {what}: {}", fail.text))
+            } else {
+                command_err(what)(fail)
+            }
+        }
+    };
+    loop {
+        let args: [&[u8]; 7] = [
+            b"EVAL",
+            RECONCILE_SLICE,
+            b"0",
+            &cursor,
+            prefix,
+            gen_ns.as_bytes(),
+            COUNT_NS_HEX,
+        ];
+        let items = match s.call(&args).await {
+            Ok(Value::Array(items)) if items.len() == 3 => items,
+            Ok(other) => {
+                return Err(refuse(
+                    Word::Store,
+                    format!("reconcile scan answered {}", other.shape()),
+                ));
+            }
+            Err(fail) => return Err(reconcile_err("reconcile")(fail)),
+        };
+        let mut iter = items.into_iter();
+        let (Some(Value::Data(next_cursor)), Some(Value::Int(pages)), Some(Value::Array(ns_list))) =
+            (iter.next(), iter.next(), iter.next())
+        else {
+            return Err(refuse(
+                Word::Store,
+                "reconcile scan answered an unexpected row",
+            ));
+        };
+        let pages = usize::try_from(pages).unwrap_or(usize::MAX);
+        total_pages = total_pages.saturating_add(pages);
+        if total_pages > SCAN_LIMIT {
+            return Err(refuse(Word::Limit, "SCAN exceeds the page limit"));
+        }
+        for item in ns_list {
+            let Value::Data(ns) = item else {
+                return Err(refuse(
+                    Word::Store,
+                    "reconcile scan answered a non-string namespace",
+                ));
+            };
+            namespaces.insert(ns);
+        }
+        if next_cursor == b"0" {
+            break;
+        }
+        cursor = next_cursor;
+    }
+    let ns_vec: Vec<Vec<u8>> = namespaces.into_iter().collect();
+    for chunk in ns_vec.chunks(PAGE) {
+        let mut args: Vec<&[u8]> = Vec::with_capacity(5 + chunk.len());
+        args.push(b"EVAL");
+        args.push(SYNC_COUNTS);
+        args.push(b"0");
+        args.push(prefix);
+        args.push(COUNT_NS_HEX);
+        args.extend(chunk.iter().map(Vec::as_slice));
+        s.call(&args).await.map_err(reconcile_err("reconcile"))?;
+    }
+    Ok(())
 }
 
 /// Ordered GETs, retaining only the current reply in wiping buffers (credentials contain secrets).

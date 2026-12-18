@@ -526,4 +526,17 @@ fn target_covers_ipv6_wildcard_missing_host_userinfo_query_and_dot_segments() {
         "unix:/a/v.sock"
     );
     assert_eq!(parse_target("unix:///a/b/..").unwrap().addr, "unix:/a/");
+
+    for negative in [
+        "redis://127.0.0.1:6379/-1",
+        "rediss://127.0.0.1:6379/-42",
+        "redis+unix:///run/v.sock?db=-1",
+        "valkey+unix:///run/v.sock?db=-7",
+    ] {
+        assert_eq!(
+            parse_target(negative).unwrap_err().to_string(),
+            "Invalid database number - InvalidClientConfig",
+            "{negative}"
+        );
+    }
 }
