@@ -87,20 +87,17 @@ local staged,order,present,spaces,closed={},{},{},{},{}
 -- A range reads the index a page at a time, and the keys all of this commit's ranges select from it are capped:
 -- an oversized range is refused (V4_RESOURCE) before any write, never staged whole in the script.
 local RANGE_PAGE,RANGE_KEYS=1024,1000000
-local ranged=0
--- Keys a put of this commit staged that were absent before it (the only ones a later range finds outside the
--- index), and the mutation number of each key's last put.
-local fresh,put_at={},{}
+local RANGE_EXAMINED=2000000
+local ranged,examined=0,0
+-- The mutation number of each key's last put.
+local put_at={}
 -- Every range by the exact key length it selects, then by its prefix length: prefix -> its last mutation number.
--- A fresh key is looked up once per prefix length, never compared with every range.
 local ranges={}
 local function stage(k,v,indexed)
     if staged[k]==nil then
         order[#order+1]=k
         present[k]=has_record(k)
     end
-    -- A put after a delete of the same key counts too (a repeat only costs a second look).
-    if v and not present[k] then fresh[#fresh+1]=k end
     -- Index membership is a claim about the pre-mutation state, even when this key was staged earlier.
     if indexed and not present[k] then error('V4_CORRUPT') end
     staged[k]=v
@@ -125,6 +122,8 @@ for m=1,nm do
             local page=members(idx,lo,hi,limit)
             local skip
             for _,h in ipairs(page) do
+                examined=examined+1
+                if examined>RANGE_EXAMINED then error('V4_RESOURCE') end
                 if #h%2~=0 or not string.match(h,'^[0-9a-f]*$') then return {'corrupt'} end
                 if #h==width then
                     ranged=ranged+1
@@ -150,11 +149,12 @@ for m=1,nm do
     else return {'refused'} end
     spaces[ns]=true
 end
--- In order: a fresh key still put is deleted by a range of a later mutation that selects it (its exact length and
--- one of its prefixes); a put after that range keeps it.
-for _,sk in ipairs(fresh) do
+-- In order: every surviving staged put (whether fresh or a pre-existing record missing from the index)
+-- is deleted by a range of a later mutation that selects it (its exact length and one of its prefixes);
+-- a put after that range keeps it.
+for _,sk in ipairs(order) do
     local widths=ranges[#sk]
-    if staged[sk] and widths then
+    if staged[sk] and put_at[sk] and widths then
         for w,at in pairs(widths) do
             local r=at[string.sub(sk,1,w)]
             if r and r>put_at[sk] then staged[sk]=false; break end

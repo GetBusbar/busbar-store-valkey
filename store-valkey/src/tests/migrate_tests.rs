@@ -490,27 +490,55 @@ impl Fake {
                 }
                 Value::Array(out)
             }
-            ("EVAL", _) if args[1] == BATCH_HASHES => {
-                let mut out = Vec::with_capacity(args.len().saturating_sub(3));
-                for key in &args[3..] {
+            ("EVAL", _) if args[1] == BATCH_HASHES || args[1] == BATCH_HKEYS => {
+                let budget: usize = up[3].parse().unwrap();
+                let is_keys = args[1] == BATCH_HKEYS;
+                let mut held = 16_usize;
+                let mut out = Vec::new();
+                let mut split = 0_i64;
+                for key in &args[4..] {
                     match self.keys.get(*key) {
                         None => {
-                            out.push(Value::Array(vec![Value::Int(1), Value::Array(Vec::new())]))
+                            if held + 32 > budget {
+                                split = 1;
+                                break;
+                            }
+                            held += 32;
+                            out.push(Value::Array(vec![Value::Int(1), Value::Array(Vec::new())]));
                         }
                         Some(Item::Hash(fields)) => {
-                            let mut flat = Vec::with_capacity(fields.len() * 2);
+                            let mut flat = Vec::with_capacity(if is_keys {
+                                fields.len()
+                            } else {
+                                fields.len() * 2
+                            });
+                            let mut cost = 32_usize;
                             for (f, v) in fields {
+                                cost += 16 + f.len();
                                 flat.push(Value::Data(f.clone()));
-                                flat.push(Value::Data(v.clone()));
+                                if !is_keys {
+                                    cost += 16 + v.len();
+                                    flat.push(Value::Data(v.clone()));
+                                }
                             }
+                            if held + cost > budget {
+                                split = 1;
+                                break;
+                            }
+                            held += cost;
                             out.push(Value::Array(vec![Value::Int(1), Value::Array(flat)]));
                         }
                         Some(_) => {
-                            out.push(Value::Array(vec![Value::Int(0), Value::Array(Vec::new())]))
+                            if held + 32 > budget {
+                                split = 1;
+                                break;
+                            }
+                            held += 32;
+                            out.push(Value::Array(vec![Value::Int(0), Value::Array(Vec::new())]));
                         }
                     }
                 }
-                Value::Array(out)
+                Value::Array(vec![Value::Array(out), Value::Int(split)])
             }
             ("EVAL", _) => {
                 assert_eq!(args[1], MOVE155, "every write is the fenced script");
@@ -630,6 +658,11 @@ impl Fake {
             b"C" => {
                 for k in STUBS {
                     if self.keys.get(k) != Some(&Item::Str(SENTINEL.to_vec())) {
+                        return data(format!("LIVE {}", String::from_utf8_lossy(k)));
+                    }
+                }
+                for k in self.keys.keys() {
+                    if scan_name(OLD, k) && k.as_slice() != LOCK && !STUBS.contains(&k.as_slice()) {
                         return data(format!("LIVE {}", String::from_utf8_lossy(k)));
                     }
                 }
@@ -2312,7 +2345,7 @@ fn oversized_denylist_row_is_refused_in_preflight_and_redo_for_sdk_and_resp_scan
         let before = fake.keys.clone();
         let refusal = block(run(&mut fake, &plan(true), &mut never))
             .expect_err("oversized row must be refused in preflight");
-        assert_eq!(refusal.word, Some(Word::Unknown), "{refusal:?}");
+        assert_eq!(refusal.word, Some(Word::Limit), "{refusal:?}");
         assert_eq!(fake.keys, before, "preflight leaves source untouched");
     }
 
@@ -2331,7 +2364,7 @@ fn oversized_denylist_row_is_refused_in_preflight_and_redo_for_sdk_and_resp_scan
     );
     let refusal = block(run(&mut redo, &plan(true), &mut admits))
         .expect_err("oversized row must be refused in redo write pass");
-    assert_eq!(refusal.word, Some(Word::Unknown), "{refusal:?}");
+    assert_eq!(refusal.word, Some(Word::Limit), "{refusal:?}");
     assert!(
         redo.keys.keys().all(|k| !k.starts_with(b"busbar:v4:")),
         "no native marker or IMPORT rows remain after refusal"
@@ -2617,11 +2650,18 @@ fn large_keyspace_migration_batches_io_well_below_host_step_ceiling() {
         );
     }
     fake.put("busbar:keys:byrev", Item::Zset(key_ids));
+    for i in 0..1_000_u64 {
+        let win = 1_700_000_000 + i * 60;
+        fake.put(
+            &format!("busbar:usage:team:{win}"),
+            hash(&[("requests", "2"), ("m:gpt-4o:input", "10")]),
+        );
+    }
 
-    let (arm, _) = block(run(&mut fake, &plan(true), &mut admits)).expect("12k-row migration");
+    let (arm, _) = block(run(&mut fake, &plan(true), &mut admits)).expect("13k-row migration");
     assert_eq!(arm, Arm::Migrate);
     // Each Server::call costs 2 host steps (write + read); staying well under 2,500 calls keeps
-    // total host steps far below Ceilings::DEFAULT.max_steps (10,000).
+    // total host steps far below Ceilings::DEFAULT.max_steps (10,000), including usage HKEYS.
     assert!(
         fake.log.len() < 1_000,
         "expected batched round trips < 1000, got {}",
@@ -2731,4 +2771,159 @@ fn client_id_denial_names_client_id_and_perm() {
     assert_eq!(err.word, Some(Word::LiveWriter));
     assert!(err.text.contains("CLIENT ID"), "{err:?}");
     assert!(err.text.contains("+client|id"), "{err:?}");
+}
+
+#[test]
+fn redo_preflight_batches_credentials_preserving_saved_precedence() {
+    let mut fake = Fake::fit().legacy();
+    let mut cred_members = Vec::new();
+    for i in 0..80_u64 {
+        let m = format!("ck{i:04}:hmac");
+        cred_members.push(s(&m));
+        if i % 2 == 0 {
+            fake.put(
+                &format!("busbar155:cred:{m}"),
+                str_item("{\"secret_form\":\"Recoverable\"}"),
+            );
+        } else {
+            fake.put(
+                &format!("busbar:cred:{m}"),
+                str_item("{\"secret_form\":\"Recoverable\"}"),
+            );
+        }
+    }
+    fake.put("busbar155:creds:byrev", Item::Zset(cred_members));
+    let mut p = fake.clone();
+    p.keys.insert(LOCK.to_vec(), Item::Str(b"tok".to_vec()));
+    let tally = block(preflight(&mut p, "tok")).expect("batched preflight");
+    assert_eq!(tally.recoverable, 80);
+    // Should use batched BATCH_GET EVAL calls rather than O(N) individual GETs.
+    let eval_gets = p
+        .sent("EVAL")
+        .into_iter()
+        .filter(|c| c[1] == BATCH_GET)
+        .count();
+    assert!((2..=6).contains(&eval_gets), "eval_gets={eval_gets}");
+    assert_eq!(p.sent("GET").len(), 0);
+}
+
+#[test]
+fn move155_commit_c_refuses_reappeared_key_before_publishing_marker() {
+    let mut fake = Fake::fit().legacy();
+    fake.put("busbar:schema", Item::Str(SENTINEL.to_vec()));
+    fake.put("busbar:revision", Item::Str(SENTINEL.to_vec()));
+    fake.put("busbar:denylist", Item::Str(SENTINEL.to_vec()));
+    fake.put("busbar:audit", Item::Str(SENTINEL.to_vec()));
+    fake.put(LOCK, Item::Str(b"tok".to_vec()));
+    fake.put("busbar:key:late", str_item("{\"id\":\"late\"}"));
+    let err = block(fenced(&mut fake, "tok", b"C", &[b"meta"])).unwrap_err();
+    assert_eq!(err.word, Some(Word::LiveWriter));
+    assert!(!fake.keys.contains_key(META));
+    assert!(fake.keys.contains_key(LOCK));
+}
+
+#[test]
+fn batch_hash_splits_at_reply_budget_and_fails_limit_when_single_entry_exceeds() {
+    struct SmallBudget {
+        inner: Fake,
+        budget: usize,
+    }
+    impl Server for SmallBudget {
+        fn call<'a>(&'a mut self, args: &'a [&'a [u8]]) -> Reply<'a, Value> {
+            self.inner.call(args)
+        }
+        fn peek<'a, R: Send + 'a>(
+            &'a mut self,
+            key: &'a [u8],
+            read: fn(&[u8]) -> R,
+        ) -> Reply<'a, Option<R>> {
+            self.inner.peek(key, read)
+        }
+        fn reply_budget(&self) -> usize {
+            self.budget
+        }
+    }
+
+    let mut fake = Fake::fit().legacy();
+    fake.put(LOCK, Item::Str(b"tok".to_vec()));
+    fake.put("busbar:usage:b:1", hash(&[("requests", "1")]));
+    fake.put("busbar:usage:b:2", hash(&[("requests", "2")]));
+    fake.put("busbar:usage:b:3", hash(&[("requests", "3")]));
+    let mut srv = SmallBudget {
+        inner: fake,
+        budget: 140,
+    };
+    let mut keepalive = LeaseKeepalive::new();
+    let keys = [
+        b"busbar:usage:b:1".as_slice(),
+        b"busbar:usage:b:2".as_slice(),
+        b"busbar:usage:b:3".as_slice(),
+    ];
+    let got = block(batch_hgetall_raw(&mut srv, &keys, "tok", &mut keepalive)).expect("split ok");
+    assert_eq!(got.len(), 3);
+    assert!(
+        srv.inner
+            .sent("EVAL")
+            .iter()
+            .filter(|c| c[1] == BATCH_HASHES)
+            .count()
+            >= 2
+    );
+
+    srv.budget = 20;
+    let err = block(batch_hgetall_raw(
+        &mut srv,
+        &keys[..1],
+        "tok",
+        &mut keepalive,
+    ))
+    .unwrap_err();
+    assert_eq!(err.word, Some(Word::Limit));
+}
+
+#[test]
+fn metering_skips_non_utf8_in_ignored_fields_and_foreign_denied_maps_to_config() {
+    let mut fake = Fake::fit().legacy();
+    fake.put(
+        "busbar:metering:1700000000",
+        Item::Set(
+            [s("busbar:metering:1700000000:k1|m|p")]
+                .into_iter()
+                .collect(),
+        ),
+    );
+    fake.put(
+        "busbar:metering:1700000000:k1|m|p",
+        Item::Hash(vec![
+            (s("key_id"), s("k1")),
+            (s("model"), s("m")),
+            (s("provider"), s("p")),
+            (s("unknown_binary"), vec![0xff, 0xfe]),
+        ]),
+    );
+    let (arm, rep) = block(run(&mut fake, &plan(true), &mut admits)).expect("metering ok");
+    assert_eq!(arm, Arm::Migrate);
+    assert!(rep.unwrap().tally.ignored >= 1);
+
+    struct DeniedScan;
+    impl Server for DeniedScan {
+        fn call<'a>(&'a mut self, _: &'a [&'a [u8]]) -> Reply<'a, Value> {
+            Box::pin(async {
+                Err(Fail {
+                    denied: true,
+                    text: "NOPERM no permission for eval".into(),
+                    ..Fail::default()
+                })
+            })
+        }
+        fn peek<'a, R: Send + 'a>(
+            &'a mut self,
+            _: &'a [u8],
+            _: fn(&[u8]) -> R,
+        ) -> Reply<'a, Option<R>> {
+            unreachable!()
+        }
+    }
+    let err = block(foreign(&mut DeniedScan, b"busbar:v4:{00}:")).unwrap_err();
+    assert_eq!(err.word, Some(Word::Config));
 }
