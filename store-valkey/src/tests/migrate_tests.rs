@@ -490,6 +490,24 @@ impl Fake {
                 }
                 Value::Array(out)
             }
+            ("EVAL", _) if args[1] == BATCH_SETS => {
+                let budget: usize = up[3].parse().unwrap();
+                let mut held = 16;
+                let mut groups = Vec::new();
+                for key in &args[4..] {
+                    let Some(Item::Set(members)) = self.keys.get(*key) else {
+                        break;
+                    };
+                    held += 16 + members.iter().map(|m| 16 + m.len()).sum::<usize>();
+                    if members.len() > 64 || held > budget {
+                        break;
+                    }
+                    groups.push(Value::Array(
+                        members.iter().rev().cloned().map(Value::Data).collect(),
+                    ));
+                }
+                Value::Array(groups)
+            }
             ("EVAL", _) if args[1] == BATCH_HASHES || args[1] == BATCH_HKEYS => {
                 let budget: usize = up[3].parse().unwrap();
                 let is_keys = args[1] == BATCH_HKEYS;
@@ -571,11 +589,11 @@ impl Fake {
         match mode {
             b"F" => {
                 if self.keys.contains_key(META) {
-                    return data(format!("LIVE {}", String::from_utf8_lossy(META)));
+                    return data(format!("INIT {}", String::from_utf8_lossy(META)));
                 }
                 for k in STUBS {
                     if self.keys.contains_key(k) {
-                        return data(format!("LIVE {}", String::from_utf8_lossy(k)));
+                        return data(format!("INIT {}", String::from_utf8_lossy(k)));
                     }
                 }
                 for k in STUBS {
@@ -593,7 +611,7 @@ impl Fake {
                         Some(_) => true,
                     };
                     if is_old && self.keys.contains_key(&saved(k)) {
-                        return data(format!("UNKNOWN {}", String::from_utf8_lossy(k)));
+                        return data(format!("DUPLICATE {}", String::from_utf8_lossy(k)));
                     }
                     old.push(is_old);
                 }
@@ -608,7 +626,7 @@ impl Fake {
             b"M" => {
                 for k in rest {
                     if self.keys.contains_key(*k) && self.keys.contains_key(&saved(k)) {
-                        return data(format!("LIVE {}", String::from_utf8_lossy(k)));
+                        return data(format!("DUPLICATE {}", String::from_utf8_lossy(k)));
                     }
                 }
                 for k in rest {
@@ -658,12 +676,12 @@ impl Fake {
             b"C" => {
                 for k in STUBS {
                     if self.keys.get(k) != Some(&Item::Str(SENTINEL.to_vec())) {
-                        return data(format!("LIVE {}", String::from_utf8_lossy(k)));
+                        return data(format!("SENTINEL {}", String::from_utf8_lossy(k)));
                     }
                 }
                 for k in self.keys.keys() {
                     if scan_name(OLD, k) && k.as_slice() != LOCK && !STUBS.contains(&k.as_slice()) {
-                        return data(format!("LIVE {}", String::from_utf8_lossy(k)));
+                        return data(format!("LATE {}", String::from_utf8_lossy(k)));
                     }
                 }
                 self.keys.remove(LOCK);
@@ -1598,6 +1616,7 @@ fn sscan_members_remain_opaque() {
         "token",
         &[b"SSCAN", b"members"],
         &[b"COUNT", SCAN_COUNT],
+        &mut LeaseKeepalive::new(),
     ))
     .unwrap();
     assert_eq!(members, [s("x"), s("outside:prefix")].into_iter().collect());
@@ -1627,6 +1646,33 @@ impl Server for InspectionFailure {
             self.inner.answer(args)
         };
         Box::pin(async move { answer })
+    }
+}
+
+#[test]
+fn migration_command_denials_are_configuration_errors_and_timeouts_are_transient() {
+    let commands: Vec<Vec<&[u8]>> = vec![
+        vec![b"GET", META],
+        vec![b"SCAN"],
+        vec![b"SSCAN"],
+        vec![b"ZRANGE"],
+        vec![b"EVAL", BATCH_GET],
+        vec![b"EVAL", BATCH_TYPES],
+        vec![b"EVAL", VERIFY],
+        vec![b"ZCARD"],
+        vec![b"SCARD"],
+        vec![b"EXISTS"],
+    ];
+    for command in commands {
+        for (denied, word) in [(true, Word::Config), (false, Word::Store)] {
+            let mut server = InspectionFailure {
+                inner: Fake::fixture(),
+                command: command.clone(),
+                denied,
+            };
+            let err = block(run(&mut server, &plan(true), &mut admits)).unwrap_err();
+            assert_eq!(err.word, Some(word), "{command:?}: {err:?}");
+        }
     }
 }
 
@@ -1751,6 +1797,39 @@ fn exists_count_is_bounded_by_named_keys_including_duplicates() {
         count_value(&args, Value::Nil).unwrap_err().word,
         Some(Word::Store)
     );
+}
+
+#[test]
+fn elapsed_lease_time_is_checked_before_cursor_and_count_exchanges() {
+    let mut fake = Fake::fit();
+    fake.put("busbar:migrate:lock", str_item("token"));
+    let mut keepalive = LeaseKeepalive::new();
+    keepalive.last -= LEASE_RENEW_INTERVAL;
+    block(scan_all(
+        &mut fake,
+        "token",
+        b"busbar155:usage:*",
+        &mut keepalive,
+    ))
+    .unwrap();
+    assert_eq!(fake.log[0][1], MOVE155);
+    assert_eq!(fake.log[1][0], b"SCAN");
+    let bucket = s("busbar155:metering:org:prod");
+    keepalive.last -= LEASE_RENEW_INTERVAL;
+    block(metering_sets(
+        &mut fake,
+        "token",
+        &[&bucket],
+        &mut keepalive,
+    ))
+    .unwrap();
+    assert_eq!(fake.log[2][1], MOVE155);
+    assert_eq!(fake.log[3][0], b"SSCAN");
+    keepalive.last -= LEASE_RENEW_INTERVAL;
+    fake.keys.remove(LOCK);
+    let err = block(keepalive.count(&mut fake, "token", &[b"EXISTS", b"key"])).unwrap_err();
+    assert_eq!(err.text, LEASE_LOST);
+    assert!(fake.sent("EXISTS").is_empty());
 }
 
 /// The verify's source count is a read-only pass under the 30 s lease: it renews the lease every page, so a
@@ -1887,7 +1966,13 @@ fn a_cursor_walk_follows_every_page_renews_the_lease_and_bounds_its_bytes() {
         renewals: 0,
         deleted: Vec::new(),
     };
-    let keys = block(scan_all(&mut server, "token", b"busbar155:usage:*")).unwrap();
+    let keys = block(scan_all(
+        &mut server,
+        "token",
+        b"busbar155:usage:*",
+        &mut LeaseKeepalive::new(),
+    ))
+    .unwrap();
     assert_eq!(keys.len(), RENEW_PAGES + 8, "every page, each key once");
     assert_eq!(server.at, RENEW_PAGES + 8);
     assert_eq!(server.renewals, 1);
@@ -2043,7 +2128,7 @@ fn take_lease_maps_acl_denials_on_set_and_pause_to_config() {
             Box::pin(async {
                 Err(Fail {
                     denied: true,
-                    text: "NOPERM no permissions to run 'blpop'".into(),
+                    text: "NOPERM no permissions to run 'wait'".into(),
                     ..Fail::default()
                 })
             })
@@ -2360,6 +2445,17 @@ fn metering_bucket_with_colon_and_unknown_usage_text_fields_migrate_cleanly() {
     assert_eq!(arm, Arm::Migrate);
     let report = report.expect("migrate report");
     assert_eq!(report.tally.ignored, 2);
+    let key = [
+        Cell::Text("usage_metering"),
+        Cell::Text("org:prod"),
+        Cell::Text(""),
+        Cell::Text(""),
+        Cell::Text("gpt-5"),
+    ];
+    let bytes = imported(&fake, table::ROW, &key);
+    let row = cells::decode(&bytes).unwrap();
+    assert_eq!(row[..5], key);
+    assert_eq!(row[7], Cell::Int(7));
 }
 
 /// #15: a usage field 1.5.5 never reads (another name, or a model tier of no 1.5.5 column) is ignored whatever it
@@ -2562,6 +2658,65 @@ fn recognized_usage_counters_still_refuse_non_integer_and_binary_values() {
 }
 
 #[test]
+fn a_thousand_single_member_metering_buckets_fit_the_host_budget_on_migration_and_redo() {
+    let mut source = Fake::fit().legacy();
+    for i in 0..1000 {
+        let set = format!("busbar:metering:org:{i:04}");
+        let key = format!("{set}:row");
+        source.put(&set, Item::Set(BTreeSet::from([s(&key)])));
+        source.put(&key, hash(&[("model", "m"), ("requests", "7")]));
+    }
+    let mut whole = source.clone();
+    for (fake, expected) in [(&mut whole, Arm::Migrate), (&mut source, Arm::Redo)] {
+        if expected == Arm::Redo {
+            fake.interrupt_after_import();
+            fake.log.clear();
+        }
+        let (arm, report) = block(run(fake, &plan(true), &mut admits)).unwrap();
+        assert_eq!(arm, expected);
+        let tally = report.unwrap().tally;
+        assert_eq!(tally.source[usize::from(table::ROW)], 1000);
+        assert_eq!(tally.emitted[usize::from(table::ROW)], 1000);
+        assert!(
+            fake.log.len() < 1000,
+            "{arm:?}: {} round trips",
+            fake.log.len()
+        );
+    }
+    assert_eq!(whole.keys, source.keys);
+}
+
+#[test]
+fn large_metering_sets_fall_back_to_the_cursor_between_small_batches() {
+    let mut fake = Fake::fit();
+    let names = [s("a"), s("b"), s("c")];
+    for (i, name) in names.iter().enumerate() {
+        let count = if i == 1 { 65 } else { 2 };
+        fake.keys.insert(
+            name.clone(),
+            Item::Set((0..count).map(|n| s(&n.to_string())).collect()),
+        );
+    }
+    let sets: Vec<_> = names.iter().collect();
+    let mut keepalive = LeaseKeepalive::new();
+    for (i, name) in names.iter().enumerate() {
+        let groups = block(metering_sets(
+            &mut fake,
+            "token",
+            &sets[i..],
+            &mut keepalive,
+        ))
+        .unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            fake.keys.get(name),
+            Some(&Item::Set(groups.into_iter().next().unwrap()))
+        );
+    }
+    assert_eq!(fake.sent("SSCAN").len(), 2);
+}
+
+#[test]
 fn large_keyspace_migration_batches_io_well_below_host_step_ceiling() {
     let mut fake = Fake::fit().legacy();
     let mut audit_members = Vec::with_capacity(10_500);
@@ -2653,7 +2808,6 @@ fn fresh_redetect_renews_lease_and_limit_failures_map_to_word_limit() {
     let header = format!("${}\r\n", crate::resp::MAX_REPLY_BYTES + 1);
     let limit_fail = Fail::from(crate::resp::tests::parse(header.as_bytes()).unwrap_err());
     assert!(limit_fail.limit);
-    assert_eq!(store("HGETALL")(limit_fail.clone()).word, Some(Word::Limit));
     assert_eq!(command_err("SET")(limit_fail).word, Some(Word::Limit));
 
     let report = Report {
@@ -2736,6 +2890,33 @@ fn redo_preflight_batches_credentials_preserving_saved_precedence() {
 }
 
 #[test]
+fn initialization_duplicates_and_changed_sentinels_have_distinct_recovery_advice() {
+    let mut fake = Fake::fit();
+    fake.put("busbar:migrate:lock", str_item("tok"));
+    fake.put("busbar:v4:metadata", str_item("peer"));
+    let err = block(fenced(&mut fake, "tok", b"F", &[b"new"])).unwrap_err();
+    assert!(err.text.contains("fresh initialization"));
+    assert_eq!(fake.keys.get(META), Some(&str_item("peer")));
+
+    fake.keys.remove(META);
+    fake.put("busbar:key:a", str_item("late"));
+    fake.put("busbar155:key:a", str_item("saved"));
+    let before = fake.keys.clone();
+    let err = block(fenced(&mut fake, "tok", b"M", &[b"busbar:key:a"])).unwrap_err();
+    assert!(err.text.contains("reconcile") && err.text.contains("both exist"));
+    assert_eq!(fake.keys, before);
+
+    for value in [None, Some(str_item("changed")), Some(hash(&[("a", "b")]))] {
+        if let Some(value) = value {
+            fake.put("busbar:schema", value);
+        }
+        let err = block(fenced(&mut fake, "tok", b"C", &[b"new"])).unwrap_err();
+        assert!(err.text.contains("sentinel") && err.text.contains("backup"));
+        assert!(!fake.keys.contains_key(META));
+    }
+}
+
+#[test]
 fn move155_commit_c_refuses_reappeared_key_before_publishing_marker() {
     let mut fake = Fake::fit().legacy();
     fake.put("busbar:schema", Item::Str(SENTINEL.to_vec()));
@@ -2746,12 +2927,13 @@ fn move155_commit_c_refuses_reappeared_key_before_publishing_marker() {
     fake.put("busbar:key:late", str_item("{\"id\":\"late\"}"));
     let err = block(fenced(&mut fake, "tok", b"C", &[b"meta"])).unwrap_err();
     assert_eq!(err.word, Some(Word::LiveWriter));
+    assert!(err.text.contains("reconcile late writes"));
     assert!(!fake.keys.contains_key(META));
     assert!(fake.keys.contains_key(LOCK));
 }
 
 #[test]
-fn batch_hash_splits_at_reply_budget_and_fails_limit_when_single_entry_exceeds() {
+fn hash_and_get_batches_return_one_budgeted_prefix_at_a_time() {
     struct SmallBudget {
         inner: Fake,
         budget: usize,
@@ -2780,16 +2962,40 @@ fn batch_hash_splits_at_reply_budget_and_fails_limit_when_single_entry_exceeds()
         b"busbar:usage:b:2".as_slice(),
         b"busbar:usage:b:3".as_slice(),
     ];
-    let got = block(batch_hgetall_raw(&mut srv, &keys, "tok", &mut keepalive)).expect("split ok");
-    assert_eq!(got.len(), 3);
-    assert!(
-        srv.inner
-            .sent("EVAL")
-            .iter()
-            .filter(|c| c[1] == BATCH_HASHES)
-            .count()
-            >= 2
-    );
+    for (i, expected) in ["1", "2", "3"].into_iter().enumerate() {
+        let got = block(batch_hgetall_raw(
+            &mut srv,
+            &keys[i..],
+            "tok",
+            &mut keepalive,
+        ))
+        .unwrap();
+        assert_eq!(got, [vec![("requests".to_owned(), s(expected))]]);
+    }
+    let fields = block(batch_hkeys_raw(&mut srv, &keys, "tok", &mut keepalive)).unwrap();
+    assert_eq!(fields, [vec![s("requests")], vec![s("requests")]]);
+
+    let names = [s("first"), s("second"), s("absent")];
+    srv.inner.put("first", Item::Str(vec![1; 60]));
+    srv.inner.put("second", Item::Str(vec![2; 60]));
+    let mut rows = GetRows::new(&names);
+    for (i, byte) in [1_u8, 2].into_iter().enumerate() {
+        let (name, value) = block(rows.next(&mut srv, "tok")).unwrap().unwrap();
+        assert_eq!(name, names[i]);
+        assert_eq!(value.unwrap().as_slice(), &[byte; 60]);
+        assert_eq!(
+            srv.inner
+                .sent("EVAL")
+                .iter()
+                .filter(|c| c[1] == BATCH_GET)
+                .count(),
+            i + 1
+        );
+    }
+    let (name, value) = block(rows.next(&mut srv, "tok")).unwrap().unwrap();
+    assert_eq!(name, b"absent");
+    assert!(value.is_none());
+    assert!(block(rows.next(&mut srv, "tok")).unwrap().is_none());
 
     srv.budget = 20;
     let err = block(batch_hgetall_raw(

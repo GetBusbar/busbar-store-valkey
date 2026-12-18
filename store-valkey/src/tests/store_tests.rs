@@ -19,6 +19,27 @@ use std::time::Duration;
 mod server;
 use server::Server;
 
+#[test]
+fn migration_pause_leaves_an_existing_wait_list_untouched() {
+    let mut server = Server::start();
+    let key = "busbar:migrate:wait";
+    redis::cmd("RPUSH")
+        .arg(key)
+        .arg("keep")
+        .query::<i64>(&mut server.conn)
+        .unwrap();
+    on_native(server.port, async |conn| {
+        crate::fit::Server::pause(conn).await.unwrap();
+    });
+    let entries: Vec<String> = redis::cmd("LRANGE")
+        .arg(key)
+        .arg(0)
+        .arg(-1)
+        .query(&mut server.conn)
+        .unwrap();
+    assert_eq!(entries, ["keep"]);
+}
+
 /// Populated migrate and redo paths execute MOVE155 on Valkey, then serve the converted row by scan.
 #[test]
 fn legacy_revision_migrates_and_redoes_through_the_real_lua() {
@@ -42,6 +63,22 @@ fn legacy_revision_migrates_and_redoes_through_the_real_lua() {
             .ignore()
             .query::<()>(&mut server.conn)
             .unwrap();
+        for bucket in ["team:a", "team:b"] {
+            let set = format!("busbar:metering:{bucket}");
+            let key = format!("{set}:row");
+            redis::pipe()
+                .cmd("SADD")
+                .arg(&set)
+                .arg(&key)
+                .ignore()
+                .cmd("HSET")
+                .arg(&key)
+                .arg("requests")
+                .arg(7)
+                .ignore()
+                .query::<()>(&mut server.conn)
+                .unwrap();
+        }
         let store = store(server.port, 64 << 20);
         let plan = Plan {
             local: true,
@@ -96,6 +133,20 @@ fn legacy_revision_migrates_and_redoes_through_the_real_lua() {
         let (done, rows, _) =
             page(&live.scan(&scan_request(wire::IMPORT_NS, b"", None, 100, None, false)));
         assert_eq!(done.code, wire::SCAN_PAGE);
+        for bucket in ["team:a", "team:b"] {
+            let key = cells::key(
+                table::ROW,
+                &[
+                    Cell::Text("usage_metering"),
+                    Cell::Text(bucket),
+                    Cell::Text(""),
+                    Cell::Text(""),
+                    Cell::Text(""),
+                ],
+            );
+            let (_, value) = rows.iter().find(|(k, _)| k == &key).expect("metering row");
+            assert_eq!(cells::decode(value).unwrap()[7], Cell::Int(7));
+        }
         let revision = cells::key(table::REVISION, &[]);
         let value = rows
             .iter()
@@ -187,8 +238,13 @@ fn on_native<R>(port: u16, f: impl AsyncFnOnce(&mut Conn) -> R) -> R {
         .unwrap();
     runtime.block_on(async {
         let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        let stream =
-            std::net::TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+        // Retry a stalled loopback handshake once, before sending any command.
+        let connect = || std::net::TcpStream::connect_timeout(&address, Duration::from_secs(5));
+        let stream = match connect() {
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => connect(),
+            result => result,
+        }
+        .unwrap_or_else(|e| panic!("connecting to disposable Valkey at {address}: {e}"));
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
@@ -2544,6 +2600,33 @@ fn read_and_scan_reply_budgets_accept_exact_frames_and_reject_one_byte_short() {
     let err = live.try_run(&EVAL_SCAN, &mut args).unwrap_err();
     assert!(err.mentions("V4_REPLY_BUDGET"));
     assert_eq!(fault(&err, "scan").code(), failed::F_LIMIT);
+}
+
+#[test]
+fn put_must_fit_a_continued_scan_page_before_publication() {
+    let live = live();
+    let key = vec![b'a'; 1024];
+    // SCAN_DONE, ROW and NEXT cost 48 bytes plus the key twice (already aligned).
+    let max = OUT_MAX as usize - 48 - 2 * key.len();
+    let value = vec![b'x'; max + 1];
+    assert_eq!(
+        live.commit(&Cand::new(0, 1).put(NS, b"z", b"next")).code,
+        wire::COMMIT_APPLIED
+    );
+    let oversized = Cand::new(0, 2)
+        .put(NS, b"b", b"other")
+        .put(NS, &key, &value);
+    assert_eq!(live.commit(&oversized).code, wire::COMMIT_CAPACITY_REFUSED);
+    let scan = bounded_scan_request(b"", None, 1, 32 << 20);
+    let (_, rows, next) = page(&live.scan(&scan));
+    assert_eq!(rows, [(b"z".to_vec(), b"next".to_vec())]);
+    assert!(next.is_none());
+    // A capacity refusal consumed neither the slot nor the earlier mutation.
+    let exact = Cand::new(0, 2).put(NS, &key, &value[..max]);
+    assert_eq!(live.commit(&exact).code, wire::COMMIT_APPLIED);
+    let (_, rows, next) = page(&live.scan(&scan));
+    assert_eq!(rows[0].1.len(), max);
+    assert_eq!(next.as_deref(), Some(key.as_slice()));
 }
 
 /// Core asks for pages larger than the store's 16 MiB answer (`max_out`): a page ends where the answer is full,

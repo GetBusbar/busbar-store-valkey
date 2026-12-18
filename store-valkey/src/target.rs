@@ -484,12 +484,6 @@ fn parse_unix(parts: &Parts<'_>, mut pairs: Vec<(SecureVec, SecureVec)>) -> Redi
         bytes.push(b'/');
         bytes.extend(percent_encoding::percent_decode_str(segment));
     }
-    // A windows drive letter ends with a slash (`to_file_path`).
-    let drive =
-        matches!(bytes.as_slice(), [.., letter, b':' | b'|'] if letter.is_ascii_alphabetic());
-    if drive && bytes.len() > 2 {
-        bytes.push(b'/');
-    }
     let db = match last(&pairs, "db") {
         Some(db) => std::str::from_utf8(db)
             .ok()

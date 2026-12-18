@@ -6,6 +6,7 @@
 -- PREDICATEs, expected being '\0' (absent) or '\1'..bytes (exactly); nm, (kind, physical key or prefix, the value
 -- as it is stored ('\1'..bytes) or the exact physical key length, namespace hex)*nm for the MUTATIONs, kind 'put',
 -- 'delete', 'range' or 'close' (G1: key is the writer's slot hash, deleted after the MSET).
+-- 'capacity' replaces a PUT that cannot fit a continued scan page. Its key and value are omitted.
 --
 -- Step 1: bind to the opened dataset. Slot validation precedes any read: a self-fenced send (slot 4294967295)
 -- carries sequence 0 and touches no slot row; a queue slot is canonical decimal below 65536 with a sequence of at
@@ -104,6 +105,7 @@ local function stage(k,v,indexed)
 end
 for m=1,nm do
     local kind,k,v,ns=ARGV[i],ARGV[i+1],ARGV[i+2],ARGV[i+3]; i=i+4
+    if kind=='capacity' then return {'capacity',n} end
     if string.sub(k,1,#ARGV[9])==ARGV[9] then return {'refused'} end
     if kind=='put' then
         -- The value arrives as it is stored (tagged present), so it is never copied to add the tag.
