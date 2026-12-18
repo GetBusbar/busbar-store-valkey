@@ -2352,7 +2352,10 @@ async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], R
     let usage_names = scan_all(s, lease, b"busbar155:usage:*").await?;
     let usage_refs: Vec<&[u8]> = usage_names.iter().map(Vec::as_slice).collect();
     let mut keepalive = LeaseKeepalive::new();
-    for chunk in usage_refs.chunks(BATCH_HASH_COUNT) {
+    for (idx, chunk) in usage_refs.chunks(BATCH_HASH_COUNT).enumerate() {
+        if idx > 0 {
+            renew(s, lease).await?;
+        }
         let field_lists = batch_hkeys_raw(s, chunk, lease, &mut keepalive).await?;
         for fields in field_lists {
             let mut head = 0;

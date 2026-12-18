@@ -2701,7 +2701,7 @@ fn redo_preflight_batches_credentials_preserving_saved_precedence() {
     let mut fake = Fake::fit().legacy();
     let mut cred_members = Vec::new();
     for i in 0..80_u64 {
-        let m = format!("ck{i:04}:hmac");
+        let m = format!("ck{i:04}:hmac:0");
         cred_members.push(s(&m));
         if i % 2 == 0 {
             fake.put(
