@@ -542,8 +542,6 @@ fn command_err(what: &str) -> impl FnOnce(Fail) -> Refusal + '_ {
             Word::Limit
         } else if fail.denied {
             Word::Config
-        } else if fail.limit {
-            Word::Limit
         } else {
             Word::Store
         };
@@ -2143,7 +2141,7 @@ async fn metering<S: Server>(
                     Some(i) => {
                         let v = value
                             .parse::<i64>()
-                            .map_err(|_| unread(&at, "a counter is not an integer"))?;
+                            .map_err(|_| unread(at, "a counter is not an integer"))?;
                         row[i] = Cell::Int(v);
                     }
                 }
