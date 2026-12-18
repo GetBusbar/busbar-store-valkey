@@ -1334,6 +1334,7 @@ fn a_dataset_without_the_index_is_indexed_once_at_open() {
 
     let mut args = Args::new();
     args.bulk(&live.store.marker);
+    args.bulk_hex(&wire::GENERATION_NS);
     let answer = live.run(&EVAL_CONNECT, &mut args);
     assert_eq!(answer, vec![b"metadata".to_vec(), indexed.to_vec()]);
     let marker: Vec<u8> = redis::cmd("GET")
@@ -1346,13 +1347,16 @@ fn a_dataset_without_the_index_is_indexed_once_at_open() {
         .query(&mut live.server.conn)
         .unwrap();
     all.sort();
+    const COUNT_NS: &str = "6275736261722e636e742e7631000000";
     let mut expected = vec![
         META.to_owned(),
         row(&NS, b"ka"),
         row(&NS, b"kc"),
         row(&wire::GENERATION_NS, &NS),
+        format!("{base}r:{COUNT_NS}:{}", Hex(&NS)),
         format!("{base}i:{}", Hex(&NS)),
         format!("{base}i:{}", Hex(&wire::GENERATION_NS)),
+        format!("{base}i:{COUNT_NS}"),
     ];
     expected.sort();
     assert_eq!(
@@ -2859,7 +2863,7 @@ fn a_commit_larger_than_one_mset_chunk_is_published_whole_in_chunks() {
 }
 
 /// Staging tests a record's presence from its tag byte alone: deleting large records reads none of their values
-/// (the two GETs are the marker and the namespace's generation).
+/// (the three GETs are the marker, the namespace's generation, and the namespace's live record count).
 #[test]
 fn a_presence_check_reads_only_the_tag_byte() {
     let mut live = live();
@@ -2879,7 +2883,7 @@ fn a_presence_check_reads_only_the_tag_byte() {
     assert_eq!(live.commit(&cand).code, wire::COMMIT_APPLIED);
     let profile = data_commands(&mut live);
     assert_eq!(profile.get("getrange"), Some(&3), "{profile:?}");
-    assert_eq!(profile.get("get"), Some(&2), "{profile:?}");
+    assert_eq!(profile.get("get"), Some(&3), "{profile:?}");
     for key in [b"big0", b"big1", b"big2"] {
         assert_eq!(live.raw(NS, key), None);
     }

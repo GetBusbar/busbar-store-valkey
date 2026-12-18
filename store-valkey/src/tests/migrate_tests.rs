@@ -1852,7 +1852,7 @@ fn elapsed_lease_time_is_checked_before_cursor_and_count_exchanges() {
 fn the_source_count_renews_the_lease_every_page() {
     let mut fake = Fake::fit();
     fake.put("busbar:migrate:lock", str_item("token"));
-    let hashes = 2 * PAGE + 1;
+    let hashes = 2 * BATCH_HASH_COUNT + 1;
     for n in 0..hashes {
         fake.put(
             &format!("busbar155:usage:{n:05}"),
@@ -1863,8 +1863,8 @@ fn the_source_count_renews_the_lease_every_page() {
     assert_eq!(counted[usize::from(table::ROW)], hashes as u64);
     assert_eq!(
         fake.fenced,
-        hashes / RENEW_ITEMS,
-        "one renewal per RENEW_ITEMS usage hashes"
+        hashes / BATCH_HASH_COUNT,
+        "one renewal per BATCH_HASH_COUNT usage hashes"
     );
 
     fake.keys.remove(LOCK);
@@ -3079,6 +3079,7 @@ fn move155_fresh_f_refuses_late_busbar_key_without_writing_stubs_or_marker() {
 fn redo_arm_refuses_missing_or_corrupted_sentinel_without_recreating_it() {
     for corrupt in [None, Some(str_item("tampered"))] {
         let mut fake = Fake::fixture();
+        fake.interrupt_after_import();
         match corrupt {
             Some(v) => {
                 fake.put("busbar:denylist", v);
@@ -3096,7 +3097,7 @@ fn redo_arm_refuses_missing_or_corrupted_sentinel_without_recreating_it() {
 
 #[test]
 fn is_import_v4_key_validates_exact_lowercase_hex_format() {
-    let ds = "01010101010101010101010101010101";
+    let ds = "0102030405060708090a0b0c0d0e0f10";
     let ns = "000102030405060708090a0b0c0d0e0f";
     assert!(is_import_v4_key(
         format!("busbar:v4:{{{ds}}}:r:{ns}:0102").as_bytes(),
