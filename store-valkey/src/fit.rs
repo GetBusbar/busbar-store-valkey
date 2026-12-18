@@ -46,11 +46,11 @@ impl From<RedisError> for Fail {
 pub(crate) trait Server: Send {
     /// One command; a server error reply is `Err`.
     fn call<'a>(&'a mut self, args: &'a [&'a [u8]]) -> Reply<'a, Value>;
-    /// About one second: the poll interval of the live-writer retry and the lease wait. A blocking
-    /// pop of a key nothing pushes: the server holds the reply for a second and writes nothing.
+    /// The store SDK has no timer step. Let the host await a keyless WAIT on the primary:
+    /// an unreachable replica count makes the one-second timeout the poll interval.
     fn pause(&mut self) -> Reply<'_, ()> {
         Box::pin(async move {
-            let args: [&[u8]; 3] = [b"BLPOP", b"busbar:migrate:wait", b"1"];
+            let args: [&[u8]; 3] = [b"WAIT", b"2147483647", b"1000"];
             self.call(&args).await.map(drop)
         })
     }

@@ -280,15 +280,15 @@ fn r0_rows_round_trip_totals_exact() {
         ]),
     );
     fake.put(
-        "busbar:metering:1700000180",
+        "busbar:metering:org:1700000180",
         Item::Set(
-            [s("busbar:metering:1700000180:k-x08|m-x08|p-x08")]
+            [s("busbar:metering:org:1700000180:k-x08|m-x08|p-x08")]
                 .into_iter()
                 .collect(),
         ),
     );
     fake.put(
-        "busbar:metering:1700000180:k-x08|m-x08|p-x08",
+        "busbar:metering:org:1700000180:k-x08|m-x08|p-x08",
         hash(&[
             ("key_id", "k-x08"),
             ("model", "m-x08"),
@@ -341,12 +341,9 @@ fn r0_rows_round_trip_totals_exact() {
                 *usage.get_mut(column.as_str()).expect("a counter column") += v;
             }
             usage_rows += usize::from(head) + models.len();
-        } else if let Some(bucket) = name.strip_prefix("busbar:metering:") {
-            if bucket.contains(':') {
-                continue;
-            }
+        } else if name.starts_with("busbar:metering:") {
             let Item::Set(members) = item else {
-                panic!("a metering bucket is a set")
+                continue;
             };
             for member in members {
                 let Some(Item::Hash(fields)) = source.get(member) else {

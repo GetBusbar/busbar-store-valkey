@@ -105,8 +105,18 @@ After the conversion, and on every later open, the store **binds to the dataset 
 
 - A keyspace written by a newer store is refused with `R_VERSION`. Run a build of that version or later.
 - A pre-release 1.6.0 format (physical version 1 or 2) is refused with an explanation.
-- If a 1.5.5 writer is still running, or a peer holds the lease, the open is refused with `R_CONFLICT` or waits. When the writer is found before the poison (step 6), nothing is written. When it is found after the poison, the open is still refused with `R_CONFLICT`, but the 1.5.5 data has already moved to `busbar155:*` and the refusal says so. Stop every 1.5.5 instance and start 1.6.0 again to finish the upgrade, or restore the backup to go back to 1.5.5.
+- If a 1.5.5 writer is still running, stop it before retrying. The store polls for writers and for a peer's lease using the keyless `WAIT` command. Grant `+wait` for these retries.
+- If a marker or legacy key appears during fresh initialization, check the selected database and stop competing writers. Leave the key intact and retry so the store detects the current state.
+- If a migration sentinel is missing, changed or has the wrong type, stop all writers and preserve the current database for investigation. Do not delete or recreate sentinels by hand. Restore the pre-upgrade backup if the state cannot be verified, accounting for any later writes first.
+- If legacy keys appear after the move, follow the reconciliation procedure below. Restarting alone cannot resolve a key that exists under both prefixes.
 - If a 1.5.5 keyspace exceeds a fixed bound of the upgrade (for example more than 1M usage hashes in one walk), the open fails with `F_LIMIT`. The same keyspace fails the same way on every attempt, so this is not reported as an outage to retry.
+
+### Reconcile late writes and duplicate keys
+
+1. Stop all Busbar nodes and other writers. Keep the original rollback backup and take a separate snapshot of the current database, including both `busbar:*` and `busbar155:*`.
+2. For each reported live key, compare it with the same suffix under `busbar155:`. Check related indexes, audit entries and billing counters against the snapshots. Distinguish repeated data from new writes before merging so each event is counted once.
+3. For an ordinary duplicate, preserve the reconciled 1.5.5 value under `busbar155:` and verify it against the snapshot before removing only the redundant live key. Leave valid live keys without a saved copy for the next move. Never remove metadata, the lease or the four sentinel keys (`schema`, `revision`, `denylist`, `audit`) this way. For a sentinel conflict or an uncertain merge, reconcile on a restored 1.5.5 backup and upgrade that database afresh.
+4. Start one 1.6.0 node, check the migration counts and confirm the reconciled data before starting the remaining nodes.
 
 ### Settings conversion
 
@@ -127,7 +137,7 @@ A 1.5.x settings bag held `url` and sometimes `connect_timeout_ms`, and 1.5.5 ig
 
 - Unknown URL query options are refused; 1.5.5 ignored them silently.
 - Each connection limits complete RESP replies, including framing, to `input_budget` (64 MiB by default). Arrays are limited to one million entries, and status and header lines to 64 KiB.
-- A store `scan` page ends early, with its continuation, when that reply or the 16 MiB answer limit (`max_out`) is full.
+- A store `scan` page ends early, with its continuation, when that reply or the 16 MiB answer limit (`max_out`) is full. The store accepts encoded commits up to 16 MiB for evaluation. A PUT must fit a one-row scan page including its key again as the continuation and all framing under both limits. Otherwise the commit returns `COMMIT_CAPACITY_REFUSED` without publishing any mutations.
 - A `SCAN` or `SSCAN` walk accepts up to one million pages and keeps up to one million distinct matching keys.
 - Malformed replies, and control characters in server diagnostics, are handled defensively.
 

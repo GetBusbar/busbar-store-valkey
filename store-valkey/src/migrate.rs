@@ -74,7 +74,7 @@ const SCAN_LIMIT: usize = 1_000_000;
 const SCAN_BYTES: usize = 1 << 30;
 /// A read-only walk renews the lease once per this many cursor pages.
 const RENEW_PAGES: usize = 32;
-/// Per-key read walks renew the lease once per this many keys so slow RTTs never outlast the 30 s lease.
+/// Maximum read exchanges between renewals, also bounded by `LEASE_RENEW_INTERVAL`.
 const RENEW_ITEMS: usize = 64;
 /// An IMPORT write batch is flushed once it holds this many bytes, whatever its row count.
 const BATCH_BYTES: usize = 8 << 20;
@@ -209,6 +209,20 @@ return {cursor,0,pages}";
 /// Read-only batch `TYPE` for `metering()`.
 pub(crate) const BATCH_TYPES: &[u8] =
     b"local out={} for i=1,#ARGV do out[i]=redis.call('TYPE',ARGV[i]).ok end return out";
+/// Complete small metering sets in key order, stopping before the first split cursor or
+/// oversized reply. The caller walks that set separately if no complete set fits.
+const BATCH_SETS: &[u8] = br"local budget,held,out=tonumber(ARGV[1]),16,{}
+for i=2,#ARGV do
+    if redis.call('TYPE',ARGV[i]).ok~='set' then break end
+    local page=redis.call('SSCAN',ARGV[i],0,'COUNT',64)
+    if page[1]~='0' or #page[2]>64 then break end
+    local cost=16
+    for _,member in ipairs(page[2]) do cost=cost+16+#member end
+    if held+cost>budget then break end
+    held=held+cost
+    out[#out+1]=page[2]
+end
+return out";
 /// Read-only batch `HGETALL` for `usage()` and `metering()`, bounded by `ARGV[1]` bytes and returning
 /// `{entries, split}` (`split == 1` when the budget stopped the batch early).
 pub(crate) const BATCH_HASHES: &[u8] = br"local budget,held,out=tonumber(ARGV[1]),16,{}
@@ -282,9 +296,9 @@ if m=='F' or m=='C' then
 end
 if m=='F' then
   local stubs={'busbar:schema','busbar:revision','busbar:denylist','busbar:audit'}
-  if redis.call('TYPE',marker).ok~='none' then return 'LIVE '..marker end
+  if redis.call('TYPE',marker).ok~='none' then return 'INIT '..marker end
   for _,k in ipairs(stubs) do
-    if redis.call('TYPE',k).ok~='none' then return 'LIVE '..k end
+    if redis.call('TYPE',k).ok~='none' then return 'INIT '..k end
     if not redis.acl_check_cmd('SET',k,'busbar-1.6') then return redis.error_reply('NOPERM migration stub SET denied') end
   end
   for _,k in ipairs(stubs) do
@@ -299,7 +313,7 @@ if m=='P' then
     old[i]=t~='none' and not (t=='string' and redis.call('GET',k)=='busbar-1.6')
     if old[i] then
       destinations[i]=saved(k)
-      if redis.call('EXISTS',destinations[i])==1 then return 'UNKNOWN '..k end
+      if redis.call('EXISTS',destinations[i])==1 then return 'DUPLICATE '..k end
     end
   end
   -- No stub changes until every actual SET and conditional RENAME is authorized.
@@ -318,7 +332,7 @@ if m=='P' then
 end
 if m=='M' then
   for i=3,#ARGV do
-    if redis.call('EXISTS',ARGV[i])==1 and redis.call('EXISTS',saved(ARGV[i]))==1 then return 'LIVE '..ARGV[i] end
+    if redis.call('EXISTS',ARGV[i])==1 and redis.call('EXISTS',saved(ARGV[i]))==1 then return 'DUPLICATE '..ARGV[i] end
   end
   for i=3,#ARGV do
     if redis.call('EXISTS',ARGV[i])==1 then redis.call('RENAME',ARGV[i],saved(ARGV[i])) end
@@ -349,14 +363,14 @@ end
 if m=='C' then
   local stubs={['busbar:schema']=true,['busbar:revision']=true,['busbar:denylist']=true,['busbar:audit']=true}
   for k,_ in pairs(stubs) do
-    if redis.call('TYPE',k).ok~='string' or redis.call('GET',k)~='busbar-1.6' then return 'LIVE '..k end
+    if redis.call('TYPE',k).ok~='string' or redis.call('GET',k)~='busbar-1.6' then return 'SENTINEL '..k end
   end
   local cursor='0'
   repeat
     local page=redis.call('SCAN',cursor,'MATCH','busbar:[^v]*','COUNT',1000)
     cursor=page[1]
     for _,k in ipairs(page[2]) do
-      if k~=KEYS[1] and not stubs[k] then return 'LIVE '..k end
+      if k~=KEYS[1] and not stubs[k] then return 'LATE '..k end
     end
   until cursor=='0'
 end
@@ -575,14 +589,7 @@ fn refuse(word: Word, text: impl Into<String>) -> Refusal {
     }
 }
 
-/// A failed command: a fixed bound (a reply limit, an allocation) is LIMIT, never an outage to retry.
-fn store(what: &str) -> impl FnOnce(Fail) -> Refusal + '_ {
-    move |fail| {
-        let word = if fail.limit { Word::Limit } else { Word::Store };
-        refuse(word, format!("valkey {what}: {}", fail.text))
-    }
-}
-
+/// Fixed bounds are LIMIT and permanent capability denials are CONFIG. Only other failures are retryable.
 fn command_err(what: &str) -> impl FnOnce(Fail) -> Refusal + '_ {
     move |fail| {
         let word = if fail.limit {
@@ -776,7 +783,7 @@ where
             let name: [&[u8]; 3] = [b"CLIENT", b"SETNAME", SENTINEL];
             s.call(&name).await.map_err(|f| {
                 if !f.denied {
-                    return store("CLIENT SETNAME")(f);
+                    return command_err("CLIENT SETNAME")(f);
                 }
                 refuse(
                     Word::Config,
@@ -953,9 +960,9 @@ async fn data_step<S: Server>(
         return Err(refuse(
             Word::LiveWriter,
             format!(
-                "a 1.5.5 wrote {found} keys after the upgrade moved its data, e.g. {}; stop every \
-                 1.5.5 instance, export them with the guide's command to reconcile billing and \
-                 audit, delete them, and start 1.6.0 again. This attempt: {}",
+                "{found} legacy keys appeared after the move, e.g. {}. Stop all writers and \
+                 reconcile late writes with the saved data as described in the upgrade runbook \
+                 before retrying. This attempt: {}",
                 lossy(&first),
                 report.lines().join("; ")
             ),
@@ -1153,7 +1160,7 @@ impl<'a> Sink<'a> {
         call.extend_from_slice(&[b"EVAL".as_slice(), VERIFY, rows.as_bytes()]);
         call.extend(self.batch.iter().step_by(2).map(|v| v.as_slice()));
         call.extend(self.batch.iter().skip(1).step_by(2).map(|v| v.as_slice()));
-        match s.call(&call).await.map_err(store("VERIFY"))? {
+        match s.call(&call).await.map_err(command_err("VERIFY"))? {
             Value::Int(0) => Ok(()),
             Value::Int(at) => {
                 let physical = usize::try_from(at)
@@ -1196,6 +1203,16 @@ impl LeaseKeepalive {
         }
     }
 
+    async fn count<S: Server>(
+        &mut self,
+        s: &mut S,
+        lease: &str,
+        args: &[&[u8]],
+    ) -> Result<u64, Refusal> {
+        self.tick(s, lease).await?;
+        count(s, args).await
+    }
+
     async fn tick<S: Server>(&mut self, s: &mut S, lease: &str) -> Result<(), Refusal> {
         self.ops += 1;
         if self.ops >= RENEW_ITEMS || self.last.elapsed() >= LEASE_RENEW_INTERVAL {
@@ -1232,18 +1249,32 @@ async fn fenced<S: Server>(
     match what {
         "OK" => Ok(()),
         "LEASE_LOST" => Err(refuse(Word::LiveWriter, LEASE_LOST)),
-        "LIVE" => Err(refuse(
+        "INIT" => Err(refuse(
             Word::LiveWriter,
             format!(
-                "a 1.5.5 wrote {key} again after the upgrade moved it; stop every 1.5.5 \
-                 instance, export it with the guide's command, delete it, and start 1.6.0 again"
+                "{key} appeared during fresh initialization. Stop competing writers, check the \
+                 selected database and retry detection without deleting the key"
             ),
         )),
-        "UNKNOWN" => Err(refuse(
-            Word::Unknown,
+        "DUPLICATE" => Err(refuse(
+            Word::LiveWriter,
             format!(
-                "{key} holds a 1.5.5 value and its saved busbar155: copy exists too, which no \
-                 busbar release writes; nothing more was written"
+                "{key} and its saved busbar155: copy both exist. Stop all writers, back up both \
+                 copies and reconcile them as described in the upgrade runbook before retrying"
+            ),
+        )),
+        "SENTINEL" => Err(refuse(
+            Word::LiveWriter,
+            format!(
+                "the migration sentinel at {key} is missing, changed or of the wrong type. Stop \
+                 all writers, preserve the database and investigate or restore the pre-upgrade backup"
+            ),
+        )),
+        "LATE" => Err(refuse(
+            Word::LiveWriter,
+            format!(
+                "{key} appeared after the move. Stop all writers and reconcile late writes \
+                 with the saved data as described in the upgrade runbook before retrying"
             ),
         )),
         "EXISTS" => Err(refuse(
@@ -1416,7 +1447,7 @@ async fn page<S: Server>(
         }
         Err(fail) => {
             let what = if head[0] == b"SSCAN" { "SSCAN" } else { "SCAN" };
-            return Err(store(what)(fail));
+            return Err(command_err(what)(fail));
         }
     };
     let Value::Array(answer) = answer else {
@@ -1473,6 +1504,7 @@ async fn cursor_all<S: Server>(
     lease: &str,
     head: &[&[u8]],
     tail: &[&[u8]],
+    keepalive: &mut LeaseKeepalive,
 ) -> Result<BTreeSet<Vec<u8>>, Refusal> {
     let mut out = BTreeSet::new();
     let mut cursor = b"0".to_vec();
@@ -1483,6 +1515,7 @@ async fn cursor_all<S: Server>(
         if budget.pages.is_multiple_of(RENEW_PAGES) {
             renew(s, lease).await?;
         }
+        keepalive.tick(s, lease).await?;
         let (next, keys) = page(s, head, &cursor, tail).await?;
         for key in keys {
             if out.contains(&key) {
@@ -1506,6 +1539,7 @@ async fn scan_all<S: Server>(
     s: &mut S,
     lease: &str,
     pattern: &[u8],
+    keepalive: &mut LeaseKeepalive,
 ) -> Result<BTreeSet<Vec<u8>>, Refusal> {
     cursor_all(
         s,
@@ -1517,6 +1551,7 @@ async fn scan_all<S: Server>(
             b"COUNT".as_slice(),
             SCAN_COUNT,
         ],
+        keepalive,
     )
     .await
 }
@@ -1539,7 +1574,9 @@ async fn zpage<S: Server>(
     let range: [&[u8]; 4] = [b"ZRANGE", set, from.as_bytes(), to.as_bytes()];
     let members = match s.call(&range).await {
         Ok(Value::Array(members)) => members,
-        Err(fail) if !fail.text.starts_with("WRONGTYPE") => return Err(store("ZRANGE")(fail)),
+        Err(fail) if !fail.text.starts_with("WRONGTYPE") => {
+            return Err(command_err("ZRANGE")(fail))
+        }
         Ok(_) | Err(_) => return Err(unread(set, "it is not a sorted set")),
     };
     members
@@ -1553,8 +1590,7 @@ async fn zpage<S: Server>(
 
 const BATCH_HASH_COUNT: usize = 64;
 
-/// Execute a budget-bounded batch hash script (`BATCH_HASHES` or `BATCH_HKEYS`) returning `{entries, split}`,
-/// consuming prefixes incrementally across budget splits without exceeding the parser's reply budget.
+/// Fetch one nonempty prefix. Callers consume and drop its decoded fields before the next exchange.
 async fn batch_hash_items<S: Server, T>(
     s: &mut S,
     script: &[u8],
@@ -1565,90 +1601,83 @@ async fn batch_hash_items<S: Server, T>(
     decode: impl Fn(&[u8], Vec<Value>) -> Result<T, Refusal>,
 ) -> Result<Vec<T>, Refusal> {
     let budget = s.reply_budget().clamp(1, BATCH_BYTES).to_string();
-    let mut out = Vec::with_capacity(keys.len());
-    for chunk in keys.chunks(BATCH_HASH_COUNT) {
-        let mut offset = 0;
-        while offset < chunk.len() {
-            keepalive.tick(s, lease).await?;
-            let rest = &chunk[offset..];
-            let mut args: Vec<&[u8]> = Vec::with_capacity(4 + rest.len());
-            args.push(b"EVAL");
-            args.push(script);
-            args.push(b"0");
-            args.push(budget.as_bytes());
-            args.extend_from_slice(rest);
-            let answer = s.call(&args).await.map_err(command_err(cmd))?;
-            let Value::Array(mut parts) = answer else {
-                return Err(refuse(
-                    Word::Store,
-                    format!("{cmd} batch answered {}", answer.shape()),
-                ));
-            };
-            if parts.len() != 2 {
-                return Err(refuse(
-                    Word::Store,
-                    format!(
-                        "{cmd} batch answered unexpected tuple length {}",
-                        parts.len()
-                    ),
-                ));
-            }
-            let Value::Array(entries) = std::mem::replace(&mut parts[0], Value::Nil) else {
-                return Err(refuse(
-                    Word::Store,
-                    format!("{cmd} batch entries is not an array"),
-                ));
-            };
-            let split = match parts[1] {
-                Value::Int(0) => false,
-                Value::Int(1) => true,
-                _ => {
-                    return Err(refuse(
-                        Word::Store,
-                        format!("{cmd} batch split flag is not 0 or 1"),
-                    ));
-                }
-            };
-            if entries.len() > rest.len() || (!split && entries.len() != rest.len()) {
-                return Err(refuse(
-                    Word::Store,
-                    format!(
-                        "{cmd} batch answered {} for {} keys (split={split})",
-                        entries.len(),
-                        rest.len()
-                    ),
-                ));
-            }
-            if entries.is_empty() && split {
-                return Err(refuse(
-                    Word::Limit,
-                    format!("{cmd} reply exceeds the reply budget"),
-                ));
-            }
-            let processed = entries.len();
-            for (key, entry) in rest.iter().zip(entries) {
-                let Value::Array(mut pair) = entry else {
-                    return Err(refuse(
-                        Word::Store,
-                        format!("{cmd} batch item is not an array"),
-                    ));
-                };
-                if pair.len() != 2 {
-                    return Err(refuse(
-                        Word::Store,
-                        format!("{cmd} batch item has wrong length"),
-                    ));
-                }
-                if !matches!(pair[0], Value::Int(1)) {
-                    return Err(unread(key, "it is not a hash"));
-                }
-                let Value::Array(items) = std::mem::replace(&mut pair[1], Value::Nil) else {
-                    return Err(unread(key, "it is not a hash"));
-                };
-                out.push(decode(key, items)?);
-            }
-            offset += processed;
+    let rest = &keys[..keys.len().min(BATCH_HASH_COUNT)];
+    let mut out = Vec::with_capacity(rest.len());
+    keepalive.tick(s, lease).await?;
+    let mut args: Vec<&[u8]> = Vec::with_capacity(4 + rest.len());
+    args.push(b"EVAL");
+    args.push(script);
+    args.push(b"0");
+    args.push(budget.as_bytes());
+    args.extend_from_slice(rest);
+    let answer = s.call(&args).await.map_err(command_err(cmd))?;
+    let Value::Array(mut parts) = answer else {
+        return Err(refuse(
+            Word::Store,
+            format!("{cmd} batch answered {}", answer.shape()),
+        ));
+    };
+    if parts.len() != 2 {
+        return Err(refuse(
+            Word::Store,
+            format!(
+                "{cmd} batch answered unexpected tuple length {}",
+                parts.len()
+            ),
+        ));
+    }
+    let Value::Array(entries) = std::mem::replace(&mut parts[0], Value::Nil) else {
+        return Err(refuse(
+            Word::Store,
+            format!("{cmd} batch entries is not an array"),
+        ));
+    };
+    let split = match parts[1] {
+        Value::Int(0) => false,
+        Value::Int(1) => true,
+        _ => {
+            return Err(refuse(
+                Word::Store,
+                format!("{cmd} batch split flag is not 0 or 1"),
+            ));
         }
+    };
+    if entries.len() > rest.len() || (!split && entries.len() != rest.len()) {
+        return Err(refuse(
+            Word::Store,
+            format!(
+                "{cmd} batch answered {} for {} keys (split={split})",
+                entries.len(),
+                rest.len()
+            ),
+        ));
+    }
+    if entries.is_empty() && split {
+        return Err(refuse(
+            Word::Limit,
+            format!("{cmd} reply exceeds the reply budget"),
+        ));
+    }
+    for (key, entry) in rest.iter().zip(entries) {
+        let Value::Array(mut pair) = entry else {
+            return Err(refuse(
+                Word::Store,
+                format!("{cmd} batch item is not an array"),
+            ));
+        };
+        if pair.len() != 2 {
+            return Err(refuse(
+                Word::Store,
+                format!("{cmd} batch item has wrong length"),
+            ));
+        }
+        if !matches!(pair[0], Value::Int(1)) {
+            return Err(unread(key, "it is not a hash"));
+        }
+        let Value::Array(items) = std::mem::replace(&mut pair[1], Value::Nil) else {
+            return Err(unread(key, "it is not a hash"));
+        };
+        out.push(decode(key, items)?);
     }
     Ok(out)
 }
@@ -1658,12 +1687,11 @@ async fn batch_types<S: Server>(
     s: &mut S,
     keys: &[&Vec<u8>],
     lease: &str,
+    keepalive: &mut LeaseKeepalive,
 ) -> Result<Vec<String>, Refusal> {
     let mut out = Vec::with_capacity(keys.len());
-    for (idx, chunk) in keys.chunks(PAGE).enumerate() {
-        if idx > 0 {
-            renew(s, lease).await?;
-        }
+    for chunk in keys.chunks(PAGE) {
+        keepalive.tick(s, lease).await?;
         let mut args: Vec<&[u8]> = Vec::with_capacity(3 + chunk.len());
         args.push(b"EVAL");
         args.push(BATCH_TYPES);
@@ -1687,7 +1715,7 @@ async fn batch_types<S: Server>(
                     format!("TYPE batch answered {}", other.shape()),
                 ));
             }
-            Err(fail) => return Err(store("TYPE")(fail)),
+            Err(fail) => return Err(command_err("TYPE")(fail)),
         };
         for (key, val) in chunk.iter().zip(vals) {
             match val {
@@ -1792,7 +1820,7 @@ fn count_value(args: &[&[u8]], value: Value) -> Result<u64, Refusal> {
 
 /// A count reply (`ZCARD`, `SCARD`, `EXISTS`).
 async fn count<S: Server>(s: &mut S, args: &[&[u8]]) -> Result<u64, Refusal> {
-    count_value(args, s.call(args).await.map_err(store("count"))?)
+    count_value(args, s.call(args).await.map_err(command_err("count"))?)
 }
 
 fn text<'k>(bytes: &'k [u8], key: &[u8]) -> Result<&'k str, Refusal> {
@@ -1828,6 +1856,7 @@ async fn convert<S: Server>(
         sink.lease,
         &[b"SSCAN".as_slice(), set.as_slice()],
         &[b"COUNT".as_slice(), SCAN_COUNT],
+        &mut LeaseKeepalive::new(),
     )
     .await?;
     let subs: Vec<&Vec<u8>> = subs.iter().collect();
@@ -1836,8 +1865,9 @@ async fn convert<S: Server>(
             .iter()
             .map(|sub| [root, b"denylist:".as_slice(), sub.as_slice()].concat())
             .collect();
-        let reasons = get_all(s, sink.lease, &names).await?;
-        for ((sub, at), reason) in page.iter().zip(&names).zip(&reasons) {
+        let mut reasons = GetRows::new(&names);
+        while let Some((at, reason)) = reasons.next(s, sink.lease).await? {
+            let sub = &at[set.len() + 1..];
             let reason = reason.as_ref().map_or(&[][..], |r| r.as_slice());
             let (sub, reason) = (text(sub, &set)?, text(reason, at)?);
             let row = [Cell::Text(sub), Cell::Text(reason), Cell::Int(0)];
@@ -2002,15 +2032,15 @@ async fn keys<S: Server>(
             .iter()
             .map(|id| [root, b"key:".as_slice(), id.as_slice()].concat())
             .collect();
-        let values = get_all(s, sink.lease, &names).await?;
-        for (at, json) in names.into_iter().zip(values) {
+        let mut values = GetRows::new(&names);
+        while let Some((at, json)) = values.next(s, sink.lease).await? {
             let Some(json) = json else {
                 t.ignored += 1;
                 continue;
             };
-            let k: OldKey = parse(&json, &at)?;
+            let k: OldKey = parse(&json, at)?;
             let [created_at, expires_at, deleted_at, revision] = legacy_numbers(
-                &at,
+                at,
                 [
                     ("created_at", Some(k.created_at)),
                     ("expires_at", k.expires_at),
@@ -2018,7 +2048,7 @@ async fn keys<S: Server>(
                     ("revision", Some(k.revision)),
                 ],
             )?;
-            let encode = |e: String| unread(&at, &format!("a field does not re-encode ({e})"));
+            let encode = |e: String| unread(at, &format!("a field does not re-encode ({e})"));
             let pools = k
                 .allowed_pools
                 .as_ref()
@@ -2065,25 +2095,21 @@ async fn credentials<S: Server>(
             .filter(|m| pointer(m).is_some())
             .map(|m| [root, b"cred:".as_slice(), m.as_slice()].concat())
             .collect();
-        let mut values = get_all(s, sink.lease, &rows).await?.into_iter();
-        for member in &members {
-            let at = [root, b"cred:".as_slice(), member.as_slice()].concat();
-            let read = match pointer(member) {
-                Some(()) => values.next().flatten(),
-                None => None,
-            };
-            let Some(json) = read else {
+        t.ignored += (members.len() - rows.len()) as u64;
+        let mut values = GetRows::new(&rows);
+        while let Some((at, json)) = values.next(s, sink.lease).await? {
+            let Some(json) = json else {
                 t.ignored += 1;
                 continue;
             };
             let (m, decoded) = {
-                let c: OldCredential<'_> = parse(&json, &at)?;
+                let c: OldCredential<'_> = parse(&json, at)?;
                 let decoded = crate::settings::checked_secret_string(c.secret.get())
-                    .ok_or_else(|| unread(&at, "its JSON does not read"))?;
+                    .ok_or_else(|| unread(at, "its JSON does not read"))?;
                 (c.meta, decoded)
             };
             let [created_at, updated_at, expires_at, revoked_at, revision] = legacy_numbers(
-                &at,
+                at,
                 [
                     ("meta.created_at", Some(m.created_at)),
                     ("meta.updated_at", Some(m.updated_at)),
@@ -2101,13 +2127,13 @@ async fn credentials<S: Server>(
             };
             if form.is_empty() {
                 return Err(unread(
-                    &at,
+                    at,
                     "its secret_form is not None, Recoverable or Digest",
                 ));
             }
             t.recoverable += u64::from(form == "recoverable");
             let secret =
-                std::str::from_utf8(&decoded).map_err(|_| unread(&at, "its secret is not text"))?;
+                std::str::from_utf8(&decoded).map_err(|_| unread(at, "its secret is not text"))?;
             let row = [
                 Cell::Text(&m.id),
                 Cell::Text(&m.key_id),
@@ -2150,11 +2176,15 @@ async fn usage<S: Server>(
 ) -> Result<(), Refusal> {
     head(s, sink, t, &USAGE).await?;
     let base = [root, b"usage:".as_slice()].concat();
-    let names = scan_all(s, sink.lease, &[base.as_slice(), b"*".as_slice()].concat()).await?;
-    let name_refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
     let mut keepalive = LeaseKeepalive::new();
-    for chunk in name_refs.chunks(BATCH_HASH_COUNT) {
-        let all_fields = batch_hgetall_raw(s, chunk, sink.lease, &mut keepalive).await?;
+    let pattern = [base.as_slice(), b"*".as_slice()].concat();
+    let names = scan_all(s, sink.lease, &pattern, &mut keepalive).await?;
+    let name_refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+    let mut remaining = name_refs.as_slice();
+    while !remaining.is_empty() {
+        let all_fields = batch_hgetall_raw(s, remaining, sink.lease, &mut keepalive).await?;
+        let (chunk, rest) = remaining.split_at(all_fields.len());
+        remaining = rest;
         for (name, fields) in chunk.iter().zip(all_fields) {
             let (bucket, window) = text(&name[base.len()..], name)?
                 .rsplit_once(':')
@@ -2214,6 +2244,56 @@ fn usage_row<'a>(window: i64, bucket: &'a str, model: &'a str) -> Vec<Cell<'a>> 
     row
 }
 
+/// Read a nonempty prefix of buckets. Keep members sorted and deduplicated per bucket so
+/// the conversion digest is independent of SSCAN order, reply splits and cursor boundaries.
+async fn metering_sets<S: Server>(
+    s: &mut S,
+    lease: &str,
+    sets: &[&Vec<u8>],
+    keepalive: &mut LeaseKeepalive,
+) -> Result<Vec<BTreeSet<Vec<u8>>>, Refusal> {
+    if sets.len() > 1 {
+        let chunk = &sets[..sets.len().min(BATCH_HASH_COUNT)];
+        let budget = s.reply_budget().clamp(1, BATCH_BYTES).to_string();
+        let mut args = vec![b"EVAL".as_slice(), BATCH_SETS, b"0", budget.as_bytes()];
+        args.extend(chunk.iter().map(|k| k.as_slice()));
+        keepalive.tick(s, lease).await?;
+        let malformed = || refuse(Word::Store, "invalid metering SSCAN batch");
+        let Value::Array(groups) = s.call(&args).await.map_err(command_err("SSCAN"))? else {
+            return Err(malformed());
+        };
+        if groups.len() > chunk.len() {
+            return Err(malformed());
+        }
+        if !groups.is_empty() {
+            let mut out = Vec::with_capacity(groups.len());
+            for group in groups {
+                let Value::Array(items) = group else {
+                    return Err(malformed());
+                };
+                let mut members = BTreeSet::new();
+                for item in items {
+                    let Value::Data(member) = item else {
+                        return Err(malformed());
+                    };
+                    members.insert(member);
+                }
+                out.push(members);
+            }
+            return Ok(out);
+        }
+    }
+    let members = cursor_all(
+        s,
+        lease,
+        &[b"SSCAN", sets[0].as_slice()],
+        &[b"COUNT", SCAN_COUNT],
+        keepalive,
+    )
+    .await?;
+    Ok(vec![members])
+}
+
 /// The `usage_metering` legacy rows: each member of a `metering:<bucket>` set whose hash is non-empty, as v1.0.7
 /// `list_metering` finds it, its fields under their own names (the reference names), values as stored: a counter
 /// must be an integer and a negative one stays negative; a field the hash does not hold is `''` or 0, as 1.5.5's
@@ -2227,11 +2307,13 @@ async fn metering<S: Server>(
 ) -> Result<(), Refusal> {
     head(s, sink, t, &METERING).await?;
     let base = [root, b"metering:".as_slice()].concat();
-    let names = scan_all(s, sink.lease, &[base.as_slice(), b"*".as_slice()].concat()).await?;
+    let mut keepalive = LeaseKeepalive::new();
+    let pattern = [base.as_slice(), b"*".as_slice()].concat();
+    let names = scan_all(s, sink.lease, &pattern, &mut keepalive).await?;
     // Classify metering bucket sets vs row hashes by actual Valkey TYPE so bucket names
     // containing ':' are never misclassified as row hashes and silently skipped.
     let name_refs: Vec<&Vec<u8>> = names.iter().collect();
-    let types = batch_types(s, &name_refs, sink.lease).await?;
+    let types = batch_types(s, &name_refs, sink.lease, &mut keepalive).await?;
     let mut sets: Vec<&Vec<u8>> = Vec::new();
     let mut rows: Vec<&Vec<u8>> = Vec::new();
     for (name, kind) in name_refs.into_iter().zip(types) {
@@ -2242,31 +2324,35 @@ async fn metering<S: Server>(
         }
     }
     let mut unread_rows: BTreeSet<&[u8]> = rows.into_iter().map(Vec::as_slice).collect();
-    let mut keepalive = LeaseKeepalive::new();
-    for set in sets {
-        keepalive.tick(s, sink.lease).await?;
-        let bucket = text(&set[base.len()..], set)?;
-        let members = cursor_all(
-            s,
-            sink.lease,
-            &[b"SSCAN".as_slice(), set.as_slice()],
-            &[b"COUNT".as_slice(), SCAN_COUNT],
-        )
-        .await?;
+    let mut remaining = sets.as_slice();
+    while !remaining.is_empty() {
+        let groups = metering_sets(s, sink.lease, remaining, &mut keepalive).await?;
+        let (batch, rest) = remaining.split_at(groups.len());
+        remaining = rest;
         let mut row_keys = Vec::new();
-        for member in &members {
-            let Some(rest) = member.strip_prefix(LIVE) else {
-                t.ignored += 1;
-                continue;
-            };
-            let at = [root, rest].concat();
-            unread_rows.remove(at.as_slice());
-            row_keys.push(at);
+        for (set, members) in batch.iter().zip(groups) {
+            let bucket = text(&set[base.len()..], set)?;
+            for member in members {
+                let Some(rest) = member.strip_prefix(LIVE) else {
+                    t.ignored += 1;
+                    continue;
+                };
+                let at = [root, rest].concat();
+                unread_rows.remove(at.as_slice());
+                row_keys.push((bucket, at));
+            }
         }
-        let key_refs: Vec<&[u8]> = row_keys.iter().map(Vec::as_slice).collect();
-        for key_chunk in key_refs.chunks(BATCH_HASH_COUNT) {
-            let raw_rows = batch_hgetall_raw(s, key_chunk, sink.lease, &mut keepalive).await?;
-            for (at, raw_fields) in key_chunk.iter().zip(&raw_rows) {
+        let mut pending = row_keys.as_slice();
+        while !pending.is_empty() {
+            let keys: Vec<_> = pending
+                .iter()
+                .take(BATCH_HASH_COUNT)
+                .map(|(_, key)| key.as_slice())
+                .collect();
+            let raw_rows = batch_hgetall_raw(s, &keys, sink.lease, &mut keepalive).await?;
+            let (processed, rest) = pending.split_at(raw_rows.len());
+            pending = rest;
+            for ((bucket, at), raw_fields) in processed.iter().zip(&raw_rows) {
                 if raw_fields.is_empty() {
                     t.ignored += 1;
                     continue;
@@ -2304,14 +2390,16 @@ async fn metering<S: Server>(
     Ok(())
 }
 
-/// The source's own row counts per table, read from `busbar155:*` without the converter (§A4). It runs under the
-/// lease and renews it every page, as the converter's check pass does: a large keyspace outlasts the lease's 30 s.
+/// Count saved rows independently of conversion (§A4). Share one renewal clock across
+/// tables, cursor pages and count batches, including walks of many small metering sets.
 async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], Refusal> {
     // The legacy tables (keys, usage, metering) are counted together under R0_ROW, as they are written.
     let row = usize::from(table::ROW);
     let mut n = [0_u64; TAGS];
+    let mut keepalive = LeaseKeepalive::new();
     let mut start = 0;
     loop {
+        keepalive.tick(s, lease).await?;
         let members = zpage(s, lease, b"busbar155:keys:byrev", start).await?;
         let rows: Vec<Vec<u8>> = members
             .iter()
@@ -2320,7 +2408,7 @@ async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], R
         if !rows.is_empty() {
             let mut exists: Vec<&[u8]> = vec![b"EXISTS".as_slice()];
             exists.extend(rows.iter().map(Vec::as_slice));
-            n[row] += count(s, &exists).await?;
+            n[row] += keepalive.count(s, lease, &exists).await?;
         }
         if members.len() < PAGE {
             break;
@@ -2329,6 +2417,7 @@ async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], R
     }
     let mut start = 0;
     loop {
+        keepalive.tick(s, lease).await?;
         let members = zpage(s, lease, b"busbar155:creds:byrev", start).await?;
         let rows: Vec<Vec<u8>> = members
             .iter()
@@ -2338,25 +2427,28 @@ async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], R
         if !rows.is_empty() {
             let mut exists: Vec<&[u8]> = vec![b"EXISTS".as_slice()];
             exists.extend(rows.iter().map(Vec::as_slice));
-            n[usize::from(table::CREDENTIAL)] += count(s, &exists).await?;
+            n[usize::from(table::CREDENTIAL)] += keepalive.count(s, lease, &exists).await?;
         }
         if members.len() < PAGE {
             break;
         }
         start += PAGE;
     }
-    n[usize::from(table::REVISION)] =
-        count(s, &[b"EXISTS".as_slice(), b"busbar155:revision".as_slice()]).await?;
-    n[usize::from(table::DENY)] =
-        count(s, &[b"SCARD".as_slice(), b"busbar155:denylist".as_slice()]).await?;
-    let usage_names = scan_all(s, lease, b"busbar155:usage:*").await?;
+    n[usize::from(table::REVISION)] = keepalive
+        .count(s, lease, &[b"EXISTS", b"busbar155:revision"])
+        .await?;
+    n[usize::from(table::DENY)] = keepalive
+        .count(s, lease, &[b"SCARD", b"busbar155:denylist"])
+        .await?;
+    let usage_names = scan_all(s, lease, b"busbar155:usage:*", &mut keepalive).await?;
     let usage_refs: Vec<&[u8]> = usage_names.iter().map(Vec::as_slice).collect();
-    let mut keepalive = LeaseKeepalive::new();
-    for (idx, chunk) in usage_refs.chunks(BATCH_HASH_COUNT).enumerate() {
-        if idx > 0 {
+    let mut remaining = usage_refs.as_slice();
+    while !remaining.is_empty() {
+        if remaining.len() < usage_refs.len() {
             renew(s, lease).await?;
         }
-        let field_lists = batch_hkeys_raw(s, chunk, lease, &mut keepalive).await?;
+        let field_lists = batch_hkeys_raw(s, remaining, lease, &mut keepalive).await?;
+        remaining = &remaining[field_lists.len()..];
         for fields in field_lists {
             let mut head = 0;
             let mut models = BTreeSet::new();
@@ -2372,47 +2464,36 @@ async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], R
             n[row] += head + models.len() as u64;
         }
     }
-    let names = scan_all(s, lease, b"busbar155:metering:*").await?;
+    let names = scan_all(s, lease, b"busbar155:metering:*", &mut keepalive).await?;
     let name_refs: Vec<_> = names.iter().collect();
-    let types = batch_types(s, &name_refs, lease).await?;
-    let sets = name_refs
+    let types = batch_types(s, &name_refs, lease, &mut keepalive).await?;
+    let sets: Vec<_> = name_refs
         .into_iter()
         .zip(types)
-        .filter_map(|(name, kind)| (kind == "set").then_some(name));
-    for (at, set) in sets.enumerate() {
-        if at > 0 && at.is_multiple_of(RENEW_ITEMS) {
-            renew(s, lease).await?;
-        }
-        let members = cursor_all(
-            s,
-            lease,
-            &[b"SSCAN".as_slice(), set.as_slice()],
-            &[b"COUNT".as_slice(), SCAN_COUNT],
-        )
-        .await?;
-        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(PAGE);
-        let mut iter = members
-            .iter()
+        .filter_map(|(name, kind)| (kind == "set").then_some(name))
+        .collect();
+    let mut remaining = sets.as_slice();
+    while !remaining.is_empty() {
+        let groups = metering_sets(s, lease, remaining, &mut keepalive).await?;
+        remaining = &remaining[groups.len()..];
+        // EXISTS counts repeated references across buckets, but each member only once per set.
+        let mut keys = groups
+            .into_iter()
+            .flatten()
             .filter_map(|m| Some([SAVED, m.strip_prefix(LIVE)?].concat()));
-        let mut batches = 0usize;
         loop {
-            batch.clear();
-            batch.extend(iter.by_ref().take(PAGE));
+            let batch: Vec<_> = keys.by_ref().take(PAGE).collect();
             if batch.is_empty() {
                 break;
             }
-            if batches > 0 {
-                renew(s, lease).await?;
-            }
-            batches += 1;
-            let mut exists: Vec<&[u8]> = Vec::with_capacity(1 + batch.len());
-            exists.push(b"EXISTS");
+            let mut exists: Vec<&[u8]> = vec![b"EXISTS"];
             exists.extend(batch.iter().map(Vec::as_slice));
-            n[row] += count(s, &exists).await?;
+            n[row] += keepalive.count(s, lease, &exists).await?;
         }
     }
-    n[usize::from(table::AUDIT)] =
-        count(s, &[b"ZCARD".as_slice(), b"busbar155:audit".as_slice()]).await?;
+    n[usize::from(table::AUDIT)] = keepalive
+        .count(s, lease, &[b"ZCARD", b"busbar155:audit"])
+        .await?;
     Ok(n)
 }
 
@@ -2560,7 +2641,7 @@ fn fit_refusal(arm: Arm, unfit: &Unfit) -> Refusal {
 async fn idle_timeout<S: Server>(s: &mut S) -> Result<Option<String>, Refusal> {
     let pairs = config_get(s, &[b"timeout".as_slice()]).await.map_err(|f| {
         if !f.denied {
-            return store("CONFIG GET timeout")(f);
+            return command_err("CONFIG GET timeout")(f);
         }
         refuse(
             Word::Config,
@@ -2724,62 +2805,28 @@ pub(crate) async fn preflight<S: Server>(s: &mut S, lease: &str) -> Result<Tally
     let mut start = 0;
     loop {
         let members = zpage(s, lease, &set, start).await?;
-        let mut live_members = Vec::with_capacity(members.len());
-        for member in &members {
-            // A member that is no pointer is ignored, as the conversion and the source count have it.
-            if pointer(member).is_none() {
-                t.ignored += 1;
-            } else {
-                live_members.push(member.as_slice());
-            }
-        }
-        let saved_keys: Vec<Vec<u8>> = live_members
+        let mut keys: Vec<_> = members
             .iter()
-            .map(|m| [SAVED, b"cred:".as_slice(), *m].concat())
+            .filter(|m| pointer(m).is_some())
+            .map(|m| [SAVED, b"cred:".as_slice(), m.as_slice()].concat())
             .collect();
-        let saved_vals = if saved_keys.is_empty() {
-            Vec::new()
-        } else {
-            get_all(s, lease, &saved_keys).await?
-        };
-        let mut missing_idx = Vec::new();
-        let mut live_keys = Vec::new();
-        for (idx, (member, val)) in live_members.iter().zip(&saved_vals).enumerate() {
-            if val.is_none() {
-                missing_idx.push(idx);
-                live_keys.push([LIVE, b"cred:".as_slice(), *member].concat());
-            }
-        }
-        let live_vals = if live_keys.is_empty() {
-            Vec::new()
-        } else {
-            get_all(s, lease, &live_keys).await?
-        };
-        let mut results: Vec<Option<(SecureVec, Vec<u8>)>> = saved_vals
-            .into_iter()
-            .zip(saved_keys)
-            .map(|(v, k)| v.map(|bytes| (bytes, k)))
-            .collect();
-        for ((idx, val), key) in missing_idx.into_iter().zip(live_vals).zip(live_keys) {
-            if let Some(bytes) = val {
-                results[idx] = Some((bytes, key));
-            }
-        }
-        for entry in results {
-            match entry {
-                None => t.ignored += 1,
-                Some((bytes, key)) => {
-                    let parsed = form(bytes.as_slice());
-                    drop(bytes);
-                    match parsed {
-                        Form::Malformed => {
-                            return Err(unread(&key, "its JSON does not read"));
-                        }
+        t.ignored += (members.len() - keys.len()) as u64;
+        // Only names of missing saved rows survive into the fallback pass.
+        for root in roots {
+            let mut missing = Vec::new();
+            let mut rows = GetRows::new(&keys);
+            while let Some((key, value)) = rows.next(s, lease).await? {
+                match value {
+                    None if root == SAVED => missing.push([LIVE, &key[SAVED.len()..]].concat()),
+                    None => t.ignored += 1,
+                    Some(bytes) => match form(bytes.as_slice()) {
+                        Form::Malformed => return Err(unread(key, "its JSON does not read")),
                         Form::Recoverable => t.recoverable += 1,
                         Form::Other => {}
-                    }
+                    },
                 }
             }
+            keys = missing;
         }
         if members.len() < PAGE {
             return Ok(t);
@@ -2839,46 +2886,76 @@ pub(crate) async fn foreign<S: Server>(s: &mut S, prefix: &[u8]) -> Result<bool,
     }
 }
 
-/// `GET` of every key, in order (`None` when absent): at most [`PAGE`] keys and about half the reply budget per
-/// round trip ([`BATCH_GET`]), each renewing the lease. Values sit in wiping buffers: a credential holds its secret.
-async fn get_all<S: Server>(
+/// Ordered GETs, retaining only the current reply in wiping buffers (credentials contain secrets).
+struct GetRows<'a> {
+    keys: &'a [Vec<u8>],
+    values: std::vec::IntoIter<Option<SecureVec>>,
+}
+
+impl<'a> GetRows<'a> {
+    fn new(keys: &'a [Vec<u8>]) -> Self {
+        Self {
+            keys,
+            values: Vec::new().into_iter(),
+        }
+    }
+
+    async fn next<S: Server>(
+        &mut self,
+        s: &mut S,
+        lease: &str,
+    ) -> Result<Option<(&'a [u8], Option<SecureVec>)>, Refusal> {
+        let Some((key, remaining)) = self.keys.split_first() else {
+            return Ok(None);
+        };
+        if self.values.as_slice().is_empty() {
+            self.values = get_prefix(s, lease, self.keys).await?.into_iter();
+        }
+        let value = self
+            .values
+            .next()
+            .ok_or_else(|| refuse(Word::Store, "empty batched GET"))?;
+        self.keys = remaining;
+        Ok(Some((key, value)))
+    }
+}
+
+/// One budget-limited prefix of a nonempty key list, with nil entries preserved.
+async fn get_prefix<S: Server>(
     s: &mut S,
     lease: &str,
     keys: &[Vec<u8>],
 ) -> Result<Vec<Option<SecureVec>>, Refusal> {
     let budget = (s.reply_budget() / 2).clamp(1, BATCH_BYTES).to_string();
     let shape = |what: &str| refuse(Word::Store, format!("batched GET answered {what}"));
-    let mut out = Vec::with_capacity(keys.len());
-    while out.len() < keys.len() {
-        renew(s, lease).await?;
-        let rest = &keys[out.len()..];
-        let rest = &rest[..rest.len().min(PAGE)];
-        let count = rest.len().to_string();
-        let mut call: Vec<&[u8]> = Vec::with_capacity(rest.len() + 4);
-        call.extend_from_slice(&[b"EVAL".as_slice(), BATCH_GET, count.as_bytes()]);
-        call.extend(rest.iter().map(Vec::as_slice));
-        call.push(budget.as_bytes());
-        match s.call(&call).await.map_err(store("GET"))? {
-            Value::Int(at) => {
-                let key = usize::try_from(at)
-                    .ok()
-                    .and_then(|at| rest.get(at.checked_sub(1)?));
-                return Err(key.map_or_else(
-                    || shape("an invalid position"),
-                    |key| unread(key, "it is not a string key"),
-                ));
-            }
-            Value::Array(items) if !items.is_empty() && items.len() <= rest.len() => {
-                for item in items {
-                    out.push(match item {
-                        Value::Nil => None,
-                        Value::Data(value) => Some(SecureVec::from(value)),
-                        other => return Err(shape(other.shape())),
-                    });
-                }
-            }
-            other => return Err(shape(other.shape())),
+    renew(s, lease).await?;
+    let rest = &keys[..keys.len().min(PAGE)];
+    let mut out = Vec::with_capacity(rest.len());
+    let count = rest.len().to_string();
+    let mut call: Vec<&[u8]> = Vec::with_capacity(rest.len() + 4);
+    call.extend_from_slice(&[b"EVAL".as_slice(), BATCH_GET, count.as_bytes()]);
+    call.extend(rest.iter().map(Vec::as_slice));
+    call.push(budget.as_bytes());
+    match s.call(&call).await.map_err(command_err("GET"))? {
+        Value::Int(at) => {
+            let key = usize::try_from(at)
+                .ok()
+                .and_then(|at| rest.get(at.checked_sub(1)?));
+            return Err(key.map_or_else(
+                || shape("an invalid position"),
+                |key| unread(key, "it is not a string key"),
+            ));
         }
+        Value::Array(items) if !items.is_empty() && items.len() <= rest.len() => {
+            for item in items {
+                out.push(match item {
+                    Value::Nil => None,
+                    Value::Data(value) => Some(SecureVec::from(value)),
+                    other => return Err(shape(other.shape())),
+                });
+            }
+        }
+        other => return Err(shape(other.shape())),
     }
     Ok(out)
 }
@@ -2889,7 +2966,7 @@ async fn get<S: Server>(s: &mut S, key: &[u8]) -> Result<Option<Vec<u8>>, Refusa
     match s.call(&args).await {
         Ok(Value::Nil) => Ok(None),
         Ok(Value::Data(value)) => Ok(Some(value)),
-        Err(fail) if !fail.text.starts_with("WRONGTYPE") => Err(store("GET")(fail)),
+        Err(fail) if !fail.text.starts_with("WRONGTYPE") => Err(command_err("GET")(fail)),
         Ok(_) | Err(_) => Err(unread(key, "it is not a string key")),
     }
 }

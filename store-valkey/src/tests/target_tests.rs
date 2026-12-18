@@ -121,6 +121,12 @@ fn unix_socket_urls_parse_as_the_upstream_driver_read_them() {
         );
         assert!(t.auth.is_none());
     }
+    for (url, addr) in [
+        ("unix:///run/cache%3A", "unix:/run/cache:"),
+        ("unix:///run/cache%7C", "unix:/run/cache|"),
+    ] {
+        assert_eq!(parse_target(url).unwrap().addr, addr);
+    }
     let t = parse_target("redis+unix:///run/v.sock?db=2&user=%25al&pass=%26%3F+x").unwrap();
     assert_eq!(t.db, 2);
     assert_auth(&t, Some("%al"), "&? x");

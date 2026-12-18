@@ -583,6 +583,13 @@ impl ValkeyStore {
     fn mutation(&self, args: &mut Args, m: &Mut<'_>) -> Result<(), Fail> {
         let ns = &m.namespace;
         match m.tag {
+            // Accept the full encoded commit bound. A row that could never be paged is a
+            // capacity verdict, decided after slot replay and before any mutation is published.
+            wire::MUTATION_PUT if !scan_row_fits(m.key.len(), m.value.len(), self.budget) => {
+                args.bulk(b"capacity");
+                args.bulk(b"");
+                args.bulk(b"");
+            }
             wire::MUTATION_PUT => {
                 args.bulk(b"put");
                 self.address(args, ns, m.key);
@@ -749,6 +756,7 @@ impl ValkeyStore {
             [tag, time] => {
                 let code = match *tag {
                     b"applied" => wire::COMMIT_APPLIED,
+                    b"capacity" => wire::COMMIT_CAPACITY_REFUSED,
                     b"opconflict" => wire::COMMIT_OPID_CONFLICT,
                     b"fenced" => wire::COMMIT_FENCED,
                     b"stale" => wire::COMMIT_STALE,
