@@ -3543,7 +3543,7 @@ fn range_delete_refuses_corrupt_when_unindexed_record_exists_and_reconcile_heals
 
 #[test]
 fn format_1_upgrade_ignores_existing_indexes_in_count_and_preflights_acls() {
-    let mut server = Server::start();
+    let server = Server::start();
     let mut live = Live {
         store: store(server.port, 64 << 20),
         server,

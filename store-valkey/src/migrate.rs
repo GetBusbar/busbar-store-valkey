@@ -3059,7 +3059,7 @@ pub(crate) async fn reconcile_indexes<S: Server>(s: &mut S, prefix: &[u8]) -> Re
     let mut cursor = b"0".to_vec();
     let mut total_pages = 0_usize;
     let mut namespaces: BTreeSet<Vec<u8>> = BTreeSet::new();
-    let reconcile_err = |what: &str| {
+    fn reconcile_err(what: &str) -> impl FnOnce(Fail) -> Refusal + '_ {
         move |fail: Fail| {
             if fail.text.contains("V4_CORRUPT") {
                 refuse(Word::Verify, format!("valkey {what}: {}", fail.text))
@@ -3067,7 +3067,7 @@ pub(crate) async fn reconcile_indexes<S: Server>(s: &mut S, prefix: &[u8]) -> Re
                 command_err(what)(fail)
             }
         }
-    };
+    }
     loop {
         let args: [&[u8]; 7] = [
             b"EVAL",
