@@ -238,8 +238,13 @@ fn on_native<R>(port: u16, f: impl AsyncFnOnce(&mut Conn) -> R) -> R {
         .unwrap();
     runtime.block_on(async {
         let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-        let stream =
-            std::net::TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+        // Retry a stalled loopback handshake once, before sending any command.
+        let connect = || std::net::TcpStream::connect_timeout(&address, Duration::from_secs(5));
+        let stream = match connect() {
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => connect(),
+            result => result,
+        }
+        .unwrap_or_else(|e| panic!("connecting to disposable Valkey at {address}: {e}"));
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
