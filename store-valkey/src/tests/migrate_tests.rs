@@ -681,19 +681,6 @@ impl Server for Fake {
         let answer = self.answer(args);
         Box::pin(async move { answer })
     }
-    fn peek<'a, R: Send + 'a>(
-        &'a mut self,
-        key: &'a [u8],
-        read: fn(&[u8]) -> R,
-    ) -> Reply<'a, Option<R>> {
-        let args: [&[u8]; 2] = [b"GET", key];
-        let answer = match self.answer(&args) {
-            Ok(Value::Data(value)) => Ok(Some(read(&value))),
-            Ok(_) => Ok(None),
-            Err(fail) => Err(fail),
-        };
-        Box::pin(async move { answer })
-    }
     fn pause(&mut self) -> Reply<'_, ()> {
         self.pauses += 1;
         Box::pin(async { Ok::<(), Fail>(()) })
@@ -1641,14 +1628,6 @@ impl Server for InspectionFailure {
         };
         Box::pin(async move { answer })
     }
-
-    fn peek<'a, R: Send + 'a>(
-        &'a mut self,
-        key: &'a [u8],
-        read: fn(&[u8]) -> R,
-    ) -> Reply<'a, Option<R>> {
-        self.inner.peek(key, read)
-    }
 }
 
 #[test]
@@ -1888,13 +1867,6 @@ impl Server for Paged {
         };
         Box::pin(async move { Ok(answer) })
     }
-    fn peek<'a, R: Send + 'a>(
-        &'a mut self,
-        _key: &'a [u8],
-        _read: fn(&[u8]) -> R,
-    ) -> Reply<'a, Option<R>> {
-        unreachable!("a walk peeks nothing")
-    }
 }
 
 /// A walk follows the cursor over every page, keeps each key once, and renews the lease every RENEW_PAGES pages;
@@ -2034,13 +2006,6 @@ fn fenced_maps_acl_denial_to_config_and_unrecognized_reply_to_store() {
             let res = self.0.clone();
             Box::pin(async move { res })
         }
-        fn peek<'a, R: Send + 'a>(
-            &'a mut self,
-            _key: &'a [u8],
-            _read: fn(&[u8]) -> R,
-        ) -> Reply<'a, Option<R>> {
-            unreachable!()
-        }
     }
 
     let mut denied = ReplyServer(Err(Fail {
@@ -2073,13 +2038,6 @@ fn take_lease_maps_acl_denials_on_set_and_pause_to_config() {
                 })
             };
             Box::pin(async move { res })
-        }
-        fn peek<'a, R: Send + 'a>(
-            &'a mut self,
-            _key: &'a [u8],
-            _read: fn(&[u8]) -> R,
-        ) -> Reply<'a, Option<R>> {
-            unreachable!()
         }
         fn pause(&mut self) -> Reply<'_, ()> {
             Box::pin(async {
@@ -2153,13 +2111,6 @@ fn server_fit_checks_all_aof_durability_sub_conditions_and_eviction_edges() {
                 _ => panic!("unexpected fit command"),
             };
             Box::pin(async move { answer })
-        }
-        fn peek<'a, R: Send + 'a>(
-            &'a mut self,
-            _key: &'a [u8],
-            _read: fn(&[u8]) -> R,
-        ) -> Reply<'a, Option<R>> {
-            unreachable!()
         }
     }
 
@@ -2283,13 +2234,6 @@ fn fenced_exists_and_sweep_and_source_rows_batch_by_page() {
                 other => panic!("unexpected command {other:?}"),
             };
             Box::pin(async move { Ok(answer) })
-        }
-        fn peek<'a, R: Send + 'a>(
-            &'a mut self,
-            _key: &'a [u8],
-            _read: fn(&[u8]) -> R,
-        ) -> Reply<'a, Option<R>> {
-            unreachable!()
         }
     }
 
@@ -2487,13 +2431,6 @@ impl Server for PeerAfterGets {
             }
         }
         Box::pin(async move { answer })
-    }
-    fn peek<'a, R: Send + 'a>(
-        &'a mut self,
-        key: &'a [u8],
-        read: fn(&[u8]) -> R,
-    ) -> Reply<'a, Option<R>> {
-        self.inner.peek(key, read)
     }
 }
 
@@ -2699,13 +2636,6 @@ fn fresh_redetect_renews_lease_and_limit_failures_map_to_word_limit() {
             };
             Box::pin(async move { Ok(answer) })
         }
-        fn peek<'a, R: Send + 'a>(
-            &'a mut self,
-            _: &'a [u8],
-            _: fn(&[u8]) -> R,
-        ) -> Reply<'a, Option<R>> {
-            unreachable!()
-        }
     }
 
     let mut srv = MultiPageFresh {
@@ -2754,13 +2684,6 @@ fn client_id_denial_names_client_id_and_perm() {
                 });
             }
             self.inner.call(args)
-        }
-        fn peek<'a, R: Send + 'a>(
-            &'a mut self,
-            key: &'a [u8],
-            read: fn(&[u8]) -> R,
-        ) -> Reply<'a, Option<R>> {
-            self.inner.peek(key, read)
         }
     }
 
@@ -2832,20 +2755,13 @@ fn batch_hash_splits_at_reply_budget_and_fails_limit_when_single_entry_exceeds()
         fn call<'a>(&'a mut self, args: &'a [&'a [u8]]) -> Reply<'a, Value> {
             self.inner.call(args)
         }
-        fn peek<'a, R: Send + 'a>(
-            &'a mut self,
-            key: &'a [u8],
-            read: fn(&[u8]) -> R,
-        ) -> Reply<'a, Option<R>> {
-            self.inner.peek(key, read)
-        }
         fn reply_budget(&self) -> usize {
             self.budget
         }
     }
 
     let mut fake = Fake::fit().legacy();
-    fake.put(LOCK, Item::Str(b"tok".to_vec()));
+    fake.keys.insert(LOCK.to_vec(), Item::Str(b"tok".to_vec()));
     fake.put("busbar:usage:b:1", hash(&[("requests", "1")]));
     fake.put("busbar:usage:b:2", hash(&[("requests", "2")]));
     fake.put("busbar:usage:b:3", hash(&[("requests", "3")]));
@@ -2915,13 +2831,6 @@ fn metering_skips_non_utf8_in_ignored_fields_and_foreign_denied_maps_to_config()
                     ..Fail::default()
                 })
             })
-        }
-        fn peek<'a, R: Send + 'a>(
-            &'a mut self,
-            _: &'a [u8],
-            _: fn(&[u8]) -> R,
-        ) -> Reply<'a, Option<R>> {
-            unreachable!()
         }
     }
     let err = block(foreign(&mut DeniedScan, b"busbar:v4:{00}:")).unwrap_err();

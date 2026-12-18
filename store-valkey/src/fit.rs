@@ -12,7 +12,7 @@
 //! Off the request path: it runs once per open and once per migration, never per op, so this
 //! module carries no request-path marker.
 
-use crate::resp::{cmd, Args, Conn, RedisError, Value};
+use crate::resp::{Args, Conn, RedisError, Value};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -46,13 +46,6 @@ impl From<RedisError> for Fail {
 pub(crate) trait Server: Send {
     /// One command; a server error reply is `Err`.
     fn call<'a>(&'a mut self, args: &'a [&'a [u8]]) -> Reply<'a, Value>;
-    /// `GET key`, its value read in place by `read` (the value never leaves the connection's
-    /// buffer); `None` when the key is absent.
-    fn peek<'a, R: Send + 'a>(
-        &'a mut self,
-        key: &'a [u8],
-        read: fn(&[u8]) -> R,
-    ) -> Reply<'a, Option<R>>;
     /// About one second: the poll interval of the live-writer retry and the lease wait. A blocking
     /// pop of a key nothing pushes: the server holds the reply for a second and writes nothing.
     fn pause(&mut self) -> Reply<'_, ()> {
@@ -81,22 +74,6 @@ impl Server for Conn {
                 command.bulk(arg);
             }
             self.request(&mut command).await.map_err(Fail::from)
-        })
-    }
-    fn peek<'a, R: Send + 'a>(
-        &'a mut self,
-        key: &'a [u8],
-        read: fn(&[u8]) -> R,
-    ) -> Reply<'a, Option<R>> {
-        Box::pin(async move {
-            let mut command = cmd("GET");
-            command.bulk(key);
-            self.query_in_place(command.encoded()?, |answer| match answer {
-                [value] => Some(read(value)),
-                _ => None,
-            })
-            .await
-            .map_err(Fail::from)
         })
     }
     fn reply_budget(&self) -> usize {

@@ -1166,10 +1166,11 @@ fn a_range_delete_removes_an_unindexed_present_put_in_the_same_commit() {
 
 #[test]
 fn a_range_delete_rejects_unbounded_nonmatching_index_scans() {
-    let mut live = live();
+    let live = live();
+    let keys: Vec<Vec<u8>> = (0..8_u32).map(|i| format!("m{i}").into_bytes()).collect();
     let mut cand = Cand::new(0, 1);
-    for i in 0..8_u32 {
-        cand = cand.put(NS, format!("m{i}").as_bytes(), b"v");
+    for k in &keys {
+        cand = cand.put(NS, k, b"v");
     }
     assert_eq!(live.commit(&cand).code, wire::COMMIT_APPLIED);
     let bounded = Script {
