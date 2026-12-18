@@ -27,7 +27,6 @@ use busbar_plugin_sdk::typed::{
 };
 use std::collections::BTreeSet;
 use std::sync::Mutex;
-use std::time::Instant;
 
 /// 16 random bytes that are not all zero (a zero identity reads as absent).
 fn identity(cx: Ctx<'_>) -> Result<[u8; 16], Fail> {
@@ -107,8 +106,9 @@ impl Plugin for ValkeyStore {
             Ok((info, marker)) => {
                 self.info = info;
                 self.marker = marker;
+                let now = cx.services().mono_ns();
                 if let Ok(mut last) = self.last_fit.lock() {
-                    *last = Some(Instant::now());
+                    *last = (now != 0).then_some(now);
                 }
                 self.finish(c).await;
                 Ok(self)

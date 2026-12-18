@@ -21,6 +21,7 @@ use crate::target::Target;
 use crate::wire::Wire;
 use crate::Hex;
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::host::HostExt;
 use busbar_plugin_sdk::typed::conn::{Opened, Tls};
 use busbar_plugin_sdk::typed::store::plumbing::{self as slot, CommitSlot, Cond, Mut};
 use busbar_plugin_sdk::typed::store::{
@@ -30,7 +31,6 @@ use busbar_plugin_sdk::typed::store::{
 use busbar_plugin_sdk::typed::{egress, Ctx, TrustHandle};
 use std::collections::BTreeSet;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 /// The native marker's key.
 pub(crate) const META: &str = "busbar:v4:metadata";
@@ -43,8 +43,8 @@ pub(crate) const OUT_MAX: u64 = 16 << 20;
 /// dataset-wide row admission against it guarantees every valid instance can read and scan every committed row.
 pub(crate) const MIN_REPLY_BUDGET: usize = OUT_MAX as usize;
 
-/// Interval at which an opened store revalidates `server_fit` on pooled connections.
-const FIT_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// Interval at which an opened store revalidates `server_fit` on pooled connections (5s in ns).
+const FIT_RECHECK_INTERVAL_NS: u64 = 5_000_000_000;
 
 fn decimal_digits(mut n: usize) -> usize {
     let mut digits = 1;
@@ -309,8 +309,8 @@ pub struct ValkeyStore {
     pub(crate) ready: Mutex<BTreeSet<u64>>,
     /// Whether this instance enforces `server_fit` (local durability, noeviction, primary role) at runtime.
     pub(crate) enforce_fit: bool,
-    /// Last timestamp when `server_fit` passed on a connection of this store.
-    pub(crate) last_fit: Mutex<Option<Instant>>,
+    /// Last host monotonic timestamp (ns) when `server_fit` passed on a connection of this store.
+    pub(crate) last_fit: Mutex<Option<u64>>,
 }
 
 impl std::fmt::Debug for ValkeyStore {
@@ -433,10 +433,13 @@ impl ValkeyStore {
     async fn conn(&self, cx: Ctx<'static>) -> Result<Conn, Fail> {
         let (mut c, known) = dial_raw(cx, &self.target, &self.ready, self.budget).await?;
         if self.enforce_fit {
+            let now = cx.services().mono_ns();
             let stale = self
                 .last_fit
                 .lock()
-                .map(|g| g.is_none_or(|t| t.elapsed() >= FIT_RECHECK_INTERVAL))
+                .map(|g| {
+                    now == 0 || g.is_none_or(|t| now.saturating_sub(t) >= FIT_RECHECK_INTERVAL_NS)
+                })
                 .unwrap_or(true);
             if !known || stale {
                 if let Err(e) = verify_server_fit(&mut c).await {
@@ -451,7 +454,7 @@ impl ValkeyStore {
                     return Err(e);
                 }
                 if let Ok(mut last) = self.last_fit.lock() {
-                    *last = Some(Instant::now());
+                    *last = (now != 0).then_some(now);
                 }
             }
         }
