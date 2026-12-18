@@ -9,6 +9,7 @@
 //! Off the request path in the sense of the lints: the per-op modules (`resp`, `store`) carry the marker, this
 //! one is the plain byte plumbing under them.
 
+use busbar_plugin_sdk::host::{Digest, Hash, HostExt};
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::conn::Conn;
 use busbar_plugin_sdk::typed::{Ctx, NeedErr};
@@ -115,6 +116,18 @@ impl Wire {
     /// Whether the op left the connection fit for the pool.
     pub(crate) fn is_clean(&self) -> bool {
         self.clean
+    }
+
+    /// Host-computed SHA-1 digest of `data` when running under the Busbar host.
+    pub(crate) fn sha1(&self, data: &[u8]) -> Option<[u8; 20]> {
+        let Some(Io::Host(_, cx)) = &self.conn else {
+            return None;
+        };
+        let mut digest = Digest::empty();
+        cx.services()
+            .digest_into(Hash::Sha1, data, &mut digest)
+            .ok()?;
+        <[u8; 20]>::try_from(digest.as_slice()).ok()
     }
 
     /// Write every byte of `bytes`.
