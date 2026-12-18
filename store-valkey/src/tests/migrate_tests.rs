@@ -2737,7 +2737,7 @@ fn move155_commit_c_refuses_reappeared_key_before_publishing_marker() {
     fake.put("busbar:revision", Item::Str(SENTINEL.to_vec()));
     fake.put("busbar:denylist", Item::Str(SENTINEL.to_vec()));
     fake.put("busbar:audit", Item::Str(SENTINEL.to_vec()));
-    fake.put(LOCK, Item::Str(b"tok".to_vec()));
+    fake.keys.insert(LOCK.to_vec(), Item::Str(b"tok".to_vec()));
     fake.put("busbar:key:late", str_item("{\"id\":\"late\"}"));
     let err = block(fenced(&mut fake, "tok", b"C", &[b"meta"])).unwrap_err();
     assert_eq!(err.word, Some(Word::LiveWriter));
