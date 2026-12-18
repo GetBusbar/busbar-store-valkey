@@ -2701,17 +2701,22 @@ fn redo_preflight_batches_credentials_preserving_saved_precedence() {
     let mut fake = Fake::fit().legacy();
     let mut cred_members = Vec::new();
     for i in 0..80_u64 {
-        let m = format!("ck{i:04}:hmac:0");
+        let key_id = format!("ck{i:04}");
+        let m = format!("{key_id}:hmac:0");
         cred_members.push(s(&m));
         if i % 2 == 0 {
             fake.put(
                 &format!("busbar155:cred:{m}"),
-                str_item("{\"secret_form\":\"Recoverable\"}"),
+                Item::Str(cred("Recoverable", &key_id, 0)),
+            );
+            fake.put(
+                &format!("busbar:cred:{m}"),
+                Item::Str(cred("Digest", &key_id, 0)),
             );
         } else {
             fake.put(
                 &format!("busbar:cred:{m}"),
-                str_item("{\"secret_form\":\"Recoverable\"}"),
+                Item::Str(cred("Recoverable", &key_id, 0)),
             );
         }
     }
