@@ -587,18 +587,19 @@ fn a_dataset_in_service_is_walked_for_foreign_keys_a_page_at_a_time() {
 
 #[test]
 fn a_full_set_of_known_connections_forgets_one_only_to_admit_a_new_one() {
-    let mut known: BTreeSet<u64> = (0..KNOWN_CONNECTIONS as u64).collect();
+    let new_id = KNOWN_CONNECTIONS as u64;
+    let mut known: BTreeSet<u64> = (0..new_id).collect();
     // An op on a connection already known ends clean: nothing is forgotten.
     remember(&mut known, 5, true);
     assert_eq!(known.len(), KNOWN_CONNECTIONS);
     assert!(known.contains(&0), "connection 0 is still set up");
-    // A new connection takes the oldest one's place.
-    remember(&mut known, 1000, true);
+    // A new connection takes the lowest id's place.
+    remember(&mut known, new_id, true);
     assert_eq!(known.len(), KNOWN_CONNECTIONS);
-    assert!(known.contains(&1000) && !known.contains(&0));
+    assert!(known.contains(&new_id) && !known.contains(&0));
     // One that did not end clean is forgotten.
-    remember(&mut known, 1000, false);
-    assert!(!known.contains(&1000));
+    remember(&mut known, new_id, false);
+    assert!(!known.contains(&new_id));
 }
 
 #[test]
@@ -2634,8 +2635,9 @@ fn a_range_over_many_index_pages_deletes_every_key_page_by_page() {
     ranged.mutations.push((NS, M::Range(b"m", 5)));
     assert_eq!(live.commit(&ranged).code, wire::COMMIT_APPLIED);
     let profile = data_commands(&mut live);
-    // 2,501 index members under the prefix: pages of 1,024, 1,024 and 453.
-    assert_eq!(profile.get("zrangebylex"), Some(&3), "{profile:?}");
+    // The first page hits m0000 then skips m00001. The remaining 2,499 matches fill
+    // pages of 16, 32, 64, 128, 256, 512, 1,024 and 467 as the limit grows back.
+    assert_eq!(profile.get("zrangebylex"), Some(&9), "{profile:?}");
     for k in &keys {
         assert_eq!(live.raw(NS, k), None, "every selected key is deleted");
     }
