@@ -125,7 +125,21 @@ impl Script {
         if !sha.iter().all(u8::is_ascii_hexdigit) {
             return Err(unavailable());
         }
+        if let Some(raw) = c.wire().sha1(self.body.as_bytes()) {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut expected = [0u8; SHA_LEN];
+            for (i, b) in raw.into_iter().enumerate() {
+                expected[i * 2] = HEX[usize::from(b >> 4)];
+                expected[i * 2 + 1] = HEX[usize::from(b & 0x0f)];
+            }
+            if !sha.eq_ignore_ascii_case(&expected) {
+                return Err(unavailable());
+            }
+        }
         if let Ok(mut kept) = self.sha.lock() {
+            if kept.is_some_and(|prev| prev != sha && !reload) {
+                return Err(unavailable());
+            }
             *kept = Some(sha);
         }
         Ok(sha)
@@ -222,7 +236,16 @@ pub(crate) fn fault(error: &RedisError, op: &str) -> Fail {
         // A reply no budget holds is the same every time: a limit, as a full Reply is, not an outage to retry.
         crate::cold::limit_in(op, &"reply exceeds the byte limit")
     } else if error.mentions("V4_RESOURCE") {
-        invalid("the request exceeds a bound of the valkey store")
+        if op == "open" {
+            crate::cold::limit_in(
+                op,
+                &"format-1 index upgrade exceeded the 1,000,000-key bound",
+            )
+        } else {
+            invalid("the request exceeds a bound of the valkey store")
+        }
+    } else if error.mentions("NOPERM store publication") || error.is_capability_denial() {
+        crate::cold::config_in(op, error)
     } else if error.mentions(SCRIPT_UNAVAILABLE) || error.is_noscript() {
         // The script never ran, so even a commit had no effect.
         crate::cold::unavailable_in(op, &"the store's script is unavailable on the server")

@@ -192,8 +192,9 @@ impl ValkeyStore {
         let ran = migrate::run(c, &plan, &mut gate).await;
         let (_, report) = ran.map_err(|r| upgrade_refusal(&r, gated.take()))?;
         if let Some(report) = report {
-            for line in report.lines() {
-                cx.services().log(level::INFO, &line);
+            for (is_warn, line) in report.lines_with_levels() {
+                let lvl = if is_warn { level::WARN } else { level::INFO };
+                cx.services().log(lvl, &line);
             }
         }
         server_fit(c, true).await.map_err(|unfit| match unfit {

@@ -11,6 +11,14 @@ pub fn parse(buf: &[u8]) -> RedisResult<Option<(Value, usize)>> {
 
 use super::*;
 
+pub(crate) fn server_error(reply: &[u8]) -> RedisError {
+    match answer_in_place(reply) {
+        Err(err) if matches!(err.repr, Repr::Server(_)) => err,
+        Err(err) => panic!("unexpected reply error: {err}"),
+        Ok(_) => panic!("expected a server error reply"),
+    }
+}
+
 #[test]
 fn parses_every_reply_type_and_waits_for_a_whole_one() {
     let all = b"*6\r\n+OK\r\n-ERR no\r\n:-7\r\n$3\r\nabc\r\n$-1\r\n*-1\r\n";
@@ -424,10 +432,7 @@ fn answer_in_place_handles_nil_max_answer_type_errors_and_server_errors() {
         assert!(err.to_string().contains(expected), "{err}");
     }
 
-    let err = match answer_in_place(b"-ERR boom\r\n") {
-        Err(e) => e,
-        Ok(_) => panic!("expected server error"),
-    };
+    let err = server_error(b"-ERR boom\r\n");
     assert_eq!(err.to_string(), "ERR boom");
 }
 

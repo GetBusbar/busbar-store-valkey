@@ -267,6 +267,16 @@ impl Fake {
                 Some(Item::Str(v)) => Value::Data(v.clone()),
                 Some(_) => return Err(wrongtype()),
             },
+            ("MGET", _) => {
+                let mut out = Vec::with_capacity(args.len().saturating_sub(1));
+                for key in &args[1..] {
+                    match self.keys.get(*key) {
+                        Some(Item::Str(v)) => out.push(Value::Data(v.clone())),
+                        _ => out.push(Value::Nil),
+                    }
+                }
+                Value::Array(out)
+            }
             ("EXISTS", _) => count(
                 args[1..]
                     .iter()
@@ -438,6 +448,69 @@ impl Fake {
                 } else {
                     Value::Int(0)
                 }
+            }
+            ("EVAL", _) if args[1] == FOREIGN_SLICE => {
+                let prefix = args[4];
+                let meta = args[5];
+                let lock = args[6];
+                let stubs = &args[7..];
+                let mut found = 0_i64;
+                for (k, v) in &self.keys {
+                    if !k.starts_with(b"busbar:") {
+                        continue;
+                    }
+                    let fam = k.strip_prefix(prefix).and_then(|rest| rest.get(..2));
+                    if matches!(fam, Some(b"r:" | b"i:" | b"s:" | b"o:"))
+                        || k.as_slice() == meta
+                        || k.as_slice() == lock
+                    {
+                        continue;
+                    }
+                    if stubs.contains(&k.as_slice())
+                        && matches!(v, Item::Str(bytes) if bytes.as_slice() == SENTINEL)
+                    {
+                        continue;
+                    }
+                    found = 1;
+                    break;
+                }
+                Value::Array(vec![data("0"), Value::Int(found), Value::Int(1)])
+            }
+            ("EVAL", _) if args[1] == BATCH_TYPES => {
+                let mut out = Vec::with_capacity(args.len().saturating_sub(3));
+                for key in &args[3..] {
+                    let kind = match self.keys.get(*key) {
+                        None => "none",
+                        Some(Item::Str(_)) => "string",
+                        Some(Item::Hash(_)) => "hash",
+                        Some(Item::Set(_)) => "set",
+                        Some(Item::Zset(_)) => "zset",
+                    };
+                    out.push(Value::Status(kind.into()));
+                }
+                Value::Array(out)
+            }
+            ("EVAL", _) if args[1] == BATCH_HASHES => {
+                let mut out = Vec::with_capacity(args.len().saturating_sub(3));
+                for key in &args[3..] {
+                    match self.keys.get(*key) {
+                        None => {
+                            out.push(Value::Array(vec![Value::Int(1), Value::Array(Vec::new())]))
+                        }
+                        Some(Item::Hash(fields)) => {
+                            let mut flat = Vec::with_capacity(fields.len() * 2);
+                            for (f, v) in fields {
+                                flat.push(Value::Data(f.clone()));
+                                flat.push(Value::Data(v.clone()));
+                            }
+                            out.push(Value::Array(vec![Value::Int(1), Value::Array(flat)]));
+                        }
+                        Some(_) => {
+                            out.push(Value::Array(vec![Value::Int(0), Value::Array(Vec::new())]))
+                        }
+                    }
+                }
+                Value::Array(out)
             }
             ("EVAL", _) => {
                 assert_eq!(args[1], MOVE155, "every write is the fenced script");
@@ -2129,12 +2202,21 @@ fn fenced_exists_and_sweep_and_source_rows_batch_by_page() {
         fn call<'a>(&'a mut self, args: &'a [&'a [u8]]) -> Reply<'a, Value> {
             let answer = match args[0] {
                 b"EVAL" if self.exists_reply.is_some() => self.exists_reply.take().unwrap(),
+                b"EVAL" if args[1] == BATCH_TYPES => {
+                    assert_eq!(
+                        &args[3..],
+                        &[
+                            b"busbar155:metering:b0".as_slice(),
+                            b"busbar155:metering:b0:r0"
+                        ]
+                    );
+                    Value::Array(vec![data("set"), data("hash")])
+                }
                 b"EVAL" if args[5] == b"M" => {
                     self.moved_batches.push(args.len() - 6);
                     data("OK")
                 }
                 b"EVAL" if args[5] == b"R" => data("OK"),
-                b"TYPE" => Value::Status("set".into()),
                 b"SCAN" if args[3] == OLD => {
                     let keys: Vec<Value> = (0..PAGE + 3)
                         .map(|i| Value::Data(format!("busbar:key:{i}").into_bytes()))
@@ -2143,10 +2225,14 @@ fn fenced_exists_and_sweep_and_source_rows_batch_by_page() {
                 }
                 b"SCAN" if args[3] == b"busbar155:metering:*" => Value::Array(vec![
                     data("0"),
-                    Value::Array(vec![data("busbar155:metering:b0")]),
+                    Value::Array(vec![
+                        data("busbar155:metering:b0"),
+                        data("busbar155:metering:b0:r0"),
+                    ]),
                 ]),
                 b"SCAN" => Value::Array(vec![data("0"), Value::Array(Vec::new())]),
                 b"SSCAN" => {
+                    assert_eq!(args[1], b"busbar155:metering:b0");
                     let members: Vec<Value> = (0..PAGE + 5)
                         .map(|i| Value::Data(format!("busbar:metering:b0:r{i}").into_bytes()))
                         .collect();
@@ -2503,4 +2589,146 @@ fn recognized_usage_counters_still_refuse_non_integer_and_binary_values() {
             "{field}: {refusal:?}"
         );
     }
+}
+
+#[test]
+fn large_keyspace_migration_batches_io_well_below_host_step_ceiling() {
+    let mut fake = Fake::fit().legacy();
+    let mut audit_members = Vec::with_capacity(10_500);
+    for seq in 0..10_500_u64 {
+        audit_members.push(
+            format!(
+                "{{\"seq\":{seq},\"ts\":1700000000,\"action\":\"allow\",\"resource\":\"chat\",\
+                 \"outcome\":\"ok\",\"principal\":\"u1\",\"prev_hash\":\"p\",\"hash\":\"h\"}}"
+            )
+            .into_bytes(),
+        );
+    }
+    fake.put("busbar:audit", Item::Zset(audit_members));
+    let mut key_ids = Vec::with_capacity(1_500);
+    for i in 0..1_500_u64 {
+        let id = format!("k{i:04}");
+        key_ids.push(id.as_bytes().to_vec());
+        fake.put(
+            &format!("busbar:key:{id}"),
+            str_item(&format!(
+                "{{\"id\":\"{id}\",\"generation_hash\":\"gh{i}\",\"name\":\"n{i}\",\"enabled\":true,\"created_at\":1}}"
+            )),
+        );
+    }
+    fake.put("busbar:keys:byrev", Item::Zset(key_ids));
+
+    let (arm, _) = block(run(&mut fake, &plan(true), &mut admits)).expect("12k-row migration");
+    assert_eq!(arm, Arm::Migrate);
+    // Each Server::call costs 2 host steps (write + read); staying well under 2,500 calls keeps
+    // total host steps far below Ceilings::DEFAULT.max_steps (10,000).
+    assert!(
+        fake.log.len() < 1_000,
+        "expected batched round trips < 1000, got {}",
+        fake.log.len()
+    );
+}
+
+#[test]
+fn fresh_redetect_renews_lease_and_limit_failures_map_to_word_limit() {
+    struct MultiPageFresh {
+        pages: usize,
+        renews: usize,
+    }
+    impl Server for MultiPageFresh {
+        fn call<'a>(&'a mut self, args: &'a [&'a [u8]]) -> Reply<'a, Value> {
+            let answer = match args[0] {
+                b"GET" => Value::Nil,
+                b"SCAN" => {
+                    self.pages += 1;
+                    let next = if self.pages >= RENEW_PAGES * 2 {
+                        "0".to_owned()
+                    } else {
+                        self.pages.to_string()
+                    };
+                    Value::Array(vec![
+                        data(next),
+                        Value::Array(vec![Value::Data(LOCK.to_vec())]),
+                    ])
+                }
+                b"EVAL" if args[1] == MOVE155 && args[5] == b"R" => {
+                    self.renews += 1;
+                    data("OK")
+                }
+                other => panic!("unexpected {other:?}"),
+            };
+            Box::pin(async move { Ok(answer) })
+        }
+        fn peek<'a, R: Send + 'a>(
+            &'a mut self,
+            _: &'a [u8],
+            _: fn(&[u8]) -> R,
+        ) -> Reply<'a, Option<R>> {
+            unreachable!()
+        }
+    }
+
+    let mut srv = MultiPageFresh {
+        pages: 0,
+        renews: 0,
+    };
+    assert_eq!(block(detect_in(&mut srv, Some("tok"))), Ok(Arm::Fresh));
+    assert!(
+        srv.renews >= 2,
+        "expected >=2 lease renewals across {} pages, got {}",
+        srv.pages,
+        srv.renews
+    );
+
+    let header = format!("${}\r\n", crate::resp::MAX_REPLY_BYTES + 1);
+    let limit_fail = Fail::from(crate::resp::tests::parse(header.as_bytes()).unwrap_err());
+    assert!(limit_fail.limit);
+    assert_eq!(store("HGETALL")(limit_fail.clone()).word, Some(Word::Limit));
+    assert_eq!(command_err("SET")(limit_fail).word, Some(Word::Limit));
+
+    let report = Report {
+        arm: Arm::Migrate,
+        tally: Tally::default(),
+        idle_timeout: Some("300".into()),
+    };
+    let levels = report.lines_with_levels();
+    assert!(levels
+        .iter()
+        .any(|(warn, line)| *warn && line.starts_with("WARN:")));
+}
+
+#[test]
+fn client_id_denial_names_client_id_and_perm() {
+    struct ClientIdDenied {
+        inner: Fake,
+    }
+    impl Server for ClientIdDenied {
+        fn call<'a>(&'a mut self, args: &'a [&'a [u8]]) -> Reply<'a, Value> {
+            if args.starts_with(&[b"CLIENT", b"ID"]) {
+                return Box::pin(async {
+                    Err(Fail {
+                        denied: true,
+                        text: "NOPERM no permissions for client|id".into(),
+                        ..Fail::default()
+                    })
+                });
+            }
+            self.inner.call(args)
+        }
+        fn peek<'a, R: Send + 'a>(
+            &'a mut self,
+            key: &'a [u8],
+            read: fn(&[u8]) -> R,
+        ) -> Reply<'a, Option<R>> {
+            self.inner.peek(key, read)
+        }
+    }
+
+    let mut srv = ClientIdDenied {
+        inner: Fake::fit().legacy(),
+    };
+    let err = block(run(&mut srv, &plan(true), &mut admits)).unwrap_err();
+    assert_eq!(err.word, Some(Word::LiveWriter));
+    assert!(err.text.contains("CLIENT ID"), "{err:?}");
+    assert!(err.text.contains("+client|id"), "{err:?}");
 }

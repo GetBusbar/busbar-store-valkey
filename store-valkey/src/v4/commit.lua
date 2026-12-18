@@ -42,6 +42,9 @@ end
 -- slot::SlotRow::encode_packed.
 local function record(verdict,at)
     if not fenced_self then
+        if not redis.acl_check_cmd('HSET',ARGV[3],ARGV[5],'x') then
+            error('NOPERM store publication HSET denied')
+        end
         redis.call('HSET',ARGV[3],ARGV[5],'BVS1'..ARGV[6]..ARGV[4]..string.char(verdict)..at)
     end
 end

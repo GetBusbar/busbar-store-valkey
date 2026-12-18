@@ -3319,5 +3319,16 @@ fn commit_lua_publishes_effects_before_recording_applied_verdict() {
     );
 }
 
+#[test]
+fn fault_maps_open_v4_resource_to_limit_and_noperm_publication_to_config() {
+    use crate::resp::tests::server_error;
+
+    let res_err = server_error(b"-ERR V4_RESOURCE\r\n");
+    assert_eq!(fault(&res_err, "open").code(), failed::F_LIMIT);
+    assert_eq!(fault(&res_err, "scan").code(), codes::R_INVALID);
+    let noperm = server_error(b"-ERR NOPERM store publication MSET denied\r\n");
+    assert_eq!(fault(&noperm, "commit").code(), codes::R_CONFIG);
+}
+
 #[path = "rc1_promises.rs"]
 mod rc1_promises;

@@ -187,6 +187,37 @@ fn scan_name(pattern: &[u8], key: &[u8]) -> bool {
 /// The fenced release: deletes the lease only while it is still this attempt's.
 pub(crate) const RELEASE: &[u8] =
     b"if redis.call('GET',KEYS[1])==ARGV[1] then redis.call('DEL',KEYS[1]) return 1 end return 0";
+/// Read-only server-side slice of `busbar:*` for `foreign()`: walks up to 50 SCAN pages per call.
+pub(crate) const FOREIGN_SLICE: &[u8] = br"local cursor,prefix,meta,lock=ARGV[1],ARGV[2],ARGV[3],ARGV[4]
+local stubs={}
+for i=5,#ARGV do stubs[ARGV[i]]=true end
+local pages=0
+repeat
+    pages=pages+1
+    local page=redis.call('SCAN',cursor,'MATCH','busbar:*','COUNT',1000)
+    cursor=page[1]
+    for _,k in ipairs(page[2]) do
+        local fam=string.sub(k,1,#prefix+2)
+        if fam~=prefix..'r:' and fam~=prefix..'i:' and fam~=prefix..'s:' and fam~=prefix..'o:' and k~=meta and k~=lock then
+            if not stubs[k] then return {cursor,1,pages} end
+            if redis.call('TYPE',k).ok~='string' or redis.call('GET',k)~='busbar-1.6' then return {cursor,1,pages} end
+        end
+    end
+until cursor=='0' or pages>=50
+return {cursor,0,pages}";
+/// Read-only batch `TYPE` for `metering()`.
+pub(crate) const BATCH_TYPES: &[u8] =
+    b"local out={} for i=1,#ARGV do out[i]=redis.call('TYPE',ARGV[i]).ok end return out";
+/// Read-only batch `HGETALL` for `usage()` and `metering()`.
+pub(crate) const BATCH_HASHES: &[u8] = br"local out={}
+for i=1,#ARGV do
+    local k=ARGV[i]
+    local t=redis.call('TYPE',k).ok
+    if t=='none' then out[i]={1,{}}
+    elseif t=='hash' then out[i]={1,redis.call('HGETALL',k)}
+    else out[i]={0,{}} end
+end
+return out";
 /// THE FENCED SCRIPT. Mode P poisons (each stub's 1.5.5 value renamed to `busbar155:`, never over
 /// a saved copy, then the sentinel), F is P then the lease `DEL` and marker (fresh), M moves a
 /// page of names, I inserts a page of IMPORT rows (none may exist) and adds each to its namespace
@@ -507,10 +538,10 @@ fn store(what: &str) -> impl FnOnce(Fail) -> Refusal + '_ {
 
 fn command_err(what: &str) -> impl FnOnce(Fail) -> Refusal + '_ {
     move |fail| {
-        let word = if fail.denied {
-            Word::Config
-        } else if fail.limit {
+        let word = if fail.limit {
             Word::Limit
+        } else if fail.denied {
+            Word::Config
         } else {
             Word::Store
         };
@@ -558,27 +589,47 @@ pub(crate) struct Report {
 }
 
 impl Report {
-    /// The report's lines, in order.
-    pub(crate) fn lines(&self) -> Vec<String> {
+    /// The report's lines with `(is_warn, text)`, in order.
+    pub(crate) fn lines_with_levels(&self) -> Vec<(bool, String)> {
         let t = &self.tally;
         let tables: Vec<String> = (1..TABLES.len())
             .map(|tag| format!("{} {} of {}", TABLES[tag], t.fold[tag], t.source[tag]))
             .collect();
         let mut lines = vec![
-            format!("store {}: arm {}", crate::NAME, self.arm.as_str()),
-            format!("rows imported of source rows: {}", tables.join(", ")),
-            format!(
-                "recoverable credentials {}, ignored {}",
-                t.recoverable, t.ignored
+            (
+                false,
+                format!("store {}: arm {}", crate::NAME, self.arm.as_str()),
+            ),
+            (
+                false,
+                format!("rows imported of source rows: {}", tables.join(", ")),
+            ),
+            (
+                false,
+                format!(
+                    "recoverable credentials {}, ignored {}",
+                    t.recoverable, t.ignored
+                ),
             ),
         ];
         if let Some(seconds) = &self.idle_timeout {
-            lines.push(format!(
-                "WARN: this server closes clients idle for {seconds} s, so an idle 1.5.5 cannot \
-                 be listed; confirm every 1.5.5 instance is stopped"
+            lines.push((
+                true,
+                format!(
+                    "WARN: this server closes clients idle for {seconds} s, so an idle 1.5.5 cannot \
+                     be listed; confirm every 1.5.5 instance is stopped"
+                ),
             ));
         }
         lines
+    }
+
+    /// The report's lines, in order.
+    pub(crate) fn lines(&self) -> Vec<String> {
+        self.lines_with_levels()
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect()
     }
 }
 
@@ -1249,21 +1300,6 @@ async fn ensure_only_import_v4<S: Server>(
     Ok(())
 }
 
-/// Returns the Valkey key type (`"set"`, `"hash"`, `"string"`, `"none"`, ...).
-async fn key_type<S: Server>(s: &mut S, key: &[u8]) -> Result<String, Refusal> {
-    let args: [&[u8]; 2] = [b"TYPE", key];
-    match s.call(&args).await.map_err(store("TYPE"))? {
-        Value::Status(kind) => Ok(kind),
-        Value::Data(bytes) => {
-            String::from_utf8(bytes).map_err(|_| unread(key, "TYPE returned non-UTF-8"))
-        }
-        other => Err(refuse(
-            Word::Store,
-            format!("TYPE answered {}", other.shape()),
-        )),
-    }
-}
-
 /// Deletes every key matching `pattern` through the fence, a SCAN page at a time: nothing is kept, so any number
 /// of keys is removed (a key present for the whole walk is always returned by SCAN).
 async fn purge<S: Server>(s: &mut S, lease: &str, pattern: &[u8]) -> Result<(), Refusal> {
@@ -1438,28 +1474,6 @@ async fn zpage<S: Server>(
         .collect()
 }
 
-/// `HGETALL key` as text pairs (1.5.5 reads every field name as text).
-async fn hgetall<S: Server>(s: &mut S, key: &[u8]) -> Result<Vec<(String, String)>, Refusal> {
-    let args: [&[u8]; 2] = [b"HGETALL", key];
-    let items = match s.call(&args).await {
-        Ok(Value::Array(items)) => items,
-        Err(fail) if !fail.text.starts_with("WRONGTYPE") => return Err(store("HGETALL")(fail)),
-        Ok(_) | Err(_) => return Err(unread(key, "it is not a hash")),
-    };
-    let mut out = Vec::with_capacity(items.len() / 2);
-    let mut items = items.into_iter();
-    while let Some(field) = items.next() {
-        let (Value::Data(field), Some(Value::Data(value))) = (field, items.next()) else {
-            return Err(unread(key, "a field is not a string"));
-        };
-        match (String::from_utf8(field), String::from_utf8(value)) {
-            (Ok(f), Ok(v)) => out.push((f, v)),
-            _ => return Err(unread(key, "a field is not text")),
-        }
-    }
-    Ok(out)
-}
-
 /// `HGETALL key` with text field names and raw values: a value is decoded only by a reader that uses it.
 async fn hgetall_raw<S: Server>(s: &mut S, key: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Refusal> {
     let args: [&[u8]; 2] = [b"HGETALL", key];
@@ -1476,6 +1490,135 @@ async fn hgetall_raw<S: Server>(s: &mut S, key: &[u8]) -> Result<Vec<(String, Ve
         };
         let field = String::from_utf8(field).map_err(|_| unread(key, "a field is not text"))?;
         out.push((field, value));
+    }
+    Ok(out)
+}
+
+const BATCH_HASH_COUNT: usize = 64;
+
+/// Batch `TYPE` check for `metering`, returning the Valkey type string for each key.
+async fn batch_types<S: Server>(
+    s: &mut S,
+    keys: &[&Vec<u8>],
+    lease: &str,
+) -> Result<Vec<String>, Refusal> {
+    let mut out = Vec::with_capacity(keys.len());
+    for (idx, chunk) in keys.chunks(PAGE).enumerate() {
+        if idx > 0 {
+            renew(s, lease).await?;
+        }
+        let mut args: Vec<&[u8]> = Vec::with_capacity(3 + chunk.len());
+        args.push(b"EVAL");
+        args.push(BATCH_TYPES);
+        args.push(b"0");
+        args.extend(chunk.iter().map(|k| k.as_slice()));
+        let vals = match s.call(&args).await {
+            Ok(Value::Array(items)) if items.len() == chunk.len() => items,
+            Ok(Value::Array(items)) => {
+                return Err(refuse(
+                    Word::Store,
+                    format!(
+                        "TYPE batch answered {} for {} keys",
+                        items.len(),
+                        chunk.len()
+                    ),
+                ));
+            }
+            Ok(other) => {
+                return Err(refuse(
+                    Word::Store,
+                    format!("TYPE batch answered {}", other.shape()),
+                ));
+            }
+            Err(fail) => return Err(store("TYPE")(fail)),
+        };
+        for (key, val) in chunk.iter().zip(vals) {
+            match val {
+                Value::Status(kind) => out.push(kind),
+                Value::Data(bytes) => out.push(
+                    String::from_utf8(bytes).map_err(|_| unread(key, "TYPE returned non-UTF-8"))?,
+                ),
+                other => {
+                    return Err(refuse(
+                        Word::Store,
+                        format!("TYPE answered {}", other.shape()),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Batch `HGETALL` of raw hash pairs, falling back to single-key `hgetall_raw` if a batch hits
+/// the reply budget or contains a non-hash key.
+async fn batch_hgetall_raw<S: Server>(
+    s: &mut S,
+    keys: &[Vec<u8>],
+    lease: &str,
+) -> Result<Vec<Vec<(String, Vec<u8>)>>, Refusal> {
+    let mut out = Vec::with_capacity(keys.len());
+    for (idx, chunk) in keys.chunks(BATCH_HASH_COUNT).enumerate() {
+        if idx > 0 {
+            renew(s, lease).await?;
+        }
+        let mut args: Vec<&[u8]> = Vec::with_capacity(3 + chunk.len());
+        args.push(b"EVAL");
+        args.push(BATCH_HASHES);
+        args.push(b"0");
+        args.extend(chunk.iter().map(Vec::as_slice));
+        let entries = match s.call(&args).await {
+            Ok(Value::Array(entries)) if entries.len() == chunk.len() => entries,
+            Ok(Value::Array(entries)) => {
+                return Err(refuse(
+                    Word::Store,
+                    format!(
+                        "HGETALL batch answered {} for {} keys",
+                        entries.len(),
+                        chunk.len()
+                    ),
+                ));
+            }
+            Ok(other) => {
+                return Err(refuse(
+                    Word::Store,
+                    format!("HGETALL batch answered {}", other.shape()),
+                ));
+            }
+            Err(fail) if fail.limit && chunk.len() > 1 => {
+                for key in chunk {
+                    out.push(hgetall_raw(s, key).await?);
+                }
+                continue;
+            }
+            Err(fail) => return Err(store("HGETALL")(fail)),
+        };
+        for (key, entry) in chunk.iter().zip(entries) {
+            let Value::Array(mut pair) = entry else {
+                return Err(refuse(Word::Store, "HGETALL batch item is not an array"));
+            };
+            if pair.len() != 2 {
+                return Err(refuse(Word::Store, "HGETALL batch item has wrong length"));
+            }
+            let ok = matches!(pair[0], Value::Int(1));
+            if !ok {
+                return Err(unread(key, "it is not a hash"));
+            }
+            let Value::Array(items) = std::mem::replace(&mut pair[1], Value::Nil) else {
+                return Err(unread(key, "it is not a hash"));
+            };
+            let mut fields = Vec::with_capacity(items.len() / 2);
+            let mut iter = items.into_iter();
+            while let Some(field) = iter.next() {
+                let (Value::Data(field), Some(Value::Data(value))) = (field, iter.next()) else {
+                    return Err(unread(key, "a field is not a string"));
+                };
+                let field =
+                    String::from_utf8(field).map_err(|_| unread(key, "a field is not text"))?;
+                fields.push((field, value));
+            }
+            out.push(fields);
+        }
     }
     Ok(out)
 }
@@ -1865,17 +2008,13 @@ async fn usage<S: Server>(
     head(s, sink, t, &USAGE).await?;
     let base = [root, b"usage:".as_slice()].concat();
     let names = scan_all(s, sink.lease, &[base.as_slice(), b"*".as_slice()].concat()).await?;
-    for (n, name) in names.iter().enumerate() {
-        // One HGETALL per hash, whether or not it emits a row: renew every RENEW_ITEMS hashes so
-        // slow links never outlast the 30 s lease.
-        if n > 0 && n.is_multiple_of(RENEW_ITEMS) {
-            renew(s, sink.lease).await?;
-        }
+    let name_list: Vec<Vec<u8>> = names.iter().cloned().collect();
+    let all_fields = batch_hgetall_raw(s, &name_list, sink.lease).await?;
+    for (name, fields) in name_list.iter().zip(all_fields) {
         let (bucket, window) = text(&name[base.len()..], name)?
             .rsplit_once(':')
             .and_then(|(b, w)| Some((b, i64::try_from(w.parse::<u64>().ok()?).ok()?)))
             .ok_or_else(|| unread(name, "it is not usage:<bucket>:<window>"))?;
-        let fields = hgetall_raw(s, name).await?;
         let mut requests: Option<Vec<Cell<'_>>> = None;
         let mut models = BTreeMap::<&str, Vec<Cell<'_>>>::new();
         for (field, value) in &fields {
@@ -1945,42 +2084,44 @@ async fn metering<S: Server>(
     let names = scan_all(s, sink.lease, &[base.as_slice(), b"*".as_slice()].concat()).await?;
     // Classify metering bucket sets vs row hashes by actual Valkey TYPE so bucket names
     // containing ':' are never misclassified as row hashes and silently skipped.
+    let name_refs: Vec<&Vec<u8>> = names.iter().collect();
+    let types = batch_types(s, &name_refs, sink.lease).await?;
     let mut sets: Vec<&Vec<u8>> = Vec::new();
     let mut rows: Vec<&Vec<u8>> = Vec::new();
-    for (idx, name) in names.iter().enumerate() {
-        if idx > 0 && idx.is_multiple_of(RENEW_ITEMS) {
-            renew(s, sink.lease).await?;
-        }
-        if key_type(s, name).await? == "set" {
+    for (name, kind) in name_refs.into_iter().zip(types) {
+        if kind == "set" {
             sets.push(name);
         } else {
             rows.push(name);
         }
     }
     let mut unread_rows: BTreeSet<&[u8]> = rows.into_iter().map(Vec::as_slice).collect();
-    // One HGETALL per member, whether or not it emits a row: renew every RENEW_ITEMS members.
-    let mut walked = 0_usize;
     for set in sets {
         let bucket = text(&set[base.len()..], set)?;
-        for member in &cursor_all(
+        let members = cursor_all(
             s,
             sink.lease,
             &[b"SSCAN".as_slice(), set.as_slice()],
             &[b"COUNT".as_slice(), SCAN_COUNT],
         )
-        .await?
-        {
+        .await?;
+        let mut row_keys = Vec::new();
+        for member in &members {
             let Some(rest) = member.strip_prefix(LIVE) else {
                 t.ignored += 1;
                 continue;
             };
             let at = [root, rest].concat();
             unread_rows.remove(at.as_slice());
-            walked += 1;
-            if walked.is_multiple_of(RENEW_ITEMS) {
-                renew(s, sink.lease).await?;
+            row_keys.push(at);
+        }
+        let raw_rows = batch_hgetall_raw(s, &row_keys, sink.lease).await?;
+        for (at, raw_fields) in row_keys.iter().zip(raw_rows) {
+            let mut fields = Vec::with_capacity(raw_fields.len());
+            for (f, val) in raw_fields {
+                let v = String::from_utf8(val).map_err(|_| unread(at, "a field is not text"))?;
+                fields.push((f, v));
             }
-            let fields = hgetall(s, &at).await?;
             if fields.is_empty() {
                 t.ignored += 1;
                 continue;
@@ -2000,7 +2141,7 @@ async fn metering<S: Server>(
                     Some(i) => {
                         let v = value
                             .parse::<i64>()
-                            .map_err(|_| unread(&at, "a counter is not an integer"))?;
+                            .map_err(|_| unread(at, "a counter is not an integer"))?;
                         row[i] = Cell::Int(v);
                     }
                 }
@@ -2083,16 +2224,16 @@ async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], R
         }
         n[row] += head + models.len() as u64;
     }
-    for (at, set) in scan_all(s, lease, b"busbar155:metering:*")
-        .await?
-        .iter()
-        .enumerate()
-    {
+    let names = scan_all(s, lease, b"busbar155:metering:*").await?;
+    let name_refs: Vec<_> = names.iter().collect();
+    let types = batch_types(s, &name_refs, lease).await?;
+    let sets = name_refs
+        .into_iter()
+        .zip(types)
+        .filter_map(|(name, kind)| (kind == "set").then_some(name));
+    for (at, set) in sets.enumerate() {
         if at > 0 && at.is_multiple_of(RENEW_ITEMS) {
             renew(s, lease).await?;
-        }
-        if key_type(s, set).await? != "set" {
-            continue;
         }
         let members = cursor_all(
             s,
@@ -2289,19 +2430,29 @@ async fn idle_timeout<S: Server>(s: &mut S) -> Result<Option<String>, Refusal> {
 /// Refuses LIVE_WRITER while another client is connected to the store's db, retried every
 /// second for 10 s.
 async fn live_writers<S: Server>(s: &mut S, db: i64) -> Result<(), Refusal> {
-    let denied = |f: Fail| {
-        if f.denied {
-            refuse(
-                Word::LiveWriter,
-                "CLIENT LIST was refused (NOPERM), so a running 1.5.5 cannot be ruled out: grant \
-                 +client|list for the upgrade",
-            )
-        } else {
-            store("CLIENT LIST")(f)
+    let denied = |cmd: &'static str, perm: &'static str| {
+        move |f: Fail| {
+            if f.limit {
+                refuse(Word::Limit, format!("valkey {cmd}: {}", f.text))
+            } else if f.denied {
+                refuse(
+                    Word::LiveWriter,
+                    format!(
+                        "{cmd} was refused (NOPERM), so a running 1.5.5 cannot be ruled out: \
+                         grant {perm} (and +client|id, +client|list) for the upgrade"
+                    ),
+                )
+            } else {
+                refuse(Word::Store, format!("valkey {cmd}: {}", f.text))
+            }
         }
     };
     let id: [&[u8]; 2] = [b"CLIENT", b"ID"];
-    let own = match s.call(&id).await.map_err(denied)? {
+    let own = match s
+        .call(&id)
+        .await
+        .map_err(denied("CLIENT ID", "+client|id"))?
+    {
         Value::Int(own) => own,
         other => {
             return Err(refuse(
@@ -2316,7 +2467,11 @@ async fn live_writers<S: Server>(s: &mut S, db: i64) -> Result<(), Refusal> {
         if check > 0 {
             s.pause().await.map_err(command_err("pause"))?;
         }
-        found = match s.call(&list).await.map_err(denied)? {
+        found = match s
+            .call(&list)
+            .await
+            .map_err(denied("CLIENT LIST", "+client|list"))?
+        {
             Value::Data(bytes) => others(&bytes, db, own),
             Value::Status(text) => others(text.as_bytes(), db, own),
             other => {
@@ -2467,35 +2622,53 @@ pub(crate) async fn preflight<S: Server>(s: &mut S, lease: &str) -> Result<Tally
 
 /// Whether the keyspace holds a `busbar:*` key that no store of the dataset under `prefix` wrote: anything but the
 /// marker, the migration lease, the poison's stubs (each holding the sentinel) and the dataset's own records,
-/// namespace indexes, slot rows and (so a receipt-era dataset reaches its explained refusal) receipts. Walked a
-/// page at a time: nothing is kept, and no other client waits behind it.
+/// namespace indexes, slot rows and (so a receipt-era dataset reaches its explained refusal) receipts. Checked
+/// server-side in bounded slices of SCAN pages so key names never cross the wire and other clients stay unblocked.
 pub(crate) async fn foreign<S: Server>(s: &mut S, prefix: &[u8]) -> Result<bool, Refusal> {
-    let mut scan = KeyScan::new();
-    while let Some(keys) = scan.next(s, b"busbar:*").await? {
-        for key in &keys {
-            let family = key.strip_prefix(prefix).and_then(|rest| rest.get(..2));
-            // The lease is a store key too: a peer booting beside this one holds it briefly.
-            if matches!(family, Some(b"r:" | b"i:" | b"s:" | b"o:"))
-                || key.as_slice() == META
-                || key.as_slice() == LOCK
-            {
-                continue;
+    let mut cursor = b"0".to_vec();
+    let mut total_pages = 0_usize;
+    loop {
+        let mut args: Vec<&[u8]> = Vec::with_capacity(7 + STUBS.len());
+        args.push(b"EVAL");
+        args.push(FOREIGN_SLICE);
+        args.push(b"0");
+        args.push(&cursor);
+        args.push(prefix);
+        args.push(META);
+        args.push(LOCK);
+        args.extend_from_slice(&STUBS);
+        let items = match s.call(&args).await {
+            Ok(Value::Array(items)) if items.len() == 3 => items,
+            Ok(other) => {
+                return Err(refuse(
+                    Word::Store,
+                    format!("foreign scan answered {}", other.shape()),
+                ));
             }
-            if !STUBS.contains(&key.as_slice()) {
-                return Ok(true);
-            }
-            let args: [&[u8]; 2] = [b"GET", key];
-            match s.call(&args).await {
-                // A stub gone since the page was read is no key at all.
-                Ok(Value::Nil) => {}
-                Ok(Value::Data(value)) if value == SENTINEL => {}
-                Ok(_) => return Ok(true),
-                Err(fail) if fail.text.starts_with("WRONGTYPE") => return Ok(true),
-                Err(fail) => return Err(store("GET")(fail)),
-            }
+            Err(fail) => return Err(store("SCAN")(fail)),
+        };
+        let mut iter = items.into_iter();
+        let (Some(Value::Data(next_cursor)), Some(Value::Int(found)), Some(Value::Int(pages))) =
+            (iter.next(), iter.next(), iter.next())
+        else {
+            return Err(refuse(
+                Word::Store,
+                "foreign scan answered an unexpected row",
+            ));
+        };
+        let pages = usize::try_from(pages).unwrap_or(usize::MAX);
+        total_pages = total_pages.saturating_add(pages);
+        if total_pages > SCAN_LIMIT {
+            return Err(refuse(Word::Limit, "SCAN exceeds the page limit"));
         }
+        if found != 0 {
+            return Ok(true);
+        }
+        if next_cursor == b"0" {
+            return Ok(false);
+        }
+        cursor = next_cursor;
     }
-    Ok(false)
 }
 
 /// `GET` of every key, in order (`None` when absent): at most [`PAGE`] keys and about half the reply budget per
