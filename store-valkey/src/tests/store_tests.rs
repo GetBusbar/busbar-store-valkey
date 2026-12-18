@@ -1145,6 +1145,52 @@ fn an_overwrite_restores_a_missing_index_member() {
     assert_eq!(rows, vec![(b"ka".to_vec(), b"two".to_vec())]);
 }
 
+#[test]
+fn a_range_delete_removes_an_unindexed_present_put_in_the_same_commit() {
+    let mut live = live();
+    assert_eq!(
+        live.commit(&Cand::new(0, 1).put(NS, b"ma", b"one")).code,
+        wire::COMMIT_APPLIED
+    );
+    let index = format!("{}i:{}", Prefix(DATASET), Hex(&NS));
+    let _: () = redis::cmd("ZREM")
+        .arg(&index)
+        .arg(Hex(b"ma").to_string())
+        .query(&mut live.server.conn)
+        .unwrap();
+    let mut cand = Cand::new(0, 2).put(NS, b"ma", b"two");
+    cand.mutations.push((NS, M::Range(b"m", 2)));
+    assert_eq!(live.commit(&cand).code, wire::COMMIT_APPLIED);
+    assert_eq!(live.raw(NS, b"ma"), None);
+}
+
+#[test]
+fn a_range_delete_rejects_unbounded_nonmatching_index_scans() {
+    let live = live();
+    let keys: Vec<Vec<u8>> = (0..8_u32).map(|i| format!("m{i}").into_bytes()).collect();
+    let mut cand = Cand::new(0, 1);
+    for k in &keys {
+        cand = cand.put(NS, k, b"v");
+    }
+    assert_eq!(live.commit(&cand).code, wire::COMMIT_APPLIED);
+    let bounded = Script {
+        body: Box::leak(
+            EVAL_COMMIT
+                .body
+                .replace("local RANGE_EXAMINED=2000000", "local RANGE_EXAMINED=4")
+                .into_boxed_str(),
+        ),
+        sha: Mutex::new(None),
+    };
+    let mut ranged = Cand::new(0, 2);
+    ranged.mutations.push((NS, M::Range(b"m", 5)));
+    let bytes = ranged.encode();
+    let fp: [u8; 32] = crate::test_sha256::digest(bytes.as_bytes());
+    let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
+    let err = live.try_run(&bounded, &mut args).unwrap_err();
+    assert!(err.to_string().contains("V4_RESOURCE"), "{err}");
+}
+
 /// V-RANGE: a decided delete removes the key itself, and its index entry. No tombstone, no per-key residue,
 /// whether the key went by a plain delete or by a range delete.
 #[test]

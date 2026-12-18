@@ -18,7 +18,7 @@
   - binds to the dataset
   - checks the writer's slot row, with its replay, `STALE` and `OPID_CONFLICT` handling
   - checks the fences, the time guard and the predicates
-  - writes with one `MSET`
+  - writes in chunked `MSET` calls (`MSET_CHUNK = 4000` arguments per call) after preflighting every ACL check and placing allocating writes before deletes so `noeviction` OOM rejects before mutation (Valkey executes the Lua script non-interleaved as one unit of isolation, though Lua does not roll back earlier writes if an unexpected failure occurs mid-script)
   - bumps the generation of every namespace it changed
 - **Durability:** durable only, with `local` durability. The store requires a server with healthy AOF, `appendfsync always`, no fsync suppression and `maxmemory-policy noeviction`. `open` refuses to start otherwise.
 - **Networking:** the plugin has no socket and no TLS stack. It speaks RESP2 itself over a connection that Busbar's connector dials, secures, pools, times out and wakes.

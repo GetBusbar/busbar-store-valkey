@@ -31,6 +31,7 @@ use crate::Hex;
 use busbar_plugin_sdk::secure::SecureVec;
 use busbar_plugin_sdk::typed::store::plumbing::{RECEIPT_ERA_REFUSAL, RECEIPT_ERA_VERSION};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 /// The native marker: present means current (the current path's one read).
 pub(crate) const META: &[u8] = crate::store::META.as_bytes();
@@ -208,16 +209,54 @@ return {cursor,0,pages}";
 /// Read-only batch `TYPE` for `metering()`.
 pub(crate) const BATCH_TYPES: &[u8] =
     b"local out={} for i=1,#ARGV do out[i]=redis.call('TYPE',ARGV[i]).ok end return out";
-/// Read-only batch `HGETALL` for `usage()` and `metering()`.
-pub(crate) const BATCH_HASHES: &[u8] = br"local out={}
-for i=1,#ARGV do
+/// Read-only batch `HGETALL` for `usage()` and `metering()`, bounded by `ARGV[1]` bytes and returning
+/// `{entries, split}` (`split == 1` when the budget stopped the batch early).
+pub(crate) const BATCH_HASHES: &[u8] = br"local budget,held,out=tonumber(ARGV[1]),16,{}
+for i=2,#ARGV do
     local k=ARGV[i]
     local t=redis.call('TYPE',k).ok
-    if t=='none' then out[i]={1,{}}
-    elseif t=='hash' then out[i]={1,redis.call('HGETALL',k)}
-    else out[i]={0,{}} end
+    if t=='none' then
+        if held+32>budget then return {out,1} end
+        held=held+32
+        out[#out+1]={1,{}}
+    elseif t=='hash' then
+        local vals=redis.call('HGETALL',k)
+        local cost=32
+        for j=1,#vals do cost=cost+16+#vals[j] end
+        if held+cost>budget then return {out,1} end
+        held=held+cost
+        out[#out+1]={1,vals}
+    else
+        if held+32>budget then return {out,1} end
+        held=held+32
+        out[#out+1]={0,{}}
+    end
 end
-return out";
+return {out,0}";
+/// Read-only batch `HKEYS` for `source_rows()`, bounded by `ARGV[1]` bytes and returning
+/// `{entries, split}` (`split == 1` when the budget stopped the batch early).
+pub(crate) const BATCH_HKEYS: &[u8] = br"local budget,held,out=tonumber(ARGV[1]),16,{}
+for i=2,#ARGV do
+    local k=ARGV[i]
+    local t=redis.call('TYPE',k).ok
+    if t=='none' then
+        if held+32>budget then return {out,1} end
+        held=held+32
+        out[#out+1]={1,{}}
+    elseif t=='hash' then
+        local fields=redis.call('HKEYS',k)
+        local cost=32
+        for j=1,#fields do cost=cost+16+#fields[j] end
+        if held+cost>budget then return {out,1} end
+        held=held+cost
+        out[#out+1]={1,fields}
+    else
+        if held+32>budget then return {out,1} end
+        held=held+32
+        out[#out+1]={0,{}}
+    end
+end
+return {out,0}";
 /// THE FENCED SCRIPT. Mode P poisons (each stub's 1.5.5 value renamed to `busbar155:`, never over
 /// a saved copy, then the sentinel), F is P then the lease `DEL` and marker (fresh), M moves a
 /// page of names, I inserts a page of IMPORT rows (none may exist) and adds each to its namespace
@@ -308,10 +347,18 @@ if m=='D' then
   return 'OK'
 end
 if m=='C' then
-  local stubs={'busbar:schema','busbar:revision','busbar:denylist','busbar:audit'}
-  for _,k in ipairs(stubs) do
+  local stubs={['busbar:schema']=true,['busbar:revision']=true,['busbar:denylist']=true,['busbar:audit']=true}
+  for k,_ in pairs(stubs) do
     if redis.call('TYPE',k).ok~='string' or redis.call('GET',k)~='busbar-1.6' then return 'LIVE '..k end
   end
+  local cursor='0'
+  repeat
+    local page=redis.call('SCAN',cursor,'MATCH','busbar:[^v]*','COUNT',1000)
+    cursor=page[1]
+    for _,k in ipairs(page[2]) do
+      if k~=KEYS[1] and not stubs[k] then return 'LIVE '..k end
+    end
+  until cursor=='0'
 end
 if m=='F' or m=='C' then
   -- No peer can interleave here. A failure before SET leaves no published marker; once
@@ -857,7 +904,11 @@ async fn data_step<S: Server>(
     let index = index.strip_suffix(':').unwrap_or(&index);
     let written = count(s, &[b"ZCARD".as_slice(), index.as_bytes()]).await?;
     let wrote = tally.emitted.iter().sum::<u64>() + tally.heads;
-    if written != wrote || again.fold != tally.fold || again.heads != tally.heads {
+    if written != wrote
+        || again.fold != tally.fold
+        || again.heads != tally.heads
+        || check.digest != digest
+    {
         return Err(refuse(
             Word::Verify,
             format!(
@@ -1020,7 +1071,7 @@ impl<'a> Sink<'a> {
                 DELETED
             };
             return Err(refuse(
-                Word::Unknown,
+                Word::Limit,
                 format!(
                     "IMPORT row {} exceeds the scan reply limit; {suffix}",
                     lossy(physical.as_bytes())
@@ -1128,6 +1179,32 @@ impl<'a> Sink<'a> {
 /// Renews the lease (mode R) on a read-only pass, so a long walk under it never outlives its 30 s.
 async fn renew<S: Server>(s: &mut S, lease: &str) -> Result<(), Refusal> {
     fenced(s, lease, b"R", &[]).await
+}
+
+const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
+
+struct LeaseKeepalive {
+    ops: usize,
+    last: Instant,
+}
+
+impl LeaseKeepalive {
+    fn new() -> Self {
+        Self {
+            ops: 0,
+            last: Instant::now(),
+        }
+    }
+
+    async fn tick<S: Server>(&mut self, s: &mut S, lease: &str) -> Result<(), Refusal> {
+        self.ops += 1;
+        if self.ops >= RENEW_ITEMS || self.last.elapsed() >= LEASE_RENEW_INTERVAL {
+            self.ops = 0;
+            self.last = Instant::now();
+            renew(s, lease).await?;
+        }
+        Ok(())
+    }
 }
 
 /// One fenced call of `MOVE155` in `mode`.
@@ -1474,27 +1551,107 @@ async fn zpage<S: Server>(
         .collect()
 }
 
-/// `HGETALL key` with text field names and raw values: a value is decoded only by a reader that uses it.
-async fn hgetall_raw<S: Server>(s: &mut S, key: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Refusal> {
-    let args: [&[u8]; 2] = [b"HGETALL", key];
-    let items = match s.call(&args).await {
-        Ok(Value::Array(items)) => items,
-        Err(fail) if !fail.text.starts_with("WRONGTYPE") => return Err(store("HGETALL")(fail)),
-        Ok(_) | Err(_) => return Err(unread(key, "it is not a hash")),
-    };
-    let mut out = Vec::with_capacity(items.len() / 2);
-    let mut items = items.into_iter();
-    while let Some(field) = items.next() {
-        let (Value::Data(field), Some(Value::Data(value))) = (field, items.next()) else {
-            return Err(unread(key, "a field is not a string"));
-        };
-        let field = String::from_utf8(field).map_err(|_| unread(key, "a field is not text"))?;
-        out.push((field, value));
+const BATCH_HASH_COUNT: usize = 64;
+
+/// Execute a budget-bounded batch hash script (`BATCH_HASHES` or `BATCH_HKEYS`) returning `{entries, split}`,
+/// consuming prefixes incrementally across budget splits without exceeding the parser's reply budget.
+async fn batch_hash_items<S: Server, T>(
+    s: &mut S,
+    script: &[u8],
+    cmd: &str,
+    keys: &[&[u8]],
+    lease: &str,
+    keepalive: &mut LeaseKeepalive,
+    decode: impl Fn(&[u8], Vec<Value>) -> Result<T, Refusal>,
+) -> Result<Vec<T>, Refusal> {
+    let budget = s.reply_budget().clamp(1, BATCH_BYTES).to_string();
+    let mut out = Vec::with_capacity(keys.len());
+    for chunk in keys.chunks(BATCH_HASH_COUNT) {
+        let mut offset = 0;
+        while offset < chunk.len() {
+            keepalive.tick(s, lease).await?;
+            let rest = &chunk[offset..];
+            let mut args: Vec<&[u8]> = Vec::with_capacity(4 + rest.len());
+            args.push(b"EVAL");
+            args.push(script);
+            args.push(b"0");
+            args.push(budget.as_bytes());
+            args.extend_from_slice(rest);
+            let answer = s.call(&args).await.map_err(command_err(cmd))?;
+            let Value::Array(mut parts) = answer else {
+                return Err(refuse(
+                    Word::Store,
+                    format!("{cmd} batch answered {}", answer.shape()),
+                ));
+            };
+            if parts.len() != 2 {
+                return Err(refuse(
+                    Word::Store,
+                    format!(
+                        "{cmd} batch answered unexpected tuple length {}",
+                        parts.len()
+                    ),
+                ));
+            }
+            let Value::Array(entries) = std::mem::replace(&mut parts[0], Value::Nil) else {
+                return Err(refuse(
+                    Word::Store,
+                    format!("{cmd} batch entries is not an array"),
+                ));
+            };
+            let split = match parts[1] {
+                Value::Int(0) => false,
+                Value::Int(1) => true,
+                _ => {
+                    return Err(refuse(
+                        Word::Store,
+                        format!("{cmd} batch split flag is not 0 or 1"),
+                    ));
+                }
+            };
+            if entries.len() > rest.len() || (!split && entries.len() != rest.len()) {
+                return Err(refuse(
+                    Word::Store,
+                    format!(
+                        "{cmd} batch answered {} for {} keys (split={split})",
+                        entries.len(),
+                        rest.len()
+                    ),
+                ));
+            }
+            if entries.is_empty() && split {
+                return Err(refuse(
+                    Word::Limit,
+                    format!("{cmd} reply exceeds the reply budget"),
+                ));
+            }
+            let processed = entries.len();
+            for (key, entry) in rest.iter().zip(entries) {
+                let Value::Array(mut pair) = entry else {
+                    return Err(refuse(
+                        Word::Store,
+                        format!("{cmd} batch item is not an array"),
+                    ));
+                };
+                if pair.len() != 2 {
+                    return Err(refuse(
+                        Word::Store,
+                        format!("{cmd} batch item has wrong length"),
+                    ));
+                }
+                if !matches!(pair[0], Value::Int(1)) {
+                    return Err(unread(key, "it is not a hash"));
+                }
+                let Value::Array(items) = std::mem::replace(&mut pair[1], Value::Nil) else {
+                    return Err(unread(key, "it is not a hash"));
+                };
+                out.push(decode(key, items)?);
+            }
+            offset += processed;
+        }
     }
     Ok(out)
 }
-
-const BATCH_HASH_COUNT: usize = 64;
 
 /// Batch `TYPE` check for `metering`, returning the Valkey type string for each key.
 async fn batch_types<S: Server>(
@@ -1550,63 +1707,21 @@ async fn batch_types<S: Server>(
     Ok(out)
 }
 
-/// Batch `HGETALL` of raw hash pairs, falling back to single-key `hgetall_raw` if a batch hits
-/// the reply budget or contains a non-hash key.
+/// Batch `HGETALL` of raw hash pairs, bounded inside Lua by `s.reply_budget()`.
 async fn batch_hgetall_raw<S: Server>(
     s: &mut S,
-    keys: &[Vec<u8>],
+    keys: &[&[u8]],
     lease: &str,
+    keepalive: &mut LeaseKeepalive,
 ) -> Result<Vec<Vec<(String, Vec<u8>)>>, Refusal> {
-    let mut out = Vec::with_capacity(keys.len());
-    for (idx, chunk) in keys.chunks(BATCH_HASH_COUNT).enumerate() {
-        if idx > 0 {
-            renew(s, lease).await?;
-        }
-        let mut args: Vec<&[u8]> = Vec::with_capacity(3 + chunk.len());
-        args.push(b"EVAL");
-        args.push(BATCH_HASHES);
-        args.push(b"0");
-        args.extend(chunk.iter().map(Vec::as_slice));
-        let entries = match s.call(&args).await {
-            Ok(Value::Array(entries)) if entries.len() == chunk.len() => entries,
-            Ok(Value::Array(entries)) => {
-                return Err(refuse(
-                    Word::Store,
-                    format!(
-                        "HGETALL batch answered {} for {} keys",
-                        entries.len(),
-                        chunk.len()
-                    ),
-                ));
-            }
-            Ok(other) => {
-                return Err(refuse(
-                    Word::Store,
-                    format!("HGETALL batch answered {}", other.shape()),
-                ));
-            }
-            Err(fail) if fail.limit && chunk.len() > 1 => {
-                for key in chunk {
-                    out.push(hgetall_raw(s, key).await?);
-                }
-                continue;
-            }
-            Err(fail) => return Err(store("HGETALL")(fail)),
-        };
-        for (key, entry) in chunk.iter().zip(entries) {
-            let Value::Array(mut pair) = entry else {
-                return Err(refuse(Word::Store, "HGETALL batch item is not an array"));
-            };
-            if pair.len() != 2 {
-                return Err(refuse(Word::Store, "HGETALL batch item has wrong length"));
-            }
-            let ok = matches!(pair[0], Value::Int(1));
-            if !ok {
-                return Err(unread(key, "it is not a hash"));
-            }
-            let Value::Array(items) = std::mem::replace(&mut pair[1], Value::Nil) else {
-                return Err(unread(key, "it is not a hash"));
-            };
+    batch_hash_items(
+        s,
+        BATCH_HASHES,
+        "HGETALL",
+        keys,
+        lease,
+        keepalive,
+        |key, items| {
             let mut fields = Vec::with_capacity(items.len() / 2);
             let mut iter = items.into_iter();
             while let Some(field) = iter.next() {
@@ -1617,10 +1732,38 @@ async fn batch_hgetall_raw<S: Server>(
                     String::from_utf8(field).map_err(|_| unread(key, "a field is not text"))?;
                 fields.push((field, value));
             }
-            out.push(fields);
-        }
-    }
-    Ok(out)
+            Ok(fields)
+        },
+    )
+    .await
+}
+
+/// Batch `HKEYS` of hash field names, bounded inside Lua by `s.reply_budget()`.
+async fn batch_hkeys_raw<S: Server>(
+    s: &mut S,
+    keys: &[&[u8]],
+    lease: &str,
+    keepalive: &mut LeaseKeepalive,
+) -> Result<Vec<Vec<Vec<u8>>>, Refusal> {
+    batch_hash_items(
+        s,
+        BATCH_HKEYS,
+        "HKEYS",
+        keys,
+        lease,
+        keepalive,
+        |key, items| {
+            let mut fields = Vec::with_capacity(items.len());
+            for item in items {
+                let Value::Data(field) = item else {
+                    return Err(unread(key, "a field is not a string"));
+                };
+                fields.push(field);
+            }
+            Ok(fields)
+        },
+    )
+    .await
 }
 
 /// Validate a nonnegative cardinality; EXISTS cannot exceed its supplied key count.
@@ -2008,54 +2151,57 @@ async fn usage<S: Server>(
     head(s, sink, t, &USAGE).await?;
     let base = [root, b"usage:".as_slice()].concat();
     let names = scan_all(s, sink.lease, &[base.as_slice(), b"*".as_slice()].concat()).await?;
-    let name_list: Vec<Vec<u8>> = names.iter().cloned().collect();
-    let all_fields = batch_hgetall_raw(s, &name_list, sink.lease).await?;
-    for (name, fields) in name_list.iter().zip(all_fields) {
-        let (bucket, window) = text(&name[base.len()..], name)?
-            .rsplit_once(':')
-            .and_then(|(b, w)| Some((b, i64::try_from(w.parse::<u64>().ok()?).ok()?)))
-            .ok_or_else(|| unread(name, "it is not usage:<bucket>:<window>"))?;
-        let mut requests: Option<Vec<Cell<'_>>> = None;
-        let mut models = BTreeMap::<&str, Vec<Cell<'_>>>::new();
-        for (field, value) in &fields {
-            // Only a counter 1.5.5 reads must be an integer: an ignored field is never parsed.
-            let v = || {
-                std::str::from_utf8(value)
-                    .ok()
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .map(Cell::Int)
-                    .ok_or_else(|| unread(name, "a value is not an integer"))
-            };
-            // An empty model would share the head row's key: `m::<tier>` is a field 1.5.5 never wrote.
-            let model = field
-                .strip_prefix("m:")
-                .and_then(|r| r.rsplit_once(':'))
-                .filter(|(m, _)| !m.is_empty());
-            match (field.as_str(), model) {
-                ("requests", _) => {
-                    let v = v()?;
-                    requests.get_or_insert_with(|| usage_row(window, bucket, ""))[USAGE_REQUESTS] =
-                        v;
-                }
-                ("billable_requests", _) => {
-                    let v = v()?;
-                    requests.get_or_insert_with(|| usage_row(window, bucket, ""))
-                        [USAGE_BILLABLE_REQUESTS] = v;
-                }
-                (_, Some((model, tier))) => {
-                    let row = models
-                        .entry(model)
-                        .or_insert_with(|| usage_row(window, bucket, model));
-                    match USAGE_TIERS.iter().find(|(named, _)| *named == tier) {
-                        Some((_, at)) => row[*at] = v()?,
-                        None => t.ignored += 1,
+    let name_refs: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+    let mut keepalive = LeaseKeepalive::new();
+    for chunk in name_refs.chunks(BATCH_HASH_COUNT) {
+        let all_fields = batch_hgetall_raw(s, chunk, sink.lease, &mut keepalive).await?;
+        for (name, fields) in chunk.iter().zip(all_fields) {
+            let (bucket, window) = text(&name[base.len()..], name)?
+                .rsplit_once(':')
+                .and_then(|(b, w)| Some((b, i64::try_from(w.parse::<u64>().ok()?).ok()?)))
+                .ok_or_else(|| unread(name, "it is not usage:<bucket>:<window>"))?;
+            let mut requests: Option<Vec<Cell<'_>>> = None;
+            let mut models = BTreeMap::<&str, Vec<Cell<'_>>>::new();
+            for (field, value) in &fields {
+                // Only a counter 1.5.5 reads must be an integer: an ignored field is never parsed.
+                let v = || {
+                    std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .map(Cell::Int)
+                        .ok_or_else(|| unread(name, "a value is not an integer"))
+                };
+                // An empty model would share the head row's key: `m::<tier>` is a field 1.5.5 never wrote.
+                let model = field
+                    .strip_prefix("m:")
+                    .and_then(|r| r.rsplit_once(':'))
+                    .filter(|(m, _)| !m.is_empty());
+                match (field.as_str(), model) {
+                    ("requests", _) => {
+                        let v = v()?;
+                        requests.get_or_insert_with(|| usage_row(window, bucket, ""))
+                            [USAGE_REQUESTS] = v;
                     }
+                    ("billable_requests", _) => {
+                        let v = v()?;
+                        requests.get_or_insert_with(|| usage_row(window, bucket, ""))
+                            [USAGE_BILLABLE_REQUESTS] = v;
+                    }
+                    (_, Some((model, tier))) => {
+                        let row = models
+                            .entry(model)
+                            .or_insert_with(|| usage_row(window, bucket, model));
+                        match USAGE_TIERS.iter().find(|(named, _)| *named == tier) {
+                            Some((_, at)) => row[*at] = v()?,
+                            None => t.ignored += 1,
+                        }
+                    }
+                    _ => t.ignored += 1,
                 }
-                _ => t.ignored += 1,
             }
-        }
-        for row in requests.iter().chain(models.values()) {
-            legacy_row(s, sink, t, &USAGE, row).await?;
+            for row in requests.iter().chain(models.values()) {
+                legacy_row(s, sink, t, &USAGE, row).await?;
+            }
         }
     }
     Ok(())
@@ -2096,7 +2242,9 @@ async fn metering<S: Server>(
         }
     }
     let mut unread_rows: BTreeSet<&[u8]> = rows.into_iter().map(Vec::as_slice).collect();
+    let mut keepalive = LeaseKeepalive::new();
     for set in sets {
+        keepalive.tick(s, sink.lease).await?;
         let bucket = text(&set[base.len()..], set)?;
         let members = cursor_all(
             s,
@@ -2115,38 +2263,41 @@ async fn metering<S: Server>(
             unread_rows.remove(at.as_slice());
             row_keys.push(at);
         }
-        let raw_rows = batch_hgetall_raw(s, &row_keys, sink.lease).await?;
-        for (at, raw_fields) in row_keys.iter().zip(raw_rows) {
-            let mut fields = Vec::with_capacity(raw_fields.len());
-            for (f, val) in raw_fields {
-                let v = String::from_utf8(val).map_err(|_| unread(at, "a field is not text"))?;
-                fields.push((f, v));
-            }
-            if fields.is_empty() {
-                t.ignored += 1;
-                continue;
-            }
-            let mut row = vec![Cell::Text(bucket)];
-            row.resize(METERING_TEXT, Cell::Text(""));
-            row.resize(METERING.names.len(), Cell::Int(0));
-            for (field, value) in &fields {
-                match METERING
-                    .names
-                    .iter()
-                    .position(|name| *name == field.as_str())
-                {
-                    // The bucket is the set's; a hash field of that name, or of no column, is not read.
-                    Some(0) | None => t.ignored += 1,
-                    Some(i) if i < METERING_TEXT => row[i] = Cell::Text(value),
-                    Some(i) => {
-                        let v = value
-                            .parse::<i64>()
-                            .map_err(|_| unread(at, "a counter is not an integer"))?;
-                        row[i] = Cell::Int(v);
+        let key_refs: Vec<&[u8]> = row_keys.iter().map(Vec::as_slice).collect();
+        for key_chunk in key_refs.chunks(BATCH_HASH_COUNT) {
+            let raw_rows = batch_hgetall_raw(s, key_chunk, sink.lease, &mut keepalive).await?;
+            for (at, raw_fields) in key_chunk.iter().zip(&raw_rows) {
+                if raw_fields.is_empty() {
+                    t.ignored += 1;
+                    continue;
+                }
+                let mut row = vec![Cell::Text(bucket)];
+                row.resize(METERING_TEXT, Cell::Text(""));
+                row.resize(METERING.names.len(), Cell::Int(0));
+                for (field, raw_val) in raw_fields {
+                    match METERING
+                        .names
+                        .iter()
+                        .position(|name| *name == field.as_str())
+                    {
+                        // The bucket is the set's; a hash field of that name, or of no column, is not read.
+                        Some(0) | None => t.ignored += 1,
+                        Some(i) => {
+                            let value = std::str::from_utf8(raw_val)
+                                .map_err(|_| unread(at, "a field is not text"))?;
+                            if i < METERING_TEXT {
+                                row[i] = Cell::Text(value);
+                            } else {
+                                let v = value
+                                    .parse::<i64>()
+                                    .map_err(|_| unread(at, "a counter is not an integer"))?;
+                                row[i] = Cell::Int(v);
+                            }
+                        }
                     }
                 }
+                legacy_row(s, sink, t, &METERING, &row).await?;
             }
-            legacy_row(s, sink, t, &METERING, &row).await?;
         }
     }
     t.ignored += unread_rows.len() as u64;
@@ -2198,31 +2349,28 @@ async fn source_rows<S: Server>(s: &mut S, lease: &str) -> Result<[u64; TAGS], R
         count(s, &[b"EXISTS".as_slice(), b"busbar155:revision".as_slice()]).await?;
     n[usize::from(table::DENY)] =
         count(s, &[b"SCARD".as_slice(), b"busbar155:denylist".as_slice()]).await?;
-    for (at, name) in scan_all(s, lease, b"busbar155:usage:*")
-        .await?
-        .iter()
-        .enumerate()
-    {
-        if at > 0 && at.is_multiple_of(RENEW_ITEMS) {
+    let usage_names = scan_all(s, lease, b"busbar155:usage:*").await?;
+    let usage_refs: Vec<&[u8]> = usage_names.iter().map(Vec::as_slice).collect();
+    let mut keepalive = LeaseKeepalive::new();
+    for (idx, chunk) in usage_refs.chunks(BATCH_HASH_COUNT).enumerate() {
+        if idx > 0 {
             renew(s, lease).await?;
         }
-        let args: [&[u8]; 2] = [b"HKEYS", name];
-        let Value::Array(fields) = s.call(&args).await.map_err(store("HKEYS"))? else {
-            return Err(unread(name, "it is not a hash"));
-        };
-        let mut head = 0;
-        let mut models = BTreeSet::new();
-        for field in &fields {
-            let Value::Data(field) = field else { continue };
-            if field.as_slice() == b"requests" || field.as_slice() == b"billable_requests" {
-                head = 1;
-            } else if let Some(rest) = field.strip_prefix(b"m:") {
-                if let Some(at) = rest.iter().rposition(|b| *b == b':').filter(|at| *at > 0) {
-                    models.insert(&rest[..at]);
+        let field_lists = batch_hkeys_raw(s, chunk, lease, &mut keepalive).await?;
+        for fields in field_lists {
+            let mut head = 0;
+            let mut models = BTreeSet::new();
+            for field in &fields {
+                if field.as_slice() == b"requests" || field.as_slice() == b"billable_requests" {
+                    head = 1;
+                } else if let Some(rest) = field.strip_prefix(b"m:") {
+                    if let Some(at) = rest.iter().rposition(|b| *b == b':').filter(|at| *at > 0) {
+                        models.insert(&rest[..at]);
+                    }
                 }
             }
+            n[row] += head + models.len() as u64;
         }
-        n[row] += head + models.len() as u64;
     }
     let names = scan_all(s, lease, b"busbar155:metering:*").await?;
     let name_refs: Vec<_> = names.iter().collect();
@@ -2574,43 +2722,63 @@ pub(crate) async fn preflight<S: Server>(s: &mut S, lease: &str) -> Result<Tally
     }
     let mut t = Tally::default();
     let mut start = 0;
-    // One GET per root tried: the lease is renewed every RENEW_ITEMS of them, as the conversion's walks do.
-    let mut reads = 0_usize;
     loop {
         let members = zpage(s, lease, &set, start).await?;
+        let mut live_members = Vec::with_capacity(members.len());
         for member in &members {
             // A member that is no pointer is ignored, as the conversion and the source count have it.
             if pointer(member).is_none() {
                 t.ignored += 1;
-                continue;
+            } else {
+                live_members.push(member.as_slice());
             }
-            let mut seen = None;
-            for root in roots {
-                reads += 1;
-                if reads.is_multiple_of(RENEW_ITEMS) {
-                    renew(s, lease).await?;
-                }
-                let key = [root, b"cred:".as_slice(), member.as_slice()].concat();
-                // A wrong type is the data's defect, refused naming its key as `get` does; never an outage.
-                let read = match s.peek(&key, form).await {
-                    Ok(read) => read,
-                    Err(fail) if fail.text.starts_with("WRONGTYPE") => {
-                        return Err(unread(&key, "it is not a string key"));
-                    }
-                    Err(fail) => return Err(store("GET")(fail)),
-                };
-                if let Some(read) = read {
-                    seen = Some((read, key));
-                    break;
-                }
+        }
+        let saved_keys: Vec<Vec<u8>> = live_members
+            .iter()
+            .map(|m| [SAVED, b"cred:".as_slice(), *m].concat())
+            .collect();
+        let saved_vals = if saved_keys.is_empty() {
+            Vec::new()
+        } else {
+            get_all(s, lease, &saved_keys).await?
+        };
+        let mut missing_idx = Vec::new();
+        let mut live_keys = Vec::new();
+        for (idx, (member, val)) in live_members.iter().zip(&saved_vals).enumerate() {
+            if val.is_none() {
+                missing_idx.push(idx);
+                live_keys.push([LIVE, b"cred:".as_slice(), *member].concat());
             }
-            match seen {
+        }
+        let live_vals = if live_keys.is_empty() {
+            Vec::new()
+        } else {
+            get_all(s, lease, &live_keys).await?
+        };
+        let mut results: Vec<Option<(SecureVec, Vec<u8>)>> = saved_vals
+            .into_iter()
+            .zip(saved_keys)
+            .map(|(v, k)| v.map(|bytes| (bytes, k)))
+            .collect();
+        for ((idx, val), key) in missing_idx.into_iter().zip(live_vals).zip(live_keys) {
+            if let Some(bytes) = val {
+                results[idx] = Some((bytes, key));
+            }
+        }
+        for entry in results {
+            match entry {
                 None => t.ignored += 1,
-                Some((Form::Malformed, key)) => {
-                    return Err(unread(&key, "its JSON does not read"));
+                Some((bytes, key)) => {
+                    let parsed = form(bytes.as_slice());
+                    drop(bytes);
+                    match parsed {
+                        Form::Malformed => {
+                            return Err(unread(&key, "its JSON does not read"));
+                        }
+                        Form::Recoverable => t.recoverable += 1,
+                        Form::Other => {}
+                    }
                 }
-                Some((Form::Recoverable, _)) => t.recoverable += 1,
-                Some((Form::Other, _)) => {}
             }
         }
         if members.len() < PAGE {
@@ -2645,7 +2813,7 @@ pub(crate) async fn foreign<S: Server>(s: &mut S, prefix: &[u8]) -> Result<bool,
                     format!("foreign scan answered {}", other.shape()),
                 ));
             }
-            Err(fail) => return Err(store("SCAN")(fail)),
+            Err(fail) => return Err(command_err("SCAN")(fail)),
         };
         let mut iter = items.into_iter();
         let (Some(Value::Data(next_cursor)), Some(Value::Int(found)), Some(Value::Int(pages))) =
