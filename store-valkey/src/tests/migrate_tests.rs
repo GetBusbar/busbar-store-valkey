@@ -233,6 +233,14 @@ impl Fake {
         self.kill = None;
         self.keys.remove(LOCK);
     }
+    /// Interrupt after the first IMPORT page, independent of how often the preflight renews the lease.
+    fn interrupt_after_import(&mut self) {
+        self.hook = Some(|f| f.dead = true);
+        block(run(self, &plan(true), &mut admits)).expect_err("interrupted during import");
+        assert!(self.dead, "the first IMPORT page was written");
+        self.reboot();
+        assert_eq!(block(detect(self)), Ok(Arm::Redo));
+    }
     fn matches(pattern: &[u8], key: &[u8]) -> bool {
         if pattern == b"busbar:[^v]*" {
             return key.len() > 7 && key.starts_with(b"busbar:") && key[7] != b'v';
@@ -391,6 +399,37 @@ impl Fake {
                         .insert(args[1].to_vec(), Item::Str(args[2].to_vec()));
                     ok()
                 }
+            }
+            ("EVAL", _) if args[1] == BATCH_GET => {
+                let n: usize = up[2].parse().unwrap();
+                let budget: usize = up[3 + n].parse().unwrap();
+                let (mut out, mut held) = (Vec::new(), 0);
+                for (i, key) in args[3..3 + n].iter().enumerate() {
+                    match self.keys.get(*key) {
+                        None => out.push(Value::Nil),
+                        Some(Item::Str(v)) => {
+                            if i > 0 && held + v.len() > budget {
+                                break;
+                            }
+                            held += v.len();
+                            out.push(Value::Data(v.clone()));
+                        }
+                        Some(_) => return Ok(count(i + 1)),
+                    }
+                }
+                Value::Array(out)
+            }
+            ("EVAL", _) if args[1] == VERIFY => {
+                let n: usize = up[2].parse().unwrap();
+                let (rows, values) = args[3..].split_at(n);
+                let bad = rows.iter().zip(values).position(|(key, value)| {
+                    let held = self.keys.get(*key) == Some(&Item::Str(value.to_vec()));
+                    let member = indexed(key).is_some_and(|(index, member)| {
+                        matches!(self.keys.get(&index), Some(Item::Zset(m)) if m.contains(&member))
+                    });
+                    !(held && member)
+                });
+                count(bad.map_or(0, |at| at + 1))
             }
             ("EVAL", _) if args[1] == RELEASE => {
                 if self.keys.get(args[3]) == Some(&Item::Str(args[4].to_vec())) {
@@ -645,6 +684,15 @@ fn assert_nothing_written(fake: &Fake) {
     }
 }
 
+/// Batched preflight reads may renew the lease, but must never change the data.
+fn assert_no_fenced_writes(fake: &Fake) {
+    for call in fake.sent("EVAL") {
+        if call[1] == MOVE155 {
+            assert_eq!(call[5].as_slice(), b"R", "only lease renewal is allowed");
+        }
+    }
+}
+
 /// One unfit server: how it is made unfit, the word its refusal carries and its text.
 type UnfitCase = (fn(&mut Fake), Word, &'static str);
 
@@ -826,7 +874,7 @@ fn rg2_no_recoverable_row_never_asks_the_gate_and_an_unreadable_row_writes_nothi
         "{refusal:?}"
     );
     assert_eq!(fake.keys, before, "the lease came and went; nothing else");
-    assert_eq!(fake.fenced, 0, "no fenced write");
+    assert_no_fenced_writes(&fake);
 }
 
 /// (19, 22, 34) A full migration: every core-kind R0 row is what 1.5.5's own read returns and every
@@ -1086,10 +1134,7 @@ fn a_kill_at_each_step_boundary_converges_on_the_next_boot() {
 #[test]
 fn rg4_the_redo_arm_refused_by_the_gate_is_unchanged_and_resumes_once_admitted() {
     let mut fake = Fake::fixture();
-    fake.kill = Some((3, true));
-    let _ = block(run(&mut fake, &plan(true), &mut admits));
-    fake.reboot();
-    assert_eq!(block(detect(&mut fake)), Ok(Arm::Redo));
+    fake.interrupt_after_import();
     let interrupted = fake.keys.clone();
 
     let mut unfit = fake.clone();
@@ -1399,7 +1444,7 @@ fn legacy_unsigned_fields_refuse_overflow_before_poison_and_preserve_the_boundar
                     assert!(refusal.text.contains(key), "{refusal:?}");
                     assert!(refusal.text.contains(field), "{refusal:?}");
                     assert_eq!(fake.keys, before, "{family}.{field}: refused before poison");
-                    assert_eq!(fake.fenced, 0);
+                    assert_no_fenced_writes(&fake);
                 } else {
                     result.expect("i64::MAX is representable");
                     let value = match family {
@@ -1678,7 +1723,9 @@ fn a_peer_finishing_the_upgrade_during_the_live_writer_check_binds_current() {
 /// escape or a line break is reported with the control characters spelled out, never raw.
 #[test]
 fn server_chosen_text_is_escaped_before_it_is_reported() {
-    let list = format!("id={OWN} name=busbar-1.6 flags=N db=0\nid=12 addr=10.0.0.5:1 name=\u{1b}[2J flags=N db=0\n");
+    let list = format!(
+        "id={OWN} name=busbar-1.6 flags=N db=0\nid=12 addr=10.0.0.5:1 name=\u{1b}[2J flags=N db=0\n"
+    );
     let found = others(list.as_bytes(), 0, OWN);
     assert_eq!(found, ["id=12 addr=10.0.0.5:1 name=\\u{1b}[2J"]);
     assert_eq!(
@@ -2186,10 +2233,7 @@ fn oversized_denylist_row_is_refused_in_preflight_and_redo_for_sdk_and_resp_scan
     // Redo arm skips Mode::Discard preflight and writes directly in Mode::Write: Sink::row must
     // still refuse the oversized row before publishing the native marker and purge IMPORT rows.
     let mut redo = Fake::fixture();
-    redo.kill = Some((3, true));
-    let _ = block(run(&mut redo, &plan(true), &mut admits));
-    redo.reboot();
-    assert_eq!(block(detect(&mut redo)), Ok(Arm::Redo));
+    redo.interrupt_after_import();
     if let Some(Item::Set(members)) = redo.keys.get_mut(b"busbar155:denylist".as_slice()) {
         members.insert(s(sub));
     } else {
@@ -2421,10 +2465,7 @@ fn the_redo_preflight_ignores_a_credential_member_that_is_no_pointer() {
     assert_eq!(arm, Arm::Migrate);
 
     let mut fake = fixture_with_a_member_that_is_no_pointer();
-    fake.kill = Some((3, true));
-    let _ = block(run(&mut fake, &plan(true), &mut admits));
-    fake.reboot();
-    assert_eq!(block(detect(&mut fake)), Ok(Arm::Redo));
+    fake.interrupt_after_import();
     let mut asked = Vec::new();
     let (arm, _) = block(run(&mut fake, &plan(true), &mut |n| {
         asked.push(n);

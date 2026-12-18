@@ -357,6 +357,9 @@ struct Frame {
     elements: u64,
     /// The most bytes the reply may hold.
     max_bytes: usize,
+    /// Element headers looked at, over every call (tests prove a resumed walk never starts again).
+    #[cfg(test)]
+    steps: u64,
 }
 
 impl Frame {
@@ -372,6 +375,8 @@ impl Frame {
             searched: 0,
             elements: 0,
             max_bytes: max_bytes.unwrap_or(MAX_REPLY_BYTES),
+            #[cfg(test)]
+            steps: 0,
         }
     }
 
@@ -390,6 +395,10 @@ impl Frame {
             let Some(&tag) = buf.get(self.at) else {
                 return Ok(None);
             };
+            #[cfg(test)]
+            {
+                self.steps += 1;
+            }
             if self.at >= self.max_bytes {
                 return Err(RedisError::limit("reply exceeds the byte limit"));
             }

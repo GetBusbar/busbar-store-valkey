@@ -1,4 +1,4 @@
--- KEYS[1] metadata; ARGV[1] proposed exact metadata.
+-- KEYS[1] metadata; ARGV[1] proposed exact metadata; ARGV[2] the generation namespace hex (its records are checked).
 -- Answers {'metadata', marker} when this script itself checked the whole keyspace (a fresh one it initialized, a
 -- format-1 dataset it indexed), {'bound', marker} when it only read the marker, {'refused'} otherwise.
 -- The store's own upgrade (src/migrate.rs) has already run: a 1.5.5 keyspace is converted and the marker written,
@@ -8,6 +8,7 @@
 -- every tombstone removed, every present record indexed, then the marker rewritten. A crash before the step
 -- leaves format 1 and the next open redoes it; after it, the marker names format 2 and nothing is redone. A node
 -- still running format 1 is fenced: every script it sends binds to the old marker bytes and is refused.
+local gen_ns=ARGV[2]
 local function hex(s)
     return (string.gsub(s,'.',function(c) return string.format('%02x',string.byte(c)) end))
 end
@@ -53,10 +54,19 @@ if existing then
         -- The migration lease is a store key too: a peer booting beside this one holds it briefly.
         if k~=KEYS[1] and k~='busbar:migrate:lock' and not stub and family~=prefix..'r:' and family~=prefix..'i:'
             and family~=prefix..'s:' and family~=prefix..'o:' then return {'refused'} end
-        -- Every record is checked before the first write: a script that errors keeps what it already wrote.
-        if family==prefix..'r:' and (redis.call('TYPE',k).ok~='string'
-            or not string.match(string.sub(k,#prefix+3),'^'..string.rep('[0-9a-f]',32)..':[0-9a-f]*$')) then
-            error('V4_CORRUPT')
+        -- Every record is checked before the first write: a script that errors keeps what it already wrote. Its key
+        -- is whole bytes of hex (as scan.lua reads it), its value a tombstone or tagged present, a generation 9 bytes.
+        if family==prefix..'r:' then
+            local name=string.sub(k,#prefix+3)
+            if redis.call('TYPE',k).ok~='string'
+                or not string.match(name,'^'..string.rep('[0-9a-f]',32)..':[0-9a-f]*$') or (#name-33)%2~=0 then
+                error('V4_CORRUPT')
+            end
+            local v=redis.call('GET',k)
+            if v~=string.char(0) then
+                if string.byte(v,1)~=1 then error('V4_CORRUPT') end
+                if string.sub(name,1,32)==gen_ns and (#v~=9 or string.sub(v,2)==zero) then error('V4_CORRUPT') end
+            end
         end
     end
     for _,k in ipairs(all) do

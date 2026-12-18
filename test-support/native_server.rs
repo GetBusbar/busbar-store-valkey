@@ -50,18 +50,6 @@ impl Server {
         );
         self.process.child.kill().unwrap();
         self.process.child.wait().unwrap();
-        self.process.child = process::spawn(
-            &self.process.path,
-            self.process.port,
-            &self.socket,
-            self.durable,
-        )
-        .expect("restarted Valkey server");
-        self.conn = process::ready(&self.socket).unwrap_or_else(|e| {
-            panic!(
-                "durable Valkey did not restart on {}: {e}",
-                self.process.path.display()
-            )
-        });
+        self.conn = self.process.respawn(&self.socket, self.durable);
     }
 }

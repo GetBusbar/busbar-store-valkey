@@ -146,7 +146,7 @@ Internally, the crates are `busbar-store-valkey` and `busbar-store-valkey-plugin
 
 ### Versioning
 
-This plugin is versioned independently of Busbar. Plugin v1.6.0 uses the Busbar 1.6.0 record contract and builds against the Busbar 1.6.0 plugin SDK (`busbar-plugin-sdk`). In production, pin both the plugin version and the Busbar version explicitly; do not assume they change together.
+This plugin is versioned independently of Busbar. Plugin v1.6.0 uses the Busbar 1.6.0 record contract and builds against the Busbar plugin SDK `busbar-plugin-sdk` `=1.6.0-rc.2` (git tag `engine-green`, locked in `Cargo.lock` at commit `407f4613352ef2960984e4876fde31ce5a633e15`), not a final 1.6.0 SDK release. In production, pin both the plugin version and the Busbar version explicitly; do not assume they change together.
 
 ## Building & Testing
 

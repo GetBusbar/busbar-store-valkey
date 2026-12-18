@@ -20,12 +20,14 @@ use std::pin::Pin;
 pub(crate) type Reply<'a, T> = Pin<Box<dyn Future<Output = Result<T, Fail>> + Send + 'a>>;
 
 /// A command the server did not answer: its text, whether it was a capability denial (`NOPERM`, an
-/// unknown command), and whether it was the store's own refusal (`RedisError::refused`), whose text
-/// reaches the caller as written.
+/// unknown command), whether it was the store's own refusal (`RedisError::refused`), whose text
+/// reaches the caller as written, and whether it hit a fixed bound.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Fail {
     pub(crate) denied: bool,
     pub(crate) refused: bool,
+    /// A reply over a byte or element limit, or a failed allocation: the same on every retry.
+    pub(crate) limit: bool,
     pub(crate) text: String,
 }
 
@@ -34,6 +36,7 @@ impl From<RedisError> for Fail {
         Self {
             denied: e.is_capability_denial(),
             refused: e.is_refusal(),
+            limit: e.is_limit() || e.is_allocation(),
             text: e.to_string(),
         }
     }

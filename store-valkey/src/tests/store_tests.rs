@@ -587,18 +587,19 @@ fn a_dataset_in_service_is_walked_for_foreign_keys_a_page_at_a_time() {
 
 #[test]
 fn a_full_set_of_known_connections_forgets_one_only_to_admit_a_new_one() {
-    let mut known: BTreeSet<u64> = (0..KNOWN_CONNECTIONS as u64).collect();
+    let new_id = KNOWN_CONNECTIONS as u64;
+    let mut known: BTreeSet<u64> = (0..new_id).collect();
     // An op on a connection already known ends clean: nothing is forgotten.
     remember(&mut known, 5, true);
     assert_eq!(known.len(), KNOWN_CONNECTIONS);
     assert!(known.contains(&0), "connection 0 is still set up");
-    // A new connection takes the oldest one's place.
-    remember(&mut known, 1000, true);
+    // A new connection takes the lowest id's place.
+    remember(&mut known, new_id, true);
     assert_eq!(known.len(), KNOWN_CONNECTIONS);
-    assert!(known.contains(&1000) && !known.contains(&0));
+    assert!(known.contains(&new_id) && !known.contains(&0));
     // One that did not end clean is forgotten.
-    remember(&mut known, 1000, false);
-    assert!(!known.contains(&1000));
+    remember(&mut known, new_id, false);
+    assert!(!known.contains(&new_id));
 }
 
 #[test]
@@ -1057,6 +1058,93 @@ fn a_range_delete_touches_only_the_keys_it_matches() {
     );
 }
 
+/// V-RANGE: index members under the range's prefix but longer than its width are skipped a group at a time (a
+/// small page after each skip), not walked one by one: with 1,000 pages of longer keys under 8 matched ones, the
+/// index reads stay bounded by the matched keys. Every longer key is kept.
+#[test]
+fn a_range_delete_skips_longer_keys_under_its_prefix() {
+    let mut live = live();
+    let hits: Vec<Vec<u8>> = (0..8).map(|i| format!("m{i:04}").into_bytes()).collect();
+    let mut seed = Cand::new(0, 1);
+    for k in &hits {
+        seed = seed.put(NS, k, b"v");
+    }
+    assert_eq!(live.commit(&seed).code, wire::COMMIT_APPLIED);
+    // 500 longer keys extend each matched key: they sort right after it, inside the range's prefix.
+    let longer: Vec<Vec<u8>> = hits
+        .iter()
+        .flat_map(|k| (0..500).map(move |j| [k.as_slice(), format!("x{j:03}").as_bytes()].concat()))
+        .collect();
+    let mut seq = 1;
+    for page in longer.chunks(500) {
+        seq += 1;
+        let mut cand = Cand::new(0, seq);
+        for k in page {
+            cand = cand.put(NS, k, b"v");
+        }
+        assert_eq!(live.commit(&cand).code, wire::COMMIT_APPLIED);
+    }
+    // A page of 4 members: the old walk would read ~1,000 pages here.
+    let shipped = "local RANGE_PAGE,RANGE_KEYS=1024,1000000";
+    let paged = Script {
+        body: Box::leak(
+            EVAL_COMMIT
+                .body
+                .replace(shipped, "local RANGE_PAGE,RANGE_KEYS=4,1000000")
+                .into_boxed_str(),
+        ),
+        sha: Mutex::new(None),
+    };
+    let mut ranged = Cand::new(0, seq + 1);
+    ranged.mutations.push((NS, M::Range(b"m", 5)));
+    let bytes = ranged.encode();
+    let fp: [u8; 32] = crate::test_sha256::digest(bytes.as_bytes());
+    let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
+    let _: () = redis::cmd("CONFIG")
+        .arg("RESETSTAT")
+        .query(&mut live.server.conn)
+        .unwrap();
+    let answer = live.try_run(&paged, &mut args).unwrap();
+    assert_eq!(answer[0], b"applied");
+    let profile = data_commands(&mut live);
+    let reads = profile.get("zrangebylex").copied().unwrap_or(0);
+    assert!(
+        reads <= 2 * hits.len() as u64 + 2,
+        "one skip per longer group: {profile:?}"
+    );
+    for k in &hits {
+        assert_eq!(live.raw(NS, k), None, "every matched key is deleted");
+    }
+    for k in &longer {
+        assert!(live.raw(NS, k).is_some(), "a longer key is kept");
+    }
+}
+
+/// An overwrite of a present record whose index member went missing indexes it again, so scans (and indexed
+/// range deletes) find it instead of serving it to point reads alone.
+#[test]
+fn an_overwrite_restores_a_missing_index_member() {
+    let mut live = live();
+    let put = Cand::new(0, 1).put(NS, b"ka", b"one");
+    assert_eq!(live.commit(&put).code, wire::COMMIT_APPLIED);
+    let index = format!("{}i:{}", Prefix(DATASET), Hex(&NS));
+    let _: () = redis::cmd("ZREM")
+        .arg(&index)
+        .arg(Hex(b"ka").to_string())
+        .query(&mut live.server.conn)
+        .unwrap();
+    let again = Cand::new(0, 2).put(NS, b"ka", b"two");
+    assert_eq!(live.commit(&again).code, wire::COMMIT_APPLIED);
+    let member: Option<f64> = redis::cmd("ZSCORE")
+        .arg(&index)
+        .arg(Hex(b"ka").to_string())
+        .query(&mut live.server.conn)
+        .unwrap();
+    assert_eq!(member, Some(0.0));
+    let (_, rows, _) = page(&live.scan(&scan_request(NS, b"", None, 10, None, false)));
+    assert_eq!(rows, vec![(b"ka".to_vec(), b"two".to_vec())]);
+}
+
 /// V-RANGE: a decided delete removes the key itself, and its index entry. No tombstone, no per-key residue,
 /// whether the key went by a plain delete or by a range delete.
 #[test]
@@ -1203,12 +1291,13 @@ fn a_dataset_without_the_index_is_indexed_once_at_open() {
     assert_eq!((live.raw(NS, b"ka"), live.raw(NS, b"kc")), (None, None));
 }
 
-/// The format-1 upgrade checks every record before its first write: a malformed record name or a record of
-/// another type is corruption, refused with the keyspace exactly as it was (a script that errors keeps what it
-/// wrote, so no index is deleted and no tombstone removed first).
+/// The format-1 upgrade checks every record before its first write: a malformed record name (odd-length hex
+/// included), a record of another type, a value neither a tombstone nor tagged present, or a generation record
+/// that is not 9 bytes is corruption, refused with the keyspace exactly as it was (a script that errors keeps
+/// what it wrote, so no index is deleted and no tombstone removed first).
 #[test]
 fn a_format_1_dataset_with_a_malformed_record_is_refused_untouched() {
-    for bad in ["zz", "wrongtype"] {
+    for bad in ["zz", "wrongtype", "odd", "tag", "generation"] {
         let server = Server::start();
         let mut live = Live {
             store: store(server.port, 64 << 20),
@@ -1240,6 +1329,20 @@ fn a_format_1_dataset_with_a_malformed_record_is_refused_untouched() {
             .unwrap();
         if bad == "zz" {
             set(conn, format!("{base}r:zz"), b"\x01x");
+        } else if bad == "odd" {
+            set(conn, format!("{base}r:{}:abc", Hex(&NS)), b"\x01x");
+        } else if bad == "tag" {
+            set(
+                conn,
+                format!("{base}r:{}:{}", Hex(&NS), Hex(b"kt")),
+                b"\x02x",
+            );
+        } else if bad == "generation" {
+            set(
+                conn,
+                format!("{base}r:{}:{}", Hex(&wire::GENERATION_NS), Hex(&NS)),
+                b"\x01four",
+            );
         } else {
             redis::cmd("RPUSH")
                 .arg(format!("{base}r:{}:{}", Hex(&NS), Hex(b"kz")))
@@ -1255,6 +1358,7 @@ fn a_format_1_dataset_with_a_malformed_record_is_refused_untouched() {
         let before = dump(conn);
         let mut args = Args::new();
         args.bulk(&live.store.marker);
+        args.bulk_hex(&wire::GENERATION_NS);
         let err = live.try_run(&EVAL_CONNECT, &mut args).unwrap_err();
         assert!(err.mentions("V4_CORRUPT"), "{bad}: {err}");
         assert_eq!(
@@ -2130,6 +2234,102 @@ fn move155_acl_preflight_denial_is_a_capability_denial() {
     }
 }
 
+/// MOVE155's stub preflight: the poison (P) checks each stub's RENAME to its saved name, and the fresh path (F)
+/// each stub's SET, before any stub changes. A denied RENAME (by command, or by a key pattern that grants
+/// `busbar:*` but not `busbar155:*`) or a denied stub SET is a capability denial and leaves every stub unchanged.
+#[test]
+fn move155_stub_acl_preflight_denials_leave_every_stub_unchanged() {
+    let cases: [(&[&str], &str, &str); 3] = [
+        (&["-rename"], "P", "NOPERM migration stub RENAME denied"),
+        (
+            &["resetkeys", "~busbar:*", "%R~*"],
+            "P",
+            "NOPERM migration stub RENAME denied",
+        ),
+        (
+            &["resetkeys", "~busbar:v4:*", "~busbar:migrate:*", "%R~*"],
+            "F",
+            "NOPERM migration stub SET denied",
+        ),
+    ];
+    for (deny, mode, text) in cases {
+        let mut server = Server::start();
+        let token = "acl-stub-lease";
+        let set = |conn: &mut redis::Connection, key: &[u8], value: &str| {
+            redis::cmd("SET")
+                .arg(key)
+                .arg(value)
+                .query::<()>(conn)
+                .unwrap();
+        };
+        set(&mut server.conn, crate::migrate::LOCK, token);
+        if mode == "P" {
+            set(&mut server.conn, b"busbar:schema", "6");
+            set(&mut server.conn, b"busbar:revision", "2");
+        }
+        let mut acl = redis::cmd("ACL");
+        acl.arg("SETUSER").arg("default");
+        for rule in deny {
+            acl.arg(*rule);
+        }
+        acl.query::<()>(&mut server.conn).unwrap();
+        let fail = on_native(server.port, async |conn| {
+            let call: [&[u8]; 7] = [
+                b"EVAL",
+                crate::migrate::MOVE155,
+                b"1",
+                crate::migrate::LOCK,
+                token.as_bytes(),
+                mode.as_bytes(),
+                b"marker",
+            ];
+            match crate::fit::Server::call(conn, &call).await {
+                Ok(_) => panic!("{mode} with {deny:?} must be refused by the stub preflight"),
+                Err(fail) => fail,
+            }
+        });
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg("default")
+            .arg("+@all")
+            .arg("resetkeys")
+            .arg("~*")
+            .query::<()>(&mut server.conn)
+            .unwrap();
+        assert!(fail.text.starts_with(text), "{deny:?}: {}", fail.text);
+        assert!(fail.denied, "{deny:?}: {}", fail.text);
+        let get = |conn: &mut redis::Connection, key: &[u8]| -> Option<String> {
+            redis::cmd("GET").arg(key).query(conn).unwrap()
+        };
+        let old = (mode == "P").then_some(["6", "2"]);
+        assert_eq!(
+            get(&mut server.conn, b"busbar:schema").as_deref(),
+            old.map(|o| o[0])
+        );
+        assert_eq!(
+            get(&mut server.conn, b"busbar:revision").as_deref(),
+            old.map(|o| o[1])
+        );
+        for stub in [
+            "busbar:denylist",
+            "busbar:audit",
+            "busbar155:schema",
+            "busbar155:revision",
+        ] {
+            assert_eq!(
+                get(&mut server.conn, stub.as_bytes()),
+                None,
+                "{deny:?}: {stub}"
+            );
+        }
+        assert_eq!(get(&mut server.conn, crate::migrate::META), None);
+        assert_eq!(
+            get(&mut server.conn, crate::migrate::LOCK).as_deref(),
+            Some(token)
+        );
+    }
+}
+
 /// Normal final publication releases the owned migration lease before writing the last marker.
 #[test]
 fn migration_publication_notifies_lease_release_before_metadata_set() {
@@ -2435,8 +2635,9 @@ fn a_range_over_many_index_pages_deletes_every_key_page_by_page() {
     ranged.mutations.push((NS, M::Range(b"m", 5)));
     assert_eq!(live.commit(&ranged).code, wire::COMMIT_APPLIED);
     let profile = data_commands(&mut live);
-    // 2,501 index members under the prefix: pages of 1,024, 1,024 and 453.
-    assert_eq!(profile.get("zrangebylex"), Some(&3), "{profile:?}");
+    // The first page hits m0000 then skips m00001. The remaining 2,499 matches fill
+    // pages of 16, 32, 64, 128, 256, 512, 1,024 and 467 as the limit grows back.
+    assert_eq!(profile.get("zrangebylex"), Some(&9), "{profile:?}");
     for k in &keys {
         assert_eq!(live.raw(NS, k), None, "every selected key is deleted");
     }
@@ -2467,7 +2668,7 @@ fn ranges_selecting_more_than_the_key_cap_are_refused_before_any_write() {
                 .replace(shipped, "local RANGE_PAGE,RANGE_KEYS=3,9")
                 .into_boxed_str(),
         ),
-        sha: OnceLock::new(),
+        sha: Mutex::new(None),
     };
     let mut ranged = Cand::new(0, 2);
     ranged.mutations.push((NS, M::Range(b"k", 2)));
@@ -2753,7 +2954,7 @@ fn conn_discards_wire_on_tainted_errors_and_preserves_script_load_errors() {
 
     let script = Script {
         body: "return 'OK'",
-        sha: OnceLock::new(),
+        sha: Mutex::new(None),
     };
     let (port, handle) = mock_reply_server(b"-NOPERM script load denied\r\n");
     let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -2761,6 +2962,8 @@ fn conn_discards_wire_on_tainted_errors_and_preserves_script_load_errors() {
     let err = runtime.block_on(script.sha(&mut conn, false)).unwrap_err();
     assert!(err.is_capability_denial());
     assert!(!err.mentions(SCRIPT_UNAVAILABLE));
+    // A denied SCRIPT LOAD or EVALSHA is a permanent config refusal, never an outage core retries.
+    assert_eq!(fault(&err, "open").code(), codes::R_CONFIG);
     drop(conn);
     handle.join().unwrap();
 
@@ -2771,6 +2974,43 @@ fn conn_discards_wire_on_tainted_errors_and_preserves_script_load_errors() {
     assert!(err.mentions(SCRIPT_UNAVAILABLE));
     drop(conn);
     handle.join().unwrap();
+
+    // A reload replaces the kept SHA: one server's answer never outlives the next NOSCRIPT of another.
+    for (reply, reload, want) in [
+        (
+            b"$40\r\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n".as_slice(),
+            false,
+            [b'a'; SHA_LEN],
+        ),
+        (
+            b"$40\r\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\r\n".as_slice(),
+            true,
+            [b'b'; SHA_LEN],
+        ),
+    ] {
+        let (port, handle) = mock_reply_server(reply);
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut conn = Conn::new(Wire::socket(stream));
+        assert_eq!(
+            runtime.block_on(script.sha(&mut conn, reload)).unwrap(),
+            want
+        );
+        drop(conn);
+        handle.join().unwrap();
+    }
+    assert_eq!(*script.sha.lock().unwrap(), Some([b'b'; SHA_LEN]));
+}
+
+/// `scan_row_fits` admits a row whose one-row page fills the reply budget exactly and refuses one byte more:
+/// key 2, value 96 is the five-bulk frame 4 + 10 + 14 + 115 + 8 + 7 = 158 bytes (`scan.lua` `frame`).
+#[test]
+fn a_scan_row_exactly_at_the_reply_budget_fits_and_one_byte_more_does_not() {
+    assert!(scan_row_fits(2, 96, 158));
+    assert!(!scan_row_fits(2, 97, 158));
+    assert!(!scan_row_fits(2, 96, 157));
+    // The SDK answer bound decides for a value of `max_out` bytes, whatever the RESP budget.
+    let max = usize::try_from(OUT_MAX).unwrap();
+    assert!(!scan_row_fits(0, max, usize::MAX));
 }
 
 #[test]

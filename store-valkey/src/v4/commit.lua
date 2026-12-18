@@ -115,18 +115,25 @@ for m=1,nm do
         local length=tonumber(v)
         local p=string.sub(k,#base+36); local width=length-#base-35
         local idx,lo,hi=base..'i:'..ns,'['..p,'('..p..'g'
-        while true do
-            local page=members(idx,lo,hi,RANGE_PAGE)
+        -- A member longer than the width is skipped with every member sharing its first `width` hex digits
+        -- (they sort together, before that prefix..'g'); the page after a skip starts small, so it wastes little.
+        local limit=RANGE_PAGE
+        while width>=0 do
+            local page=members(idx,lo,hi,limit)
+            local skip
             for _,h in ipairs(page) do
                 if #h%2~=0 or not string.match(h,'^[0-9a-f]*$') then return {'corrupt'} end
                 if #h==width then
                     ranged=ranged+1
                     if ranged>RANGE_KEYS then error('V4_RESOURCE') end
                     stage(base..'r:'..ns..':'..h,false,true)
+                elseif #h>width then
+                    skip=string.sub(h,1,width); break
                 end
             end
-            if #page<RANGE_PAGE then break end
-            lo='('..page[#page]
+            if skip then lo='['..skip..'g'; limit=math.min(16,RANGE_PAGE)
+            elseif #page<limit then break
+            else lo='('..page[#page]; limit=math.min(2*limit,RANGE_PAGE) end
         end
         -- A key an earlier put of this commit staged, not yet in the index, is in the range too: settled once
         -- every mutation is staged, by the last range after that key's last put.
@@ -154,9 +161,11 @@ end
 local writes,adds,drops={},{},{}
 local function put(k,v) writes[#writes+1]=k; writes[#writes+1]=v end
 local function add_index(k) adds[#adds+1]={index_of(base,k)} end
+-- Every surviving put is indexed, present or not: ZADD of a member already at score 0 changes nothing, and a
+-- present record whose member went missing is made scan-visible again instead of staying invisible to scans.
 for _,k in ipairs(order) do
     if staged[k] then
-        put(k,staged[k]); if not present[k] then add_index(k) end
+        put(k,staged[k]); add_index(k)
     elseif present[k] then
         local idx,h=index_of(base,k)
         drops[#drops+1]={idx,h,k}
@@ -166,7 +175,7 @@ for ns,_ in pairs(spaces) do
     local k=ARGV[9]..ns; local old=generation(k)
     local bumped=inc(old or zero); if not bumped then return {'refused'} end
     put(k,string.char(1)..bumped)
-    if not old then add_index(k) end
+    add_index(k)
 end
 -- ZADD and ZREM must not discover a wrong-type index after the slot row or MSET is
 -- published. Check each affected index once against the pre-publication state.
