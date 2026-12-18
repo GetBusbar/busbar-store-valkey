@@ -596,6 +596,11 @@ impl Fake {
                         return data(format!("INIT {}", String::from_utf8_lossy(k)));
                     }
                 }
+                for k in self.keys.keys() {
+                    if scan_name(b"busbar:*", k) && k.as_slice() != LOCK {
+                        return data(format!("INIT {}", String::from_utf8_lossy(k)));
+                    }
+                }
                 for k in STUBS {
                     self.keys.insert(k.to_vec(), Item::Str(SENTINEL.to_vec()));
                 }
@@ -603,6 +608,14 @@ impl Fake {
                 self.keys.insert(META.to_vec(), Item::Str(rest[0].to_vec()));
             }
             b"P" => {
+                if rest == [b"redo"] {
+                    for k in STUBS {
+                        if self.keys.get(k) != Some(&Item::Str(SENTINEL.to_vec())) {
+                            return data(format!("SENTINEL {}", String::from_utf8_lossy(k)));
+                        }
+                    }
+                    return data("OK");
+                }
                 let mut old = Vec::new();
                 for k in STUBS {
                     let is_old = match self.keys.get(k) {
@@ -1839,7 +1852,7 @@ fn elapsed_lease_time_is_checked_before_cursor_and_count_exchanges() {
 fn the_source_count_renews_the_lease_every_page() {
     let mut fake = Fake::fit();
     fake.put("busbar:migrate:lock", str_item("token"));
-    let hashes = 2 * PAGE + 1;
+    let hashes = 2 * BATCH_HASH_COUNT + 1;
     for n in 0..hashes {
         fake.put(
             &format!("busbar155:usage:{n:05}"),
@@ -1850,8 +1863,8 @@ fn the_source_count_renews_the_lease_every_page() {
     assert_eq!(counted[usize::from(table::ROW)], hashes as u64);
     assert_eq!(
         fake.fenced,
-        hashes / RENEW_ITEMS,
-        "one renewal per RENEW_ITEMS usage hashes"
+        hashes / BATCH_HASH_COUNT,
+        "one renewal per BATCH_HASH_COUNT usage hashes"
     );
 
     fake.keys.remove(LOCK);
@@ -3046,4 +3059,112 @@ fn metering_skips_non_utf8_in_ignored_fields_and_foreign_denied_maps_to_config()
     }
     let err = block(foreign(&mut DeniedScan, b"busbar:v4:{00}:")).unwrap_err();
     assert_eq!(err.word, Some(Word::Config));
+}
+
+#[test]
+fn move155_fresh_f_refuses_late_busbar_key_without_writing_stubs_or_marker() {
+    let mut fake = Fake::fit();
+    fake.keys.insert(LOCK.to_vec(), Item::Str(b"tok".to_vec()));
+    fake.put("busbar:key:late", str_item("late"));
+    let err = block(fenced(&mut fake, "tok", b"F", &[b"meta"])).unwrap_err();
+    assert_eq!(err.word, Some(Word::LiveWriter));
+    assert!(err.text.contains("busbar:key:late"), "{err:?}");
+    assert!(!fake.keys.contains_key(META));
+    for stub in STUBS {
+        assert!(!fake.keys.contains_key(stub));
+    }
+}
+
+#[test]
+fn redo_arm_refuses_missing_or_corrupted_sentinel_without_recreating_it() {
+    for corrupt in [None, Some(str_item("tampered"))] {
+        let mut fake = Fake::fixture();
+        fake.interrupt_after_import();
+        match corrupt {
+            Some(v) => {
+                fake.put("busbar:denylist", v);
+            }
+            None => {
+                fake.keys.remove(b"busbar:denylist".as_slice());
+            }
+        }
+        let err = block(run(&mut fake, &plan(true), &mut admits)).unwrap_err();
+        assert_eq!(err.word, Some(Word::LiveWriter));
+        assert!(err.text.contains("sentinel"), "{err:?}");
+        assert!(!fake.keys.contains_key(META));
+    }
+}
+
+#[test]
+fn is_import_v4_key_validates_exact_lowercase_hex_format() {
+    let ds = "0102030405060708090a0b0c0d0e0f10";
+    let ns = "000102030405060708090a0b0c0d0e0f";
+    assert!(is_import_v4_key(
+        format!("busbar:v4:{{{ds}}}:r:{ns}:0102").as_bytes(),
+        ns
+    ));
+    assert!(is_import_v4_key(
+        format!("busbar:v4:{{{ds}}}:i:{ns}").as_bytes(),
+        ns
+    ));
+    for bad in [
+        format!("busbar:v4:{{01}}:r:{ns}:0102"),
+        format!("busbar:v4:{{01}}:i:{ns}"),
+        format!("busbar:v4:{{{}}}:r:{ns}:0102", ds.to_uppercase()),
+        format!("busbar:v4:{{{ds}}}:r:{ns}:"),
+        format!("busbar:v4:{{{ds}}}:r:{ns}:012"),
+        format!("busbar:v4:{{{ds}}}:r:{ns}:01AB"),
+    ] {
+        assert!(!is_import_v4_key(bad.as_bytes(), ns), "{bad}");
+    }
+}
+
+#[test]
+fn move155_c_and_f_use_bounded_scan_slices() {
+    let script = std::str::from_utf8(MOVE155).unwrap();
+    assert!(script.contains("until cursor=='0' or pages>=50"));
+
+    struct MultiSliceScan {
+        calls: Vec<Vec<Vec<u8>>>,
+    }
+    impl Server for MultiSliceScan {
+        fn call<'a>(&'a mut self, args: &'a [&'a [u8]]) -> Reply<'a, Value> {
+            self.calls.push(args.iter().map(|a| a.to_vec()).collect());
+            let step = self.calls.len();
+            Box::pin(async move {
+                Ok(match args {
+                    [b"EVAL", ..] if step == 1 => data("SCAN 42"),
+                    [b"CLIENT", b"ID"] => Value::Int(OWN),
+                    [b"CLIENT", b"LIST"] => data(""),
+                    [b"EVAL", ..] => data("OK"),
+                    _ => panic!("unexpected call {args:?}"),
+                })
+            })
+        }
+    }
+    let mut srv = MultiSliceScan { calls: Vec::new() };
+    block(fenced_scan(&mut srv, "tok", b"C", b"meta", Some(0))).unwrap();
+    assert_eq!(srv.calls.len(), 4);
+    assert_eq!(srv.calls[0].last().unwrap().as_slice(), b"meta");
+    assert_eq!(srv.calls[3].last().unwrap().as_slice(), b"42");
+}
+
+#[test]
+fn upgrade_refuses_oversized_keyspace_before_poisoning_via_step_preflight() {
+    let mut fake = Fake::fit().legacy();
+    let members: BTreeSet<Vec<u8>> = (0..65_u8).map(|j| s(&format!("x{j}"))).collect();
+    for i in 0..1_600_u64 {
+        fake.put(
+            &format!("busbar:metering:1700000000_{i}"),
+            Item::Set(members.clone()),
+        );
+    }
+    let err = block(run(&mut fake, &plan(true), &mut admits)).unwrap_err();
+    assert_eq!(err.word, Some(Word::Limit));
+    assert!(err.text.contains("single-open host step budget"), "{err:?}");
+    assert_eq!(
+        fake.keys.get(b"busbar:schema".as_slice()),
+        Some(&str_item("6"))
+    );
+    assert!(!fake.keys.contains_key(SAVED_SCHEMA));
 }

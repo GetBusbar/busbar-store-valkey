@@ -21,6 +21,7 @@ use crate::target::Target;
 use crate::wire::Wire;
 use crate::Hex;
 use busbar_plugin_sdk::fail::{failed, refused, Fail};
+use busbar_plugin_sdk::host::HostExt;
 use busbar_plugin_sdk::typed::conn::{Opened, Tls};
 use busbar_plugin_sdk::typed::store::plumbing::{self as slot, CommitSlot, Cond, Mut};
 use busbar_plugin_sdk::typed::store::{
@@ -37,6 +38,13 @@ pub(crate) const META: &str = "busbar:v4:metadata";
 /// The answer's own bound: one `read` answer or `scan` page, framing included, holds at most this many bytes (the
 /// SDK `Reply`'s ceiling, 16 MiB, stated as `describe`'s `max_out`). `scan.lua` ends a page short of it.
 pub(crate) const OUT_MAX: u64 = 16 << 20;
+
+/// Smallest reply budget any opened store instance can have (enforced by `settings::budget_floor`), so
+/// dataset-wide row admission against it guarantees every valid instance can read and scan every committed row.
+pub(crate) const MIN_REPLY_BUDGET: usize = OUT_MAX as usize;
+
+/// Interval at which an opened store revalidates `server_fit` on pooled connections (5s in ns).
+const FIT_RECHECK_INTERVAL_NS: u64 = 5_000_000_000;
 
 fn decimal_digits(mut n: usize) -> usize {
     let mut digits = 1;
@@ -245,13 +253,11 @@ pub(crate) fn fault(error: &RedisError, op: &str) -> Fail {
             invalid("the request exceeds a bound of the valkey store")
         }
     } else if error.mentions("NOPERM store publication") || error.is_capability_denial() {
+        // NOPERM, publication preflight denials, or unknown commands (`SCRIPT LOAD`, `EVALSHA`): nothing ran, and a retry is denied again.
         crate::cold::config_in(op, error)
     } else if error.mentions(SCRIPT_UNAVAILABLE) || error.is_noscript() {
         // The script never ran, so even a commit had no effect.
         crate::cold::unavailable_in(op, &"the store's script is unavailable on the server")
-    } else if error.is_capability_denial() {
-        // NOPERM or an unknown command (`SCRIPT LOAD`, `EVALSHA`): nothing ran, and a retry is denied again.
-        crate::cold::config_in(op, error)
     } else {
         crate::cold::unavailable_in(op, error)
     }
@@ -301,6 +307,10 @@ pub struct ValkeyStore {
     /// Pooled-connection ids whose AUTH and SELECT already ran (IF §6.1 round 19: the plugin keeps what the
     /// server tied to a pooled socket, keyed by the id the host answers).
     pub(crate) ready: Mutex<BTreeSet<u64>>,
+    /// Whether this instance enforces `server_fit` (local durability, noeviction, primary role) at runtime.
+    pub(crate) enforce_fit: bool,
+    /// Last host monotonic timestamp (ns) when `server_fit` passed on a connection of this store.
+    pub(crate) last_fit: Mutex<Option<u64>>,
 }
 
 impl std::fmt::Debug for ValkeyStore {
@@ -309,6 +319,19 @@ impl std::fmt::Debug for ValkeyStore {
             .field("target", &self.target)
             .finish_non_exhaustive()
     }
+}
+
+pub(crate) async fn verify_server_fit(c: &mut Conn) -> Result<(), Fail> {
+    crate::fit::server_fit(c, true)
+        .await
+        .map_err(|unfit| match unfit {
+            crate::fit::Unfit::Inspect(text) => unavailable(text),
+            // As the migration arms answer them (`fit_refusal`: UNSUPPORTED): a server this store cannot use at all.
+            unusable @ (crate::fit::Unfit::Version(_) | crate::fit::Unfit::Cluster) => {
+                Fail::refused_because(refused::R_VERSION, unusable.text())
+            }
+            other => Fail::refused_because(refused::R_CONFIG, other.text()),
+        })
 }
 
 /// Dial one connection to `target` and make it ready (AUTH, SELECT) unless the host handed back a pooled one
@@ -320,6 +343,16 @@ pub(crate) async fn dial(
     ready: &Mutex<BTreeSet<u64>>,
     budget: usize,
 ) -> Result<Conn, Fail> {
+    let (c, _) = dial_raw(cx, target, ready, budget).await?;
+    Ok(c)
+}
+
+async fn dial_raw(
+    cx: Ctx<'static>,
+    target: &Target,
+    ready: &Mutex<BTreeSet<u64>>,
+    budget: usize,
+) -> Result<(Conn, bool), Fail> {
     let tls = if target.tls {
         Tls::Required {
             sni: &target.host,
@@ -355,7 +388,7 @@ pub(crate) async fn dial(
             });
         }
     }
-    Ok(c)
+    Ok((c, known))
 }
 
 async fn handshake(target: &Target, c: &mut Conn) -> Result<(), RedisError> {
@@ -396,9 +429,36 @@ impl ValkeyStore {
         out
     }
 
-    /// One ready connection for one op.
+    /// One ready connection for one op, revalidating `server_fit` on untracked connections or when stale.
     async fn conn(&self, cx: Ctx<'static>) -> Result<Conn, Fail> {
-        dial(cx, &self.target, &self.ready, self.budget).await
+        let (mut c, known) = dial_raw(cx, &self.target, &self.ready, self.budget).await?;
+        if self.enforce_fit {
+            let now = cx.services().mono_ns();
+            let stale = self
+                .last_fit
+                .lock()
+                .map(|g| {
+                    now == 0 || g.is_none_or(|t| now.saturating_sub(t) >= FIT_RECHECK_INTERVAL_NS)
+                })
+                .unwrap_or(true);
+            if !known || stale {
+                if let Err(e) = verify_server_fit(&mut c).await {
+                    if let Ok(mut ready) = self.ready.lock() {
+                        ready.remove(&c.wire().pooled());
+                    }
+                    if let Ok(mut last) = self.last_fit.lock() {
+                        *last = None;
+                    }
+                    c.wire().discard();
+                    c.into_wire().close().await;
+                    return Err(e);
+                }
+                if let Ok(mut last) = self.last_fit.lock() {
+                    *last = (now != 0).then_some(now);
+                }
+            }
+        }
+        Ok(c)
     }
 
     /// The op is done with the connection: pooled when it ended clean, closed when it did not.
@@ -585,7 +645,13 @@ impl ValkeyStore {
         match m.tag {
             // Accept the full encoded commit bound. A row that could never be paged is a
             // capacity verdict, decided after slot replay and before any mutation is published.
-            wire::MUTATION_PUT if !scan_row_fits(m.key.len(), m.value.len(), self.budget) => {
+            wire::MUTATION_PUT
+                if !scan_row_fits(
+                    m.key.len(),
+                    m.value.len(),
+                    self.budget.min(MIN_REPLY_BUDGET),
+                ) =>
+            {
                 args.bulk(b"capacity");
                 args.bulk(b"");
                 args.bulk(b"");

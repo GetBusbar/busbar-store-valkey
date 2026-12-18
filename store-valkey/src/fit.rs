@@ -6,11 +6,11 @@
 //! `server_fit` is the check `open` runs (`door.rs` `upgrade`) after the store's own upgrade: dev's checks,
 //! moved unchanged (eviction policy, version, cluster, role, AOF), their texts word for word. The
 //! migration calls the same function after detect has chosen its arm, before it writes or names
-//! anything (MIGRATE-ON-BOOT r41 §A5 valkey, "Server fit"). An op's connection is never re-checked: a
-//! server whose settings change after open is not noticed until the next open.
+//! anything (MIGRATE-ON-BOOT r41 §A5 valkey, "Server fit"). Once opened, `ValkeyStore` re-checks `server_fit`
+//! on newly established connections and periodically on pooled connections.
 //!
-//! Off the request path: it runs once per open and once per migration, never per op, so this
-//! module carries no request-path marker.
+//! Off the hot path: it runs once per open, on migration, on untracked connections, and periodically on pooled
+//! connections, so this module carries no request-path marker.
 
 use crate::resp::{Args, Conn, RedisError, Value};
 use std::future::Future;

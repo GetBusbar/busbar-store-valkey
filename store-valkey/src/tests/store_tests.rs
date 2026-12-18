@@ -188,6 +188,8 @@ fn store(port: u16, budget: usize) -> ValkeyStore {
         canonical: None,
         core_cfg: Vec::new(),
         ready: Mutex::new(BTreeSet::new()),
+        enforce_fit: false,
+        last_fit: Mutex::new(None),
     }
 }
 
@@ -1332,6 +1334,7 @@ fn a_dataset_without_the_index_is_indexed_once_at_open() {
 
     let mut args = Args::new();
     args.bulk(&live.store.marker);
+    args.bulk_hex(&wire::GENERATION_NS);
     let answer = live.run(&EVAL_CONNECT, &mut args);
     assert_eq!(answer, vec![b"metadata".to_vec(), indexed.to_vec()]);
     let marker: Vec<u8> = redis::cmd("GET")
@@ -1344,13 +1347,16 @@ fn a_dataset_without_the_index_is_indexed_once_at_open() {
         .query(&mut live.server.conn)
         .unwrap();
     all.sort();
+    const COUNT_NS: &str = "6275736261722e636e742e7631000000";
     let mut expected = vec![
         META.to_owned(),
         row(&NS, b"ka"),
         row(&NS, b"kc"),
         row(&wire::GENERATION_NS, &NS),
+        format!("{base}r:{COUNT_NS}:{}", Hex(&NS)),
         format!("{base}i:{}", Hex(&NS)),
         format!("{base}i:{}", Hex(&wire::GENERATION_NS)),
+        format!("{base}i:{COUNT_NS}"),
     ];
     expected.sort();
     assert_eq!(
@@ -2606,13 +2612,19 @@ fn read_and_scan_reply_budgets_accept_exact_frames_and_reject_one_byte_short() {
 fn put_must_fit_a_continued_scan_page_before_publication() {
     let live = live();
     let key = vec![b'a'; 1024];
-    // SCAN_DONE, ROW and NEXT cost 48 bytes plus the key twice (already aligned).
-    let max = OUT_MAX as usize - 48 - 2 * key.len();
-    let value = vec![b'x'; max + 1];
+    // Largest value whose continued one-row scan page fits both max_out and the minimum 16 MiB reply budget.
+    let sdk_max = OUT_MAX as usize - 48 - 2 * key.len();
+    let mut max = sdk_max;
+    while !scan_row_fits(key.len(), max, OUT_MAX as usize) {
+        max -= 1;
+    }
+    assert!(max < sdk_max);
     assert_eq!(
         live.commit(&Cand::new(0, 1).put(NS, b"z", b"next")).code,
         wire::COMMIT_APPLIED
     );
+    // An instance with a 64 MiB budget still refuses rows whose RESP framing exceeds the 16 MiB minimum budget.
+    let value = vec![b'x'; sdk_max];
     let oversized = Cand::new(0, 2)
         .put(NS, b"b", b"other")
         .put(NS, &key, &value);
@@ -2851,7 +2863,7 @@ fn a_commit_larger_than_one_mset_chunk_is_published_whole_in_chunks() {
 }
 
 /// Staging tests a record's presence from its tag byte alone: deleting large records reads none of their values
-/// (the two GETs are the marker and the namespace's generation).
+/// (the three GETs are the marker, the namespace's generation, and the namespace's live record count).
 #[test]
 fn a_presence_check_reads_only_the_tag_byte() {
     let mut live = live();
@@ -2871,7 +2883,7 @@ fn a_presence_check_reads_only_the_tag_byte() {
     assert_eq!(live.commit(&cand).code, wire::COMMIT_APPLIED);
     let profile = data_commands(&mut live);
     assert_eq!(profile.get("getrange"), Some(&3), "{profile:?}");
-    assert_eq!(profile.get("get"), Some(&2), "{profile:?}");
+    assert_eq!(profile.get("get"), Some(&3), "{profile:?}");
     for key in [b"big0", b"big1", b"big2"] {
         assert_eq!(live.raw(NS, key), None);
     }
@@ -3457,6 +3469,152 @@ fn fault_maps_open_v4_resource_to_limit_and_noperm_publication_to_config() {
     assert_eq!(fault(&res_err, "scan").code(), codes::R_INVALID);
     let noperm = server_error(b"-ERR NOPERM store publication MSET denied\r\n");
     assert_eq!(fault(&noperm, "commit").code(), codes::R_CONFIG);
+}
+
+#[test]
+fn commit_rejects_corrupt_slot_row_with_zero_seq_or_invalid_verdict_on_higher_seq() {
+    for (seq_byte, verdict) in [(0_u8, 1_u8), (1_u8, 9_u8)] {
+        let mut live = live();
+        let slot_key = format!("{}s:{}", Prefix(DATASET), Hex(&WRITER));
+        let mut row = Vec::with_capacity(53);
+        row.extend_from_slice(b"BVS1");
+        row.extend_from_slice(&[seq_byte, 0, 0, 0, 0, 0, 0, 0]);
+        row.extend_from_slice(&[0_u8; 32]);
+        row.push(verdict);
+        row.extend_from_slice(&1_u64.to_le_bytes());
+        redis::cmd("HSET")
+            .arg(&slot_key)
+            .arg("0")
+            .arg(row)
+            .query::<()>(&mut live.server.conn)
+            .unwrap();
+        let cand = Cand::new(0, 2).put(NS, b"k", b"v");
+        let bytes = cand.encode();
+        let fp: [u8; 32] = crate::test_sha256::digest(bytes.as_bytes());
+        let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
+        let rows = live.run(&EVAL_COMMIT, &mut args);
+        let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+        let mut out = Reply::new();
+        let err = live.store.commit_answer_bytes(&rows, &mut out).unwrap_err();
+        assert_eq!(err.code(), failed::F_INTERNAL);
+        assert_eq!(live.raw(NS, b"k"), None);
+    }
+}
+
+#[test]
+fn range_delete_refuses_corrupt_when_unindexed_record_exists_and_reconcile_heals_it() {
+    let mut live = live();
+    assert_eq!(
+        live.commit(
+            &Cand::new(0, 1)
+                .put(NS, b"ka", b"one")
+                .put(NS, b"kb", b"two")
+        )
+        .code,
+        wire::COMMIT_APPLIED
+    );
+    let index = format!("{}i:{}", Prefix(DATASET), Hex(&NS));
+    redis::cmd("ZREM")
+        .arg(&index)
+        .arg(Hex(b"ka").to_string())
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+
+    let mut ranged = Cand::new(0, 2);
+    ranged.mutations.push((NS, M::Range(b"k", 2)));
+    let bytes = ranged.encode();
+    let fp: [u8; 32] = crate::test_sha256::digest(bytes.as_bytes());
+    let mut args = live.store.commit_args_bytes(bytes.as_bytes(), &fp).unwrap();
+    let rows = live.run(&EVAL_COMMIT, &mut args);
+    let rows: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+    let mut out = Reply::new();
+    let err = live.store.commit_answer_bytes(&rows, &mut out).unwrap_err();
+    assert_eq!(err.code(), failed::F_INTERNAL);
+    assert_eq!(live.raw(NS, b"ka").as_deref(), Some(b"one".as_slice()));
+    assert_eq!(live.raw(NS, b"kb").as_deref(), Some(b"two".as_slice()));
+
+    let prefix = Prefix(DATASET).to_string();
+    let port = live.server.port;
+    on_native(port, async |c| {
+        crate::migrate::reconcile_indexes(c, prefix.as_bytes())
+            .await
+            .unwrap();
+    });
+    assert_eq!(live.commit(&ranged).code, wire::COMMIT_APPLIED);
+    assert_eq!(live.raw(NS, b"ka"), None);
+    assert_eq!(live.raw(NS, b"kb"), None);
+}
+
+#[test]
+fn format_1_upgrade_ignores_existing_indexes_in_count_and_preflights_acls() {
+    let server = Server::start();
+    let mut live = Live {
+        store: store(server.port, 64 << 20),
+        server,
+    };
+    let mut unindexed = live.store.marker;
+    unindexed[4..8].copy_from_slice(&1_u32.to_le_bytes());
+    let base = Prefix(DATASET).to_string();
+    let idx = format!("{base}i:{}", Hex(&NS));
+    let rec = format!("{base}r:{}:{}", Hex(&NS), Hex(b"ka"));
+    redis::cmd("SET")
+        .arg(META)
+        .arg(&unindexed[..])
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+    redis::cmd("SET")
+        .arg(&rec)
+        .arg(b"\x01one".as_slice())
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+    redis::cmd("ZADD")
+        .arg(&idx)
+        .arg(0)
+        .arg(Hex(b"stale").to_string())
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+    redis::cmd("ACL")
+        .arg("SETUSER")
+        .arg("default")
+        .arg("-zadd")
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+    let mut args = Args::new();
+    args.bulk(&live.store.marker);
+    args.bulk_hex(&wire::GENERATION_NS);
+    let err = live.try_run(&EVAL_CONNECT, &mut args).unwrap_err();
+    redis::cmd("ACL")
+        .arg("SETUSER")
+        .arg("default")
+        .arg("+zadd")
+        .query::<()>(&mut live.server.conn)
+        .unwrap();
+    assert!(err.is_capability_denial(), "{err}");
+    let members: Vec<String> = redis::cmd("ZRANGE")
+        .arg(&idx)
+        .arg(0)
+        .arg(-1)
+        .query(&mut live.server.conn)
+        .unwrap();
+    assert_eq!(members, vec![Hex(b"stale").to_string()]);
+}
+
+#[test]
+fn verify_server_fit_detects_runtime_aof_degradation_on_durable_server() {
+    let mut durable = Server::durable();
+    on_native(durable.port, async |c| {
+        verify_server_fit(c).await.unwrap();
+    });
+    redis::cmd("CONFIG")
+        .arg("SET")
+        .arg("appendonly")
+        .arg("no")
+        .query::<()>(&mut durable.conn)
+        .unwrap();
+    let err = on_native(durable.port, async |c| {
+        verify_server_fit(c).await.unwrap_err()
+    });
+    assert_eq!(err.code(), codes::R_CONFIG);
 }
 
 #[path = "rc1_promises.rs"]
