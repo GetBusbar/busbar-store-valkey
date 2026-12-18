@@ -231,13 +231,8 @@ for ns,_ in pairs(rec_spaces) do
         if d~=0 then
             local nc=exp+d
             if nc<0 then error('V4_CORRUPT') end
-            if nc>0 then
-                put(c_key,string.char(1)..tostring(nc))
-                add_index(c_key)
-            else
-                local idx,h=index_of(base,c_key)
-                drops[#drops+1]={idx,h,c_key}
-            end
+            put(c_key,string.char(1)..tostring(nc))
+            add_index(c_key)
         end
     else
         local zc=redis.call('ZCARD',base..'i:'..ns)
